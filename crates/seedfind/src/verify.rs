@@ -16,7 +16,7 @@ pub const HEIGHT: i32 = 384;
 
 /// Generate the chunks within `half` blocks of (x, z) (plus one ring) and keep the world in
 /// `keep`; returns its overworld folder.
-pub fn generate_area(version: &str, seed: i64, x: i32, z: i32, half: i32, keep: &Path) -> Result<PathBuf> {
+pub fn generate_area(version: &str, seed: i64, x: i32, z: i32, half: i32, keep: &Path, processors: u32) -> Result<PathBuf> {
     let o = GenOpts {
         version: version.to_string(),
         seed,
@@ -27,6 +27,7 @@ pub fn generate_area(version: &str, seed: i64, x: i32, z: i32, half: i32, keep: 
         margin_chunks: (half + 15) / 16 + 1,
         days: 0,
         keep: false,
+        processors,
     };
     worldgen::generate(&o, Some(keep))?;
     let modern = keep.join("dimensions").join("minecraft").join("overworld");

@@ -78,7 +78,7 @@ pub fn paste_game(version: &str, world: &Path, seed: i64, center: [i32; 2], r: i
     if !out.to_lowercase().contains("saved") {
         bail!("save-all flush: {out}");
     }
-    let o = GenOpts { version: version.to_string(), seed, center, radius: r, margin_chunks: 0, days: 0, keep: false };
+    let o = GenOpts { version: version.to_string(), seed, center, radius: r, margin_chunks: 0, days: 0, keep: false, processors: 2 };
     worldgen::from_world(&s.dir.join(&s.level_name), &o)
 }
 

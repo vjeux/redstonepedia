@@ -276,7 +276,7 @@ pub fn run(version: &str, cmd: TerrainCmd) -> Result<()> {
         TerrainCmd::Gen { seed, at, radius, margin, days, keep, world, out } => {
             anyhow::ensure!(at.len() == 2, "--at takes X,Z");
             let center = [at[0], at[1]];
-            let o = GenOpts { version: version.to_string(), seed, center, radius, margin_chunks: margin, days, keep };
+            let o = GenOpts { version: version.to_string(), seed, center, radius, margin_chunks: margin, days, keep, processors: 2 };
             let stem = format!("{seed}_{}_{}_r{radius}", center[0], center[1]);
             let t = match world {
                 Some(w) => worldgen::from_world(&w, &o)?,

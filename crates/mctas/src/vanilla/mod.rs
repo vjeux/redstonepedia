@@ -218,6 +218,9 @@ pub struct VanillaOptions {
     /// A Java agent for the server (`-javaagent:`): the mob-farm gate's golem agent
     /// (`bridge::golem_agent`) tags every golem a villager summons with the villager's UUID.
     pub java_agent: Option<PathBuf>,
+    /// `-XX:ActiveProcessorCount` (2 by default: many servers share a box; worldgen of a big
+    /// area wants more: `seedfind verify` generates thousands of chunks)
+    pub processors: u32,
     /// `enable-command-block` (off, vanilla's default): on for a harness that counts ticks with
     /// in-game command blocks (mobai load-count).
     pub command_blocks: bool,
@@ -291,6 +294,7 @@ impl Default for VanillaOptions {
             biome: "minecraft:the_void".into(),
             saved_weather: None,
             java_agent: None,
+            processors: 2,
             command_blocks: false,
         }
     }
@@ -424,7 +428,7 @@ impl VanillaServer {
         command
             .arg(format!("-Xmx{}m", opts.heap_mb))
             .arg("-XX:+UseSerialGC")
-            .arg("-XX:ActiveProcessorCount=2")
+            .arg(format!("-XX:ActiveProcessorCount={}", opts.processors.max(1)))
             .arg(format!("-DbundlerRepoDir={}", repo.display()));
         if let Some(agent) = &opts.java_agent {
             command.arg(format!("-javaagent:{}", agent.display()));

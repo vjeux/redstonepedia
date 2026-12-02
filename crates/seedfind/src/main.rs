@@ -382,7 +382,7 @@ fn main() {
                 let modern = keep.join("dimensions").join("minecraft").join("overworld");
                 if modern.exists() { modern } else { keep.clone() }
             } else {
-                seedfind::verify::generate_area(&version, seed, x, z, half, &keep).unwrap_or_else(|e| panic!("generate: {e:#}"))
+                seedfind::verify::generate_area(&version, seed, x, z, half, &keep, arg(&args, "--processors", 16)).unwrap_or_else(|e| panic!("generate: {e:#}"))
             };
             eprintln!("generated in {:.0} s; world {}", t0.elapsed().as_secs_f64(), keep.display());
             let bodies = seedfind::verify::lava_bodies(&dim, x - half, x + half, seedfind::verify::MIN_Y, y_max, z - half, z + half)
@@ -417,6 +417,36 @@ fn main() {
                 }
             }
         }
+        "probe" => {
+            // probe --world DIR --x X --z Z [--y0 -64 --y1 0]: the saved block states of a column
+            let world = std::path::PathBuf::from(arg(&args, "--world", String::new()));
+            let x: i32 = arg(&args, "--x", 0);
+            let z: i32 = arg(&args, "--z", 0);
+            let y0: i32 = arg(&args, "--y0", -64);
+            let y1: i32 = arg(&args, "--y1", 0);
+            let modern = world.join("dimensions").join("minecraft").join("overworld");
+            let dim = if modern.exists() { modern } else { world.clone() };
+            let mut cache = std::collections::HashMap::new();
+            let ch = terrain::region::read_chunk(&dim, x.div_euclid(16), z.div_euclid(16), &mut cache, seedfind::verify::HEIGHT)
+                .expect("read")
+                .expect("chunk not generated");
+            let mut run: Option<(String, i32, i32)> = None;
+            for y in y0..=y1 {
+                let s = ch.state(x, y, z).to_string();
+                match &mut run {
+                    Some((name, _, hi)) if *name == s => *hi = y,
+                    _ => {
+                        if let Some((name, lo, hi)) = run.take() {
+                            println!("  y {lo}..{hi}: {name}");
+                        }
+                        run = Some((s, y, y));
+                    }
+                }
+            }
+            if let Some((name, lo, hi)) = run {
+                println!("  y {lo}..{hi}: {name}");
+            }
+        }
         "verify-list" => {
             // verify-list --in A.tsv,B.tsv --min 400000 --out real.tsv [--parallel 3]: every
             // candidate (a sea-scan line's best) at or above --min not yet in --out goes through
@@ -428,6 +458,7 @@ fn main() {
             let half: i32 = arg(&args, "--half", 448);
             let version: String = arg(&args, "--version", "26.3".to_string());
             let keep_dir: String = arg(&args, "--keep-dir", "/tmp/seedfind-verify".to_string());
+            let procs: u32 = arg(&args, "--processors", 16);
             let done: std::collections::HashSet<i64> = std::fs::read_to_string(&out)
                 .unwrap_or_default()
                 .lines()
@@ -462,7 +493,7 @@ fn main() {
                         let (seed, x, z, est) = todo[i];
                         let keep = std::path::PathBuf::from(format!("{keep_dir}/{seed}_{x}_{z}"));
                         let t0 = Instant::now();
-                        let res = seedfind::verify::generate_area(&version, seed, x, z, half, &keep)
+                        let res = seedfind::verify::generate_area(&version, seed, x, z, half, &keep, procs)
                             .and_then(|dim| seedfind::verify::lava_bodies(&dim, x - half, x + half, seedfind::verify::MIN_Y, 0, z - half, z + half));
                         let line = match res {
                             Ok(b) => {

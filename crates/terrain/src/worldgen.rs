@@ -36,6 +36,8 @@ pub struct GenOpts {
     pub days: u32,
     /// Keep the server's world folder (path printed).
     pub keep: bool,
+    /// The server JVM's `-XX:ActiveProcessorCount` (worldgen threads); 2 elsewhere.
+    pub processors: u32,
 }
 
 /// `BiomeManager.obfuscateSeed`: Guava `Hashing.sha256().hashLong(seed).asLong()` (the seed's 8
@@ -57,6 +59,7 @@ fn start(o: &GenOpts) -> Result<VanillaServer> {
         view_distance: 2,
         simulation_distance: 2,
         difficulty: "normal".into(),
+        processors: o.processors,
         ..VanillaOptions::default()
     })
 }
@@ -435,7 +438,7 @@ pub fn biome_check(version: &str, world: &std::path::Path, t: &Terrain, samples:
 /// `mctas terrain find`: the nearest structures and biomes of a seed's world (the game's own
 /// `/locate`), from a point.
 pub fn find(version: &str, seed: i64, from: [i32; 2], what: &[String]) -> Result<Vec<String>> {
-    let o = GenOpts { version: version.to_string(), seed, center: from, radius: 16, margin_chunks: 0, days: 0, keep: false };
+    let o = GenOpts { version: version.to_string(), seed, center: from, radius: 16, margin_chunks: 0, days: 0, keep: false, processors: 2 };
     let mut s = start(&o)?;
     let mut out = Vec::new();
     for w in what {
