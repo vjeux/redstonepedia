@@ -16,6 +16,53 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     }
 }
 
+/// The body a result line reports: the largest, or in lake mode the largest entirely above the
+/// sea (min y >= -53: a lake that touches the bottom sea is the sea).
+fn pick_body(bs: &[seedfind::verify::LavaBody], lake: bool) -> seedfind::verify::LavaBody {
+    if lake {
+        bs.iter().filter(|b| b.min[1] >= -53).max_by_key(|b| b.sources).cloned().unwrap_or_default()
+    } else {
+        bs.first().cloned().unwrap_or_default()
+    }
+}
+
+/// Stage C for one copy: the official server generates the area around (cx, cz) (+-640 for a
+/// lake, +-448 for a sea), its saved lava is flood-filled and the reported body counted. The
+/// world folder is kept only when the body is >= `keep_min`. One result line: seed cx cz fill
+/// sources flowing columns edge /tp second seconds.
+#[allow(clippy::too_many_arguments)]
+fn official_line(seed: i64, cx: i32, cz: i32, fill: u64, lake: bool, procs: u32, real_dir: &str, keep_min: u64) -> String {
+    let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{cx}_{cz}"));
+    let t = Instant::now();
+    let h = if lake { 640 } else { 448 };
+    let res = seedfind::verify::generate_area("26.3", seed, cx, cz, h, &keep, procs)
+        .and_then(|dim| seedfind::verify::lava_bodies(&dim, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h));
+    match res {
+        Ok(bs) => {
+            let top = pick_body(&bs, lake);
+            if top.sources < keep_min {
+                let _ = std::fs::remove_dir_all(&keep);
+            }
+            format!(
+                "{seed}\t{cx}\t{cz}\t{fill}\t{}\t{}\t{}\t{}\t/tp {} {} {}\t{}\t{:.0}\n",
+                top.sources,
+                top.flowing,
+                top.columns,
+                top.touches_edge,
+                top.at[0],
+                top.at[1] + 1,
+                top.at[2],
+                bs.get(1).map_or(0, |b| b.sources),
+                t.elapsed().as_secs_f64()
+            )
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&keep);
+            format!("{seed}\t{cx}\t{cz}\t{fill}\terror\t{e:#}\n")
+        }
+    }
+}
+
 /// The candidates of `--in` (sea-scan lines: seed, x, z, estimate) at or above `min`, not yet in
 /// `out` (keyed by seed, x, z), best first; with `--copies`, every copy of each (a cavern repeats
 /// every 331 period blocks: the cheese and layer sums realize the same alignment to 0.02 blocks
@@ -239,18 +286,11 @@ fn main() {
             let real_out: String = arg(&args, "--real-out", format!("{out}.real"));
             let real_dir: String = arg(&args, "--real-dir", "/tmp/sf/verify-local".to_string());
             let real_procs: u32 = arg(&args, "--real-processors", 24);
+            let keep_min: u64 = arg(&args, "--keep-min", 700_000);
             let mut ef = std::fs::OpenOptions::new().create(true).append(true).open(&exact_out).unwrap();
             let mut rf = std::fs::OpenOptions::new().create(true).append(true).open(&real_out).unwrap();
             let (tx, rx) = std::sync::mpsc::channel::<(i64, i64, i64, f64)>();
             let exact_tx = Mutex::new(tx);
-            // the body a line reports: the largest, or in lake mode the largest above the sea
-            let pick = move |bs: &[seedfind::verify::LavaBody]| -> seedfind::verify::LavaBody {
-                if lake {
-                    bs.iter().filter(|b| b.min[1] >= -53).max_by_key(|b| b.sources).cloned().unwrap_or_default()
-                } else {
-                    bs.first().cloned().unwrap_or_default()
-                }
-            };
             let exact_worker = std::thread::spawn(move || {
                 for (seed, x, z, est) in rx {
                     const COPY: i64 = 331 * 65536;
@@ -266,7 +306,7 @@ fn main() {
                             let (ylo, yhi) = if lake { (-56, -8) } else { (seedfind::verify::MIN_Y, 0) };
                             let l = match seedfind::verify::exact_bodies(seed, cx - h, cx + h, ylo, yhi, cz - h, cz + h, exact_threads) {
                                 Ok(bs) => {
-                                    let top = pick(&bs);
+                                    let top = pick_body(&bs, lake);
                                     if top.sources >= real_min {
                                         for_real.push((cx, cz, top.sources));
                                     }
@@ -287,32 +327,7 @@ fn main() {
                         }
                     }
                     for (cx, cz, fill) in for_real {
-                        let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{cx}_{cz}"));
-                        let t = Instant::now();
-                        let h = if lake { 640 } else { 448 };
-                        let res = seedfind::verify::generate_area("26.3", seed, cx, cz, h, &keep, real_procs)
-                            .and_then(|dim| seedfind::verify::lava_bodies(&dim, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h));
-                        let l = match res {
-                            Ok(bs) => {
-                                let top = pick(&bs);
-                                if top.sources < 455_000 {
-                                    let _ = std::fs::remove_dir_all(&keep);
-                                }
-                                format!(
-                                    "{seed}\t{cx}\t{cz}\t{fill}\t{}\t{}\t{}\t{}\t/tp {} {} {}\t{}\t{:.0}\n",
-                                    top.sources,
-                                    top.flowing,
-                                    top.columns,
-                                    top.touches_edge,
-                                    top.at[0],
-                                    top.at[1] + 1,
-                                    top.at[2],
-                                    bs.get(1).map_or(0, |b| b.sources),
-                                    t.elapsed().as_secs_f64()
-                                )
-                            }
-                            Err(e) => format!("{seed}\t{cx}\t{cz}\t{fill}\terror\t{e:#}\n"),
-                        };
+                        let l = official_line(seed, cx, cz, fill, lake, real_procs, &real_dir, keep_min);
                         rf.write_all(l.as_bytes()).unwrap();
                     }
                 }
@@ -734,25 +749,32 @@ fn main() {
             }
         }
         "exact-list" => {
-            // exact-list --in A.tsv,B.tsv --min 380000 [--copies] --out exact.tsv: stage B, the
-            // exact noise fill (worldgen26) of every candidate, flood-filled; ~0.5 s each
+            // exact-list --in A.tsv,B.tsv --min 380000 [--copies] [--lake] --out exact.tsv
+            // [--real-min R --real-out F]: stage B, the exact noise fill (worldgen26) of every
+            // candidate, flood-filled (~0.5 s each); with --real-min, stage C (the official
+            // server) on every copy whose fill is >= R, one line each in --real-out
             let min: f64 = arg(&args, "--min", 380_000.0);
             let out: String = arg(&args, "--out", "exact.tsv".to_string());
             let half: i32 = arg(&args, "--half", 448);
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let real_min: u64 = arg(&args, "--real-min", u64::MAX);
+            let real_out: String = arg(&args, "--real-out", format!("{out}.real"));
+            let real_dir: String = arg(&args, "--real-dir", "/tmp/sf/verify-local".to_string());
+            let real_procs: u32 = arg(&args, "--real-processors", 24);
+            let keep_min: u64 = arg(&args, "--keep-min", 700_000);
             let todo = candidate_list(&args, min, &out);
             eprintln!("exact-list: {} candidates >= {min}", todo.len());
             let mut outf = std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap();
+            let mut rf = (real_min < u64::MAX).then(|| std::fs::OpenOptions::new().create(true).append(true).open(&real_out).unwrap());
+            // lake mode reads only the lake's levels (as sea-scan does)
+            let (ylo, yhi) = if lake { (-56, -8) } else { (seedfind::verify::MIN_Y, 0) };
             for (seed, x, z, est) in todo {
                 let t0 = Instant::now();
-                let line = match seedfind::verify::exact_bodies(seed, x - half, x + half, seedfind::verify::MIN_Y, 0, z - half, z + half, threads) {
+                let mut fill = 0;
+                let line = match seedfind::verify::exact_bodies(seed, x - half, x + half, ylo, yhi, z - half, z + half, threads) {
                     Ok(b) => {
-                        // lake mode: the largest body entirely above the sea (min y >= -53)
-                        let top = if lake {
-                            b.iter().filter(|b| b.min[1] >= -53).max_by_key(|b| b.sources).cloned().unwrap_or_default()
-                        } else {
-                            b.first().cloned().unwrap_or_default()
-                        };
+                        let top = pick_body(&b, lake);
+                        fill = top.sources;
                         let second = b.get(1).map_or(0, |b| b.sources);
                         format!(
                             "{seed}\t{x}\t{z}\t{est:.0}\t{}\t{}\t{}\t{}..{}\t{}..{}\t{}..{}\t/tp {} {} {}\t{second}\t{:.2}",
@@ -775,6 +797,62 @@ fn main() {
                 };
                 println!("{line}");
                 writeln!(outf, "{line}").unwrap();
+                if let Some(rf) = rf.as_mut()
+                    && fill >= real_min
+                {
+                    let l = official_line(seed, x, z, fill, lake, real_procs, &real_dir, keep_min);
+                    print!("  official: {l}");
+                    rf.write_all(l.as_bytes()).unwrap();
+                }
+            }
+        }
+        "best" => {
+            // best --in A,B [--col 5] [--top 10] [--per-seed]: the lines of result files with
+            // the largest value in column --col (1-based), at most one per seed with --per-seed
+            let ins: String = arg(&args, "--in", String::new());
+            let col: usize = arg(&args, "--col", 5);
+            let top: usize = arg(&args, "--top", 10);
+            let per_seed = args.iter().any(|a| a == "--per-seed");
+            let mut rows: Vec<(f64, String, String)> = Vec::new();
+            for f in ins.split(',').filter(|s| !s.is_empty()) {
+                for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    if let Some(v) = c.get(col.saturating_sub(1)).and_then(|v| v.parse::<f64>().ok()) {
+                        rows.push((v, c[0].to_string(), l.to_string()));
+                    }
+                }
+            }
+            rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            let mut seen = std::collections::HashSet::new();
+            let mut thresholds = [0usize; 4];
+            for (v, s, _) in &rows {
+                if !per_seed || seen.insert(s.clone()) {
+                    for (i, t) in [500_000.0, 600_000.0, 700_000.0, 750_000.0].iter().enumerate() {
+                        if v >= t {
+                            thresholds[i] += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "{} lines ({}): >= 500k {}, >= 600k {}, >= 700k {}, >= 750k {}",
+                rows.len(),
+                if per_seed { "best per seed" } else { "all" },
+                thresholds[0],
+                thresholds[1],
+                thresholds[2],
+                thresholds[3]
+            );
+            seen.clear();
+            let mut n = 0;
+            for (_, s, l) in &rows {
+                if n >= top {
+                    break;
+                }
+                if !per_seed || seen.insert(s.clone()) {
+                    println!("  {l}");
+                    n += 1;
+                }
             }
         }
         "verify-list" => {
