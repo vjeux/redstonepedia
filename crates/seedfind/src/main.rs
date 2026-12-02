@@ -459,12 +459,16 @@ fn main() {
             let version: String = arg(&args, "--version", "26.3".to_string());
             let keep_dir: String = arg(&args, "--keep-dir", "/tmp/seedfind-verify".to_string());
             let procs: u32 = arg(&args, "--processors", 16);
-            let done: std::collections::HashSet<i64> = std::fs::read_to_string(&out)
+            let done: std::collections::HashSet<(i64, i32, i32)> = std::fs::read_to_string(&out)
                 .unwrap_or_default()
                 .lines()
-                .filter_map(|l| l.split('\t').next()?.parse().ok())
+                .filter_map(|l| {
+                    let mut it = l.split('\t');
+                    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                })
                 .collect();
             let mut todo: Vec<(i64, i32, i32, f64)> = Vec::new();
+            let mut seen_in: Vec<(i64, i32, i32, f64)> = Vec::new();
             for f in ins.split(',').filter(|s| !s.is_empty()) {
                 for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
                     let c: Vec<&str> = l.split('\t').collect();
@@ -474,12 +478,38 @@ fn main() {
                     let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[3].parse::<f64>()) else {
                         continue;
                     };
-                    if v >= min && !done.contains(&s) && !todo.iter().any(|t| t.0 == s) {
+                    if v >= min {
+                        seen_in.push((s, x, z, v));
+                    }
+                    if v >= min && !done.contains(&(s, x, z)) && !todo.iter().any(|t| (t.0, t.1, t.2) == (s, x, z)) {
                         todo.push((s, x, z, v));
                     }
                 }
             }
             todo.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+            if args.iter().any(|a| a == "--copies") {
+                // the cheese and layer sums repeat (to 0.02 blocks) every 331 period blocks
+                // (21,692,416 blocks): every copy of a cavern is the same cavern, with its own
+                // noodles, pillars and aquifers
+                const COPY: i64 = 331 * 65536;
+                let lim = 29_999_000i64;
+                let base = seen_in.clone();
+                for (s, x, z, v) in base {
+                    for mx in -2i64..=2 {
+                        for mz in -2i64..=2 {
+                            let (cx, cz) = (x as i64 + mx * COPY, z as i64 + mz * COPY);
+                            if cx.abs() >= lim || cz.abs() >= lim {
+                                continue;
+                            }
+                            let key = (s, cx as i32, cz as i32);
+                            if !done.contains(&key) && !todo.iter().any(|t| (t.0, t.1, t.2) == key) {
+                                todo.push((s, cx as i32, cz as i32, v));
+                            }
+                        }
+                    }
+                }
+                todo.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+            }
             eprintln!("verify-list: {} candidates >= {min} to verify ({} already done)", todo.len(), done.len());
             let next = AtomicU64::new(0);
             let outf = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap());
