@@ -630,6 +630,63 @@ fn main() {
                 }
             }
         }
+        "lake-score-list" => {
+            // lake-score-list --in exact.tsv [--ys -40,-30,-20]: for every exact-fill line (seed x z
+            // est lake ...), the aquifer-lava score summed over the slices; prints the rank
+            // correlation of each slice set's score with the exact lake
+            let ins: String = arg(&args, "--in", String::new());
+            let ys: Vec<i32> = arg(&args, "--ys", "-30".to_string()).split(',').map(|s| s.parse().expect("--ys")).collect();
+            let step: i64 = arg(&args, "--step", 32);
+            let mut rows: Vec<(f64, f64, f64)> = Vec::new();
+            for l in std::fs::read_to_string(&ins).unwrap_or_default().lines() {
+                let c: Vec<&str> = l.split('\t').collect();
+                if c.len() < 5 {
+                    continue;
+                }
+                let (Ok(s), Ok(x), Ok(z), Ok(lake)) = (c[0].parse::<i64>(), c[1].parse::<i64>(), c[2].parse::<i64>(), c[4].parse::<f64>()) else {
+                    continue;
+                };
+                let aq = seedfind::aqlake::AqNoises::new(s as u64);
+                let one = {
+                    let m = seedfind::aqlake::open_mask(s as u64, &p, x, z, 448, step, -30);
+                    seedfind::aqlake::lake_score(&aq, &m, x, z, -30) as f64
+                };
+                let multi: f64 = ys
+                    .iter()
+                    .map(|&y| {
+                        let m = seedfind::aqlake::open_mask(s as u64, &p, x, z, 448, step, y);
+                        seedfind::aqlake::lake_score(&aq, &m, x, z, y as i64) as f64
+                    })
+                    .sum();
+                rows.push((one, multi, lake));
+            }
+            let rank = |v: Vec<f64>| -> Vec<f64> {
+                let mut idx: Vec<usize> = (0..v.len()).collect();
+                idx.sort_by(|&a, &b| v[a].partial_cmp(&v[b]).unwrap());
+                let mut r = vec![0.0; v.len()];
+                for (k, &i) in idx.iter().enumerate() {
+                    r[i] = k as f64;
+                }
+                r
+            };
+            let spearman = |a: Vec<f64>, b: Vec<f64>| -> f64 {
+                let (ra, rb) = (rank(a), rank(b));
+                let n = ra.len() as f64;
+                let (ma, mb) = (ra.iter().sum::<f64>() / n, rb.iter().sum::<f64>() / n);
+                let cov: f64 = ra.iter().zip(&rb).map(|(x, y)| (x - ma) * (y - mb)).sum();
+                let va: f64 = ra.iter().map(|x| (x - ma).powi(2)).sum();
+                let vb: f64 = rb.iter().map(|y| (y - mb).powi(2)).sum();
+                cov / (va * vb).sqrt()
+            };
+            let lakes: Vec<f64> = rows.iter().map(|r| r.2).collect();
+            println!(
+                "{} lakes: rank correlation with the exact lake: y -30 alone {:.3}, slices {:?} {:.3}",
+                rows.len(),
+                spearman(rows.iter().map(|r| r.0).collect(), lakes.clone()),
+                ys,
+                spearman(rows.iter().map(|r| r.1).collect(), lakes)
+            );
+        }
         "probe" => {
             // probe --world DIR --x X --z Z [--y0 -64 --y1 0]: the saved block states of a column
             let world = std::path::PathBuf::from(arg(&args, "--world", String::new()));

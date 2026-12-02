@@ -74,17 +74,27 @@ pub fn lake_score(aq: &AqNoises, mask: &[(i64, i64)], x: i64, z: i64, y: i64) ->
 /// threshold of 0: no bottom slide up there), each scored by its aquifer-lava area: the open
 /// points (16-block grid, all cheese octaves) whose macro cell picks lava and whose floodedness
 /// is partial. The candidates' `volume` is that area in blocks (`area` the cavern's).
+/// The slices a lake candidate is scored on (the lake spans y -51..-11; one slice at -30 alone
+/// barely ranks candidates: rank correlation with the exact lake 0.29 for these three vs 0.0
+/// within a band of the -30 score).
+pub const LAKE_YS: [i32; 3] = [-38, -30, -22];
+
 pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64) -> Vec<crate::sea::Candidate> {
     let caverns = crate::sea::scan_world_v5(seed, p);
     let aq = AqNoises::new(seed);
-    let y = p.y as i64;
     let mut out: Vec<crate::sea::Candidate> = caverns
         .into_iter()
         .take(12)
         .map(|mut c| {
-            let mask = open_mask(seed, p, c.x, c.z, 448, step, p.y);
-            let s = lake_score(&aq, &mask, c.x, c.z, y);
-            c.volume = (s as i64 * step * step) as f64;
+            // each slice stands for 8 levels: the score reads as lake blocks
+            let s: usize = LAKE_YS
+                .iter()
+                .map(|&y| {
+                    let mask = open_mask(seed, p, c.x, c.z, 448, step, y);
+                    lake_score(&aq, &mask, c.x, c.z, y as i64)
+                })
+                .sum();
+            c.volume = (s as i64 * step * step * 8) as f64;
             c
         })
         .collect();
