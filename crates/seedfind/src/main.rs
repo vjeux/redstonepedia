@@ -9,6 +9,9 @@ use seedfind::noise::NORMAL_INPUT_FACTOR;
 use seedfind::sea::{self, SeaParams};
 use seedfind::torus::NoiseTori;
 
+/// surface-scan: the time spent on the clusters' lakes (shapes, potential), summed over threads.
+static EVAL_NS: AtomicU64 = AtomicU64::new(0);
+
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     match args.iter().position(|a| a == name) {
         Some(i) => args[i + 1].parse().ok().unwrap_or_else(|| panic!("bad value for {name}")),
@@ -1069,7 +1072,7 @@ fn main() {
             let worlds: i64 = arg(&args, "--worlds", 1);
             let out: String = arg(&args, "--out", "surface.tsv".to_string());
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
-            let band: i32 = arg(&args, "--band", 256);
+            let band: i32 = arg(&args, "--band", 1024);
             let k_min: usize = arg(&args, "--k-min", 3);
             let min: u32 = arg(&args, "--min", 400);
             let sim_min: u32 = arg(&args, "--sim-min", 700);
@@ -1079,20 +1082,55 @@ fn main() {
             let real_dir: String = arg(&args, "--real-dir", "/tmp/sf/verify-surface".to_string());
             let bench_rows: i32 = arg(&args, "--bench-rows", 0);
             if bench_rows > 0 {
-                // one thread: the even-row scan alone, then whole bands
+                // the even-row scan alone (both kernels, one thread, then --bench-threads threads
+                // at once), then a whole band
                 let w = seedfind::lake::World::new(base as u64);
-                let t = Instant::now();
-                let mut v = Vec::new();
-                for r in 0..bench_rows {
-                    v.clear();
-                    seedfind::surface::row_lakes(&w, r * 2, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, &mut v);
+                for k in [0u8, 7, 6, 5, 4] {
+                    seedfind::surface::KERNEL.store(k, Ordering::Relaxed);
+                    let t = Instant::now();
+                    let mut v = Vec::new();
+                    for r in 0..bench_rows {
+                        v.clear();
+                        seedfind::surface::row_lakes(&w, r * 2, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, &mut v);
+                    }
+                    let dt = t.elapsed().as_secs_f64();
+                    println!("row kernel {k}: {:.3} ns per chunk on one thread ({} lakes in the last row)", dt * 1e9 / (bench_rows as f64 * 3_750_000.0), v.len());
                 }
-                let dt = t.elapsed().as_secs_f64();
-                println!("row_lakes: {:.3} ns per chunk ({} lakes in the last row)", dt * 1e9 / (bench_rows as f64 * 3_750_000.0), v.len());
+                seedfind::surface::KERNEL.store(arg(&args, "--kernel", 0u8), Ordering::Relaxed);
+                for (name, f) in [("v1", seedfind::surface::row_lakes_v1 as fn(&seedfind::lake::World, i32, i32, i32, &mut Vec<i32>))] {
+                    let t = Instant::now();
+                    let mut v = Vec::new();
+                    for r in 0..bench_rows {
+                        v.clear();
+                        f(&w, r * 2, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, &mut v);
+                    }
+                    let dt = t.elapsed().as_secs_f64();
+                    println!("row kernel {name}: {:.3} ns per chunk on one thread ({} lakes in the last row)", dt * 1e9 / (bench_rows as f64 * 3_750_000.0), v.len());
+                }
+                let bt: usize = arg(&args, "--bench-threads", 0);
+                if bt > 0 {
+                    let t = Instant::now();
+                    std::thread::scope(|sc| {
+                        for k in 0..bt {
+                            let w = &w;
+                            sc.spawn(move || {
+                                let mut v = Vec::new();
+                                for r in 0..bench_rows {
+                                    v.clear();
+                                    seedfind::surface::row_lakes(w, (k as i32 * bench_rows + r) * 2, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, &mut v);
+                                }
+                            });
+                        }
+                    });
+                    let dt = t.elapsed().as_secs_f64();
+                    println!("row kernel masks on {bt} threads: {:.3} ns per chunk per thread, {:.2e} chunks/s in all", dt * 1e9 * bt as f64 / (bench_rows as f64 * bt as f64 * 3_750_000.0), bench_rows as f64 * bt as f64 * 3_750_000.0 / dt);
+                }
                 let t = Instant::now();
                 let c = seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, 0, band, 99);
                 let dt = t.elapsed().as_secs_f64();
                 println!("band_clusters ({band} rows, k_min 99): {:.3} s = {:.3} ns per chunk of the band ({} clusters)", dt, dt * 1e9 / (band as f64 * 3_750_000.0), c.len());
+                let ns: Vec<f64> = seedfind::surface::BAND_NS.iter().map(|a| a.load(Ordering::Relaxed) as f64 / 1e6).collect();
+                println!("  even rows {:.0} ms, odd rows {:.0} ms, neighbor checks {:.0} ms, flood {:.0} ms", ns[0], ns[1], ns[2], ns[3]);
                 return;
             }
             let progress = format!("{out}.progress");
@@ -1179,15 +1217,21 @@ fn main() {
                             let Some(&z0) = starts.get(k) else { break };
                             let z1 = (z0 + band).min(seedfind::surface::CHUNK_MAX + 1);
                             let cl = seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, z0, z1, k_min);
+                            let te = Instant::now();
                             let mut mine = Vec::new();
                             for c in cl {
                                 sizes[c.len().min(15)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let lakes = seedfind::surface::cluster_lakes(&w, &c);
+                                let lakes = seedfind::surface::cluster_lakes_lava(&w, &c);
+                                // the union cannot hold more than all the lakes' lava together
+                                if lakes.iter().map(|l| l.shape.lava_volume()).sum::<u32>() < min {
+                                    continue;
+                                }
                                 let (v, n, x, z) = seedfind::surface::potential(&lakes);
                                 if v >= min {
                                     mine.push((v, n, x, z, c));
                                 }
                             }
+                            EVAL_NS.fetch_add(te.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             found.lock().unwrap().extend(mine);
                         });
                     }
@@ -1206,10 +1250,16 @@ fn main() {
                 let sz: Vec<String> = sizes.iter().enumerate().skip(k_min).map(|(k, n)| format!("{k}:{}", n.load(std::sync::atomic::Ordering::Relaxed))).collect();
                 let secs = t0.elapsed().as_secs_f64();
                 append(&progress, &format!("{seed}\t{}\t{}\t{secs:.0}\t{}\n", found.len(), found.first().map_or(0, |f| f.0), sz.join(" ")));
+                let ns: Vec<f64> = seedfind::surface::BAND_NS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / 1e9).collect();
+                let eval = EVAL_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
                 eprintln!(
-                    "world {seed}: {} bands in {secs:.1} s ({:.2} ns per chunk per thread); clusters by size {}; {} with potential >= {min}, best {}",
+                    "world {seed}: {} bands in {secs:.1} s ({:.2} ns per chunk per thread; thread-s: even rows {:.0}, odd rows {:.0}, neighbors {:.0}, groups {:.0}, lakes {eval:.0}); clusters by size {}; {} with potential >= {min}, best {}",
                     starts.len(),
                     secs * 1e9 * threads as f64 / (starts.len() as f64 * band as f64 * 3_750_000.0),
+                    ns[0],
+                    ns[1],
+                    ns[2],
+                    ns[3],
                     sz.join(" "),
                     found.len(),
                     found.first().map_or(0, |f| f.0)
@@ -1246,6 +1296,30 @@ fn main() {
             println!("heights {:?}; placed {}/{}; largest body {} lava blocks in {} lakes at {:?}", s.heights, s.placed, s.tried, s.volume, s.lakes, s.at);
             for r in &s.refusals {
                 println!("  lake {} (chunk {} {}) refused: {} at {:?}", r.0, lakes[r.0].cx, lakes[r.0].cz, r.1, r.2);
+            }
+            // --world DIR: each lake against a world the official server generated
+            let world: String = arg(&args, "--world", String::new());
+            if !world.is_empty() {
+                let p = std::path::PathBuf::from(&world);
+                let modern = p.join("dimensions").join("minecraft").join("overworld");
+                let mut sw = seedfind::surface::SavedWorld::new(if modern.exists() { &modern } else { &p });
+                for (i, l) in lakes.iter().enumerate() {
+                    let f = seedfind::surface::find_in_world(&mut sw, l);
+                    let refused = s.refusals.iter().any(|r| r.0 == i);
+                    println!(
+                        "  lake {i} (chunk {} {}, at {} {}): stage B h {} {}; world {}",
+                        l.cx,
+                        l.cz,
+                        l.x0(),
+                        l.z0(),
+                        s.heights[i],
+                        if refused { "refused" } else { "placed or not tried" },
+                        match f {
+                            Some((h, m, t)) => format!("{m}/{t} at h {h}"),
+                            None => "none".into(),
+                        }
+                    );
+                }
             }
         }
         "surface-verify" => {

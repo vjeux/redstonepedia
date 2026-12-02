@@ -126,6 +126,15 @@ impl LakeShape {
 
 /// `LakeFeature.place`'s grid: `nextInt(4) + 4` ellipsoids, 6 `nextDouble`s each.
 pub fn lake_shape(rng: &mut XRand) -> LakeShape {
+    lake_shape_ys(rng, 1..7)
+}
+
+/// The grid's lava half only (y 1..=3; the same draws): enough to count or union a lake's lava.
+pub fn lake_lava_shape(rng: &mut XRand) -> LakeShape {
+    lake_shape_ys(rng, 1..4)
+}
+
+fn lake_shape_ys(rng: &mut XRand, ys: std::ops::Range<usize>) -> LakeShape {
     let mut layers = [[0u16; 16]; 8];
     let count = rng.next_int_bound(4) + 4;
     for _ in 0..count {
@@ -144,7 +153,7 @@ pub fn lake_shape(rng: &mut XRand) -> LakeShape {
             for z in 1..15usize {
                 let dz = (z as f64 - pz) / hz;
                 let dz2 = dz * dz;
-                for y in 1..7usize {
+                for y in ys.clone() {
                     let dy = (y as f64 - py) / hy;
                     // Java: dx * dx + dy * dy + dz * dz, left to right.
                     let d = dx2 + dy * dy + dz2;
@@ -179,6 +188,18 @@ mod tests {
             let f = w.feature_seed(cx, 7, IDX_LAKE_LAVA_SURFACE, STEP_LAKES);
             let out = Xoroshiro::from_seed(f).next_u64();
             assert_eq!(surface_attempt(&w, cx, 7).is_some(), (out >> 40) < k);
+        }
+    }
+
+    #[test]
+    fn lava_shape_is_the_lava_half_of_the_shape() {
+        for s in 0..3000u64 {
+            let seed = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234;
+            let full = lake_shape(&mut XRand::new(seed));
+            let lava = lake_lava_shape(&mut XRand::new(seed));
+            assert_eq!(full.layers[1..4], lava.layers[1..4]);
+            assert_eq!(full.lava_volume(), lava.lava_volume());
+            assert!(lava.layers[4..].iter().all(|l| l.iter().all(|&r| r == 0)));
         }
     }
 

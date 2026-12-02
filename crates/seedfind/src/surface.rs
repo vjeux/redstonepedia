@@ -54,15 +54,43 @@ pub fn has_lake(w: &World, cx: i32, cz: i32) -> bool {
 }
 
 /// The lake chunks of row `cz` over cx in [x0, x1), ascending, appended to `out` (AVX-512: 8
-/// chunks per vector, 32 per step; else the scalar test).
+/// chunks per vector, 64 per step into a mask buffer; else the scalar test).
 pub fn row_lakes(w: &World, cz: i32, x0: i32, x1: i32, out: &mut Vec<i32>) {
     if x1 <= x0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx512dq") {
-        // SAFETY: the CPU has AVX-512 F and DQ (checked above)
-        unsafe { simd::row(w.seed, lin(w, x0, cz), 16u64.wrapping_mul(w.a), x0, (x1 - x0) as usize, out) };
+        // 4,096 chunks at a time: the masks stay in L1 (a whole row's masks, 469 KB, did not)
+        let n = (x1 - x0) as usize;
+        let step = 16u64.wrapping_mul(w.a);
+        let mut m = [0u64; 64];
+        let mut done = 0usize;
+        while done < n {
+            let words = (n - done).div_ceil(64).min(64);
+            let l0 = lin(w, x0, cz).wrapping_add(step.wrapping_mul(done as u64));
+            // SAFETY: the CPU has AVX-512 F and DQ (checked above)
+            unsafe {
+                match KERNEL.load(std::sync::atomic::Ordering::Relaxed) {
+                    4 => simd::row_masks_hybrid::<4>(w.seed, l0, step, &mut m[..words]),
+                    5 => simd::row_masks_hybrid::<5>(w.seed, l0, step, &mut m[..words]),
+                    6 => simd::row_masks_hybrid::<6>(w.seed, l0, step, &mut m[..words]),
+                    7 => simd::row_masks_hybrid::<7>(w.seed, l0, step, &mut m[..words]),
+                    _ => simd::row_masks(w.seed, l0, step, &mut m[..words]),
+                }
+            };
+            for (i, &word) in m[..words].iter().enumerate() {
+                let mut b = word;
+                while b != 0 {
+                    let j = done + i * 64 + b.trailing_zeros() as usize;
+                    if j < n {
+                        out.push(x0 + j as i32);
+                    }
+                    b &= b - 1;
+                }
+            }
+            done += words * 64;
+        }
         return;
     }
     let step = 16u64.wrapping_mul(w.a);
@@ -72,6 +100,19 @@ pub fn row_lakes(w: &World, cz: i32, x0: i32, x1: i32, out: &mut Vec<i32>) {
             out.push(cx);
         }
         l = l.wrapping_add(step);
+    }
+}
+
+/// The even-row kernel: 0 = 8 vectors per 64 chunks, V in 1..=7 = V vectors and 64 - 8 V scalar
+/// tests (`simd::row_masks_hybrid`).
+pub static KERNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `row_lakes` with the first kernel (32 chunks per step, pushing as it goes): kept to compare.
+pub fn row_lakes_v1(w: &World, cz: i32, x0: i32, x1: i32, out: &mut Vec<i32>) {
+    #[cfg(target_arch = "x86_64")]
+    if x1 > x0 && std::arch::is_x86_feature_detected!("avx512dq") {
+        // SAFETY: the CPU has AVX-512 F and DQ (checked above)
+        unsafe { simd::row(w.seed, lin(w, x0, cz), 16u64.wrapping_mul(w.a), x0, (x1 - x0) as usize, out) };
     }
 }
 
@@ -111,7 +152,65 @@ mod simd {
         let s0 = mix(lo);
         let s1 = mix(hi);
         let out = _mm512_add_epi64(_mm512_rol_epi64::<17>(_mm512_add_epi64(s0, s1)), s0);
-        _mm512_cmplt_epu64_mask(_mm512_srli_epi64::<40>(out), _mm512_set1_epi64(K200 as i64))
+        // (out >> 40) < K <=> out < K << 40 (unsigned)
+        _mm512_cmplt_epu64_mask(out, _mm512_set1_epi64((K200 << 40) as i64))
+    }
+
+    /// `row_masks` with the integer units working beside the vector ones: per 64 chunks, `V`
+    /// vectors of 8 and 64 - 8 V scalar tests.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub fn row_masks_hybrid<const V: usize>(seed: u64, l0: u64, step: u64, masks: &mut [u64]) {
+        let sv = _mm512_set1_epi64(seed as i64);
+        let s = |k: u64| step.wrapping_mul(k) as i64;
+        let lanes = _mm512_set_epi64(s(7), s(6), s(5), s(4), s(3), s(2), s(1), 0);
+        let s8 = _mm512_set1_epi64(s(8));
+        let mut offs = [0u64; 64];
+        for (j, o) in offs.iter_mut().enumerate() {
+            *o = step.wrapping_mul(j as u64);
+        }
+        let block = step.wrapping_mul(64);
+        let mut lb = l0;
+        for m in masks.iter_mut() {
+            let mut l = _mm512_add_epi64(_mm512_set1_epi64(lb as i64), lanes);
+            let mut bits = 0u64;
+            for v in 0..V {
+                bits |= (mask8(sv, l) as u64) << (8 * v);
+                l = _mm512_add_epi64(l, s8);
+            }
+            for j in 8 * V..64 {
+                bits |= (super::lake_bit(seed, lb.wrapping_add(offs[j])) as u64) << j;
+            }
+            *m = bits;
+            lb = lb.wrapping_add(block);
+        }
+    }
+
+    /// The lake masks of 64 n consecutive chunks from linear value l0 (`step` per chunk): bit j of
+    /// masks[i] is chunk 64 i + j. No calls in the loop (nothing spills): 8 vectors per step.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub fn row_masks(seed: u64, l0: u64, step: u64, masks: &mut [u64]) {
+        let sv = _mm512_set1_epi64(seed as i64);
+        let s = |k: u64| step.wrapping_mul(k) as i64;
+        let mut l = _mm512_add_epi64(_mm512_set1_epi64(l0 as i64), _mm512_set_epi64(s(7), s(6), s(5), s(4), s(3), s(2), s(1), 0));
+        let s8 = _mm512_set1_epi64(s(8));
+        for m in masks.iter_mut() {
+            let l1 = _mm512_add_epi64(l, s8);
+            let l2 = _mm512_add_epi64(l1, s8);
+            let l3 = _mm512_add_epi64(l2, s8);
+            let l4 = _mm512_add_epi64(l3, s8);
+            let l5 = _mm512_add_epi64(l4, s8);
+            let l6 = _mm512_add_epi64(l5, s8);
+            let l7 = _mm512_add_epi64(l6, s8);
+            *m = mask8(sv, l) as u64
+                | (mask8(sv, l1) as u64) << 8
+                | (mask8(sv, l2) as u64) << 16
+                | (mask8(sv, l3) as u64) << 24
+                | (mask8(sv, l4) as u64) << 32
+                | (mask8(sv, l5) as u64) << 40
+                | (mask8(sv, l6) as u64) << 48
+                | (mask8(sv, l7) as u64) << 56;
+            l = _mm512_add_epi64(l7, s8);
+        }
     }
 
     /// The lakes of `n` consecutive chunks from x0 (linear value l0, `step` per chunk).
@@ -148,6 +247,21 @@ mod simd {
         }
     }
 
+    /// The lake masks of chunks `xs` (a multiple of 8 long) of a row whose `16 cz b` is `lz`:
+    /// bit j of masks[k] is xs[8 k + j].
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub fn at_masks(seed: u64, a: u64, lz: u64, xs: &[i32], masks: &mut [u8]) {
+        let sv = _mm512_set1_epi64(seed as i64);
+        let av = _mm512_set1_epi64(a as i64);
+        let zv = _mm512_set1_epi64(lz as i64);
+        for (c, m) in xs.chunks_exact(8).zip(masks.iter_mut()) {
+            // SAFETY: c holds 8 i32 (32 bytes); loadu has no alignment need
+            let x = _mm512_cvtepi32_epi64(unsafe { _mm256_loadu_si256(c.as_ptr() as *const __m256i) });
+            let l = _mm512_add_epi64(_mm512_mullo_epi64(_mm512_slli_epi64::<4>(x), av), zv);
+            *m = mask8(sv, l);
+        }
+    }
+
     /// The lake test of chunks `xs` of a row whose `16 cz b` is `lz`.
     #[target_feature(enable = "avx512f,avx512dq")]
     pub fn at(seed: u64, a: u64, lz: u64, xs: &[i32], out: &mut Vec<bool>) {
@@ -170,32 +284,61 @@ mod simd {
 
 /// The lakes of odd row `o` next to the lakes of rows `o - 1` and `o + 1` (sorted), and along
 /// the odd row's own lakes found that way.
-fn odd_row(w: &World, o: i32, above: &[i32], below: &[i32], x0: i32, x1: i32) -> Vec<i32> {
-    // x - 1, x, x + 1 for every lake of the two even rows, merged in order, each once
-    let mut cand: Vec<i32> = Vec::with_capacity(3 * (above.len() + below.len()));
-    let (mut i, mut j) = (0, 0);
-    while i < above.len() || j < below.len() {
-        let x = if j >= below.len() || (i < above.len() && above[i] <= below[j]) {
-            i += 1;
-            above[i - 1]
-        } else {
-            j += 1;
-            below[j - 1]
-        };
-        for c in x - 1..=x + 1 {
-            if c >= x0 && c < x1 && cand.last().is_none_or(|&l| c > l) {
-                cand.push(c);
+fn odd_row(w: &World, o: i32, above: &[i32], below: &[i32], x0: i32, x1: i32, found: &mut Vec<i32>) {
+    #[cfg(target_arch = "x86_64")]
+    let simd = std::arch::is_x86_feature_detected!("avx512dq");
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd = false;
+    let lz = lin(w, 0, o);
+    found.clear();
+    // x - 1, x, x + 1 for every lake of the two even rows (a chunk next to two lakes is read
+    // twice: cheaper than merging), 64 lakes (192 chunks) at a time: the buffers stay in L1
+    let mut cand = [0i32; 192];
+    let mut masks = [0u8; 24];
+    let lakes: Vec<&[i32]> = vec![above, below];
+    for part in lakes {
+        for blk in part.chunks(64) {
+            let n = 3 * blk.len();
+            for (i, &x) in blk.iter().enumerate() {
+                cand[3 * i] = x - 1;
+                cand[3 * i + 1] = x;
+                cand[3 * i + 2] = x + 1;
+            }
+            let padded = n.div_ceil(8) * 8;
+            for c in &mut cand[n..padded] {
+                *c = x0 - 1;
+            }
+            if simd {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: the CPU has AVX-512 F and DQ (checked above)
+                unsafe {
+                    simd::at_masks(w.seed, w.a, lz, &cand[..padded], &mut masks[..padded / 8])
+                };
+            } else {
+                for (k, m) in masks[..padded / 8].iter_mut().enumerate() {
+                    *m = (0..8).fold(0u8, |acc, j| acc | (has_lake(w, cand[8 * k + j], o) as u8) << j);
+                }
+            }
+            for (k, &m) in masks[..padded / 8].iter().enumerate() {
+                let mut m = m;
+                while m != 0 {
+                    let x = cand[8 * k + m.trailing_zeros() as usize];
+                    if x >= x0 && x < x1 {
+                        found.push(x);
+                    }
+                    m &= m - 1;
+                }
             }
         }
     }
-    let bits = lakes_at(w, o, &cand);
-    let mut found: Vec<i32> = cand.iter().zip(&bits).filter(|(_, b)| **b).map(|(x, _)| *x).collect();
-    // along the odd row past the candidates (a run of lakes in the odd row itself)
+    found.sort_unstable();
+    found.dedup();
+    // along the odd row past them (a run of lakes in the odd row itself)
     let mut extra = Vec::new();
-    for &x in &found {
+    for &x in found.iter() {
         for dir in [-1, 1] {
             let mut y = x + dir;
-            while y >= x0 && y < x1 && cand.binary_search(&y).is_err() && !extra.contains(&y) && has_lake(w, y, o) {
+            while y >= x0 && y < x1 && found.binary_search(&y).is_err() && !extra.contains(&y) && has_lake(w, y, o) {
                 extra.push(y);
                 y += dir;
             }
@@ -204,87 +347,166 @@ fn odd_row(w: &World, o: i32, above: &[i32], below: &[i32], x0: i32, x1: i32) ->
     found.extend(extra);
     found.sort_unstable();
     found.dedup();
-    found
+}
+
+/// Union-find over a band's non-isolated lakes.
+#[derive(Default)]
+struct Uf {
+    parent: Vec<u32>,
+    size: Vec<u32>,
+}
+
+impl Uf {
+    fn find(&mut self, mut i: u32) -> u32 {
+        while self.parent[i as usize] != i {
+            let p = self.parent[i as usize];
+            self.parent[i as usize] = self.parent[p as usize];
+            i = p;
+        }
+        i
+    }
+
+    fn union(&mut self, a: u32, b: u32) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        let (big, small) = if self.size[ra as usize] >= self.size[rb as usize] { (ra, rb) } else { (rb, ra) };
+        self.parent[small as usize] = big;
+        self.size[big as usize] += self.size[small as usize];
+    }
 }
 
 /// Stage A over a band: the clusters (8-connected lake chunks, at least `k_min`) whose first
 /// row is in [z0, z1), over cx in [x0, x1); each as its chunks.
+/// Stage A's time by part (ns, summed over threads): even rows, odd rows, neighbor checks, the
+/// clusters' flood.
+pub static BAND_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn add_ns(i: usize, t: std::time::Instant) {
+    BAND_NS[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn band_clusters(w: &World, x0: i32, x1: i32, z0: i32, z1: i32, k_min: usize) -> Vec<Vec<(i32, i32)>> {
     // rows z0 - 2 .. z1 + 16: a cluster starting in the band is seen whole (none is 16 rows tall)
     let (ra, rb) = ((z0 - 2).max(CHUNK_MIN), (z1 + 16).min(CHUNK_MAX + 1));
-    let mut rows: HashMap<i32, Vec<i32>> = HashMap::new();
-    let even = |r: i32, rows: &mut HashMap<i32, Vec<i32>>| {
-        if r >= CHUNK_MIN && r <= CHUNK_MAX && !rows.contains_key(&r) {
-            let mut v = Vec::new();
-            row_lakes(w, r, x0, x1, &mut v);
-            rows.insert(r, v);
-        }
-    };
-    let mut nodes: Vec<(i32, i32)> = Vec::new();
-    for r in ra..rb {
-        // rows r - 1, r, r + 1 must exist; odd rows need their even neighbors
-        for q in [r - 2, r - 1, r, r + 1, r + 2] {
-            if q.rem_euclid(2) == 0 {
-                even(q, &mut rows);
-            }
-        }
-        for q in [r - 1, r, r + 1] {
-            if q.rem_euclid(2) == 1 && q >= CHUNK_MIN && q <= CHUNK_MAX && !rows.contains_key(&q) {
-                let e = Vec::new();
-                let v = odd_row(w, q, rows.get(&(q - 1)).unwrap_or(&e), rows.get(&(q + 1)).unwrap_or(&e), x0, x1);
-                rows.insert(q, v);
-            }
-        }
-        let e = Vec::new();
-        let (up, cur, down) = (rows.get(&(r - 1)).unwrap_or(&e), rows.get(&r).unwrap_or(&e), rows.get(&(r + 1)).unwrap_or(&e));
-        let (mut iu, mut id) = (0, 0);
-        for (i, &cx) in cur.iter().enumerate() {
-            while iu < up.len() && up[iu] < cx - 1 {
-                iu += 1;
-            }
-            while id < down.len() && down[id] < cx - 1 {
-                id += 1;
-            }
-            let side = (i > 0 && cur[i - 1] == cx - 1) || (i + 1 < cur.len() && cur[i + 1] == cx + 1);
-            if side || (iu < up.len() && up[iu] <= cx + 1) || (id < down.len() && down[id] <= cx + 1) {
-                nodes.push((cx, r));
-            }
-        }
-        rows.retain(|&q, _| q >= r - 2);
+    // every buffer is the thread's own and reused: fresh 75 KB rows per row made 170 threads
+    // fight over page faults
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
     }
-    // 8-connected clusters of the non-isolated lakes
-    let index: HashMap<(i32, i32), usize> = nodes.iter().enumerate().map(|(i, &p)| (p, i)).collect();
-    let mut seen = vec![false; nodes.len()];
-    let mut out = Vec::new();
-    let mut stack = Vec::new();
-    for s in 0..nodes.len() {
-        if seen[s] {
-            continue;
-        }
-        seen[s] = true;
-        stack.push(s);
-        let mut members = Vec::new();
-        while let Some(i) = stack.pop() {
-            let (cx, cz) = nodes[i];
-            members.push((cx, cz));
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(&j) = index.get(&(cx + dx, cz + dz)) {
-                        if !seen[j] {
-                            seen[j] = true;
-                            stack.push(j);
-                        }
-                    }
+    SCRATCH.with(|s| {
+        let s = &mut *s.borrow_mut();
+        let Scratch { pool, uf, pos, prev, curn } = s;
+        uf.parent.clear();
+        uf.size.clear();
+        pos.clear();
+        prev.clear();
+        curn.clear();
+        let mut rows: HashMap<i32, Vec<i32>> = HashMap::new();
+        let take = |pool: &mut Vec<Vec<i32>>| {
+            let mut v = pool.pop().unwrap_or_else(|| Vec::with_capacity(32 * 1024));
+            v.clear();
+            v
+        };
+        for r in ra..rb {
+            // rows r - 1, r, r + 1 must exist; odd rows need their even neighbors
+            for q in [r - 2, r - 1, r, r + 1, r + 2] {
+                if q.rem_euclid(2) == 0 && q >= CHUNK_MIN && q <= CHUNK_MAX && !rows.contains_key(&q) {
+                    let t = std::time::Instant::now();
+                    let mut v = take(pool);
+                    row_lakes(w, q, x0, x1, &mut v);
+                    rows.insert(q, v);
+                    add_ns(0, t);
                 }
             }
+            for q in [r - 1, r, r + 1] {
+                if q.rem_euclid(2) == 1 && q >= CHUNK_MIN && q <= CHUNK_MAX && !rows.contains_key(&q) {
+                    let t = std::time::Instant::now();
+                    let e = Vec::new();
+                    let mut v = take(pool);
+                    odd_row(w, q, rows.get(&(q - 1)).unwrap_or(&e), rows.get(&(q + 1)).unwrap_or(&e), x0, x1, &mut v);
+                    rows.insert(q, v);
+                    add_ns(1, t);
+                }
+            }
+            let t = std::time::Instant::now();
+            let e = Vec::new();
+            let (up, cur, down) = (rows.get(&(r - 1)).unwrap_or(&e), rows.get(&r).unwrap_or(&e), rows.get(&(r + 1)).unwrap_or(&e));
+            let (mut iu, mut id, mut ip) = (0, 0, 0);
+            curn.clear();
+            for (i, &cx) in cur.iter().enumerate() {
+                while iu < up.len() && up[iu] < cx - 1 {
+                    iu += 1;
+                }
+                while id < down.len() && down[id] < cx - 1 {
+                    id += 1;
+                }
+                let side = (i > 0 && cur[i - 1] == cx - 1) || (i + 1 < cur.len() && cur[i + 1] == cx + 1);
+                if !(side || (iu < up.len() && up[iu] <= cx + 1) || (id < down.len() && down[id] <= cx + 1)) {
+                    continue;
+                }
+                // a node: joined to its neighbors in this row (to the left) and the row above
+                let n = uf.parent.len() as u32;
+                uf.parent.push(n);
+                uf.size.push(1);
+                pos.push((cx, r));
+                if let Some(&(px, pn)) = curn.last() {
+                    if px == cx - 1 {
+                        uf.union(n, pn);
+                    }
+                }
+                while ip < prev.len() && prev[ip].0 < cx - 1 {
+                    ip += 1;
+                }
+                let mut k = ip;
+                while k < prev.len() && prev[k].0 <= cx + 1 {
+                    uf.union(n, prev[k].1);
+                    k += 1;
+                }
+                curn.push((cx, n));
+            }
+            std::mem::swap(prev, curn);
+            let old: Vec<i32> = rows.keys().copied().filter(|&q| q < r - 2).collect();
+            for q in old {
+                if let Some(v) = rows.remove(&q) {
+                    pool.push(v);
+                }
+            }
+            add_ns(2, t);
         }
-        let top = members.iter().map(|m| m.1).min().unwrap();
-        if members.len() >= k_min && top >= z0 && top < z1 && top > ra {
-            members.sort_by_key(|&(x, z)| (z, x));
-            out.push(members);
+        pool.extend(rows.into_values());
+        let t = std::time::Instant::now();
+        // the clusters of k_min or more whose first row is in the band
+        let mut groups: HashMap<u32, Vec<(i32, i32)>> = HashMap::new();
+        for i in 0..pos.len() as u32 {
+            let root = uf.find(i);
+            if uf.size[root as usize] as usize >= k_min {
+                groups.entry(root).or_default().push(pos[i as usize]);
+            }
         }
-    }
-    out
+        let mut out = Vec::new();
+        for (_, mut members) in groups {
+            let top = members.iter().map(|m| m.1).min().unwrap();
+            if top >= z0 && top < z1 && top > ra {
+                members.sort_by_key(|&(x, z)| (z, x));
+                out.push(members);
+            }
+        }
+        out.sort();
+        add_ns(3, t);
+        out
+    })
+}
+
+/// A stage-A thread's reused buffers.
+#[derive(Default)]
+struct Scratch {
+    pool: Vec<Vec<i32>>,
+    uf: Uf,
+    pos: Vec<(i32, i32)>,
+    prev: Vec<(i32, u32)>,
+    curn: Vec<(i32, u32)>,
 }
 
 /// The lakes of a cluster's chunks (the placement draws and the lake's grid).
@@ -294,6 +516,18 @@ pub fn cluster_lakes(w: &World, chunks: &[(i32, i32)]) -> Vec<PlacedLake> {
         .filter_map(|&(cx, cz)| {
             let mut a = surface_attempt(w, cx, cz)?;
             let shape = lake_shape(&mut a.rng);
+            Some(PlacedLake { cx, cz, ox: a.ox, oz: a.oz, shape })
+        })
+        .collect()
+}
+
+/// `cluster_lakes` with only the lava half of each grid (stage A: twice as fast).
+pub fn cluster_lakes_lava(w: &World, chunks: &[(i32, i32)]) -> Vec<PlacedLake> {
+    chunks
+        .iter()
+        .filter_map(|&(cx, cz)| {
+            let mut a = surface_attempt(w, cx, cz)?;
+            let shape = crate::lake::lake_lava_shape(&mut a.rng);
             Some(PlacedLake { cx, cz, ox: a.ox, oz: a.oz, shape })
         })
         .collect()
