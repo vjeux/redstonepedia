@@ -214,6 +214,46 @@ fn main() {
                 .collect();
             let f = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap());
             let pf = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&progress).unwrap());
+            // stage B inline: worlds whose estimate is >= --exact-min get the exact noise fill of
+            // each copy, one line per copy in --exact-out, on a worker beside the scan
+            let exact_min: f64 = arg(&args, "--exact-min", 420_000.0);
+            let exact_out: String = arg(&args, "--exact-out", format!("{out}.exact"));
+            let exact_threads: usize = arg(&args, "--exact-threads", 8);
+            let mut ef = std::fs::OpenOptions::new().create(true).append(true).open(&exact_out).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<(i64, i64, i64, f64)>();
+            let exact_tx = Mutex::new(tx);
+            let exact_worker = std::thread::spawn(move || {
+                for (seed, x, z, est) in rx {
+                    const COPY: i64 = 331 * 65536;
+                    for mx in -2i64..=2 {
+                        for mz in -2i64..=2 {
+                            let (cx, cz) = (x + mx * COPY, z + mz * COPY);
+                            if cx.abs() >= 29_999_000 || cz.abs() >= 29_999_000 {
+                                continue;
+                            }
+                            let (cx, cz) = (cx as i32, cz as i32);
+                            let h = 448;
+                            let l = match seedfind::verify::exact_bodies(seed, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h, exact_threads) {
+                                Ok(bs) => {
+                                    let top = bs.first().cloned().unwrap_or_default();
+                                    format!(
+                                        "{seed}\t{cx}\t{cz}\t{est:.0}\t{}\t{}\t{}\t/tp {} {} {}\t{}\n",
+                                        top.sources,
+                                        top.columns,
+                                        top.touches_edge,
+                                        top.at[0],
+                                        top.at[1] + 1,
+                                        top.at[2],
+                                        bs.get(1).map_or(0, |b| b.sources)
+                                    )
+                                }
+                                Err(e) => format!("{seed}\t{cx}\t{cz}\t{est:.0}\terror\t{e:#}\n"),
+                            };
+                            ef.write_all(l.as_bytes()).unwrap();
+                        }
+                    }
+                }
+            });
             let t0 = Instant::now();
             let best = Mutex::new(0f64);
             let worlds = AtomicU64::new(0);
@@ -255,6 +295,10 @@ fn main() {
                             }
                             line.push('\n');
                             f.lock().unwrap().write_all(line.as_bytes()).unwrap();
+                            if k.volume >= exact_min {
+                                // stage B runs beside the scan (a batch must not wait on it)
+                                let _ = exact_tx.lock().unwrap().send((seed, k.x, k.z, k.volume));
+                            }
                             let mut b = best.lock().unwrap();
                             if k.volume > *b {
                                 *b = k.volume;
@@ -284,6 +328,9 @@ fn main() {
                     worlds.load(Ordering::Relaxed) as f64 / t0.elapsed().as_secs_f64()
                 );
             }
+            // let the stage-B worker finish its queue
+            drop(exact_tx);
+            exact_worker.join().unwrap();
         }
         "sea-debug" => {
             let seed: i64 = arg(&args, "--seed", 0);
