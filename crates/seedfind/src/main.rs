@@ -457,7 +457,7 @@ fn main() {
             let dt = t0.elapsed().as_secs_f64();
             let ph: Vec<f64> = sea::PHASE_NS.iter().map(|a| a.load(Ordering::Relaxed) as f64 / 1e6 / (to - from) as f64).collect();
             if ph.iter().any(|&v| v > 0.0) {
-                eprintln!("phases per world (ms, v5): blobs {:.1} (planes {:.1}, smoothing {:.1}), patches {:.1}, pairs {:.1}", ph[0], ph[4], ph[5], ph[1], ph[2]);
+                eprintln!("phases per world (ms, v5): blobs {:.1} (planes {:.1}, smoothing {:.1}), patches {:.1}, pairs {:.1}, lake score {:.1}", ph[0], ph[4], ph[5], ph[1], ph[2], ph[3]);
             }
             let mut r = res.into_inner().unwrap();
             r.sort_by_key(|e| e.0);

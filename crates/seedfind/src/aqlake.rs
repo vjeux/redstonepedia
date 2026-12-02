@@ -51,14 +51,30 @@ impl AqNoises {
 pub fn open_mask(seed: u64, p: &SeaParams, x: i64, z: i64, half: i64, step: i64, y: i32) -> Vec<(i64, i64)> {
     let cheese = make_noise(seed, &p.cheese);
     let layer = make_noise(seed, &p.layer);
+    open_mask_with(&cheese, &layer, p, x, z, half, step, y)
+}
+
+/// `open_mask` with the noises given: the cheese and layer planes come from the coherent plane
+/// evaluator (`accumulate_plane`, f32: ~0.7 ns per sample and octave, 50x the point sampler).
+#[allow(clippy::too_many_arguments)]
+pub fn open_mask_with(cheese: &NormalNoise, layer: &NormalNoise, p: &SeaParams, x: i64, z: i64, half: i64, step: i64, y: i32) -> Vec<(i64, i64)> {
+    use crate::coarse::{accumulate_plane, octave_terms};
+    let n = (2 * half / step + 1) as usize;
+    let (x0, z0) = ((x - half) as i32, (z - half) as i32);
+    let mut c = vec![0f32; n * n];
+    let mut l = vec![0f32; n * n];
+    for t in octave_terms(cheese, p.cheese.xz_scale, p.cheese.y_scale, 99) {
+        accumulate_plane(&t, y, x0, z0, step as i32, n, n, &mut c);
+    }
+    for t in octave_terms(layer, p.layer.xz_scale, p.layer.y_scale, 99) {
+        accumulate_plane(&t, y, x0, z0, step as i32, n, n, &mut l);
+    }
     let mut out = Vec::new();
-    for dz in (-half..=half).step_by(step as usize) {
-        for dx in (-half..=half).step_by(step as usize) {
-            let (bx, bz) = ((x + dx) as f64, (z + dz) as f64);
-            let c = cheese.get_value(bx * p.cheese.xz_scale, y as f64 * p.cheese.y_scale, bz * p.cheese.xz_scale);
-            let l = layer.get_value(bx * p.layer.xz_scale, y as f64 * p.layer.y_scale, bz * p.layer.xz_scale);
-            if proxy_g(c, l) < 0.0 {
-                out.push((dx, dz));
+    for iz in 0..n {
+        for ix in 0..n {
+            let i = iz * n + ix;
+            if proxy_g(c[i] as f64, l[i] as f64) < 0.0 {
+                out.push((ix as i64 * step - half, iz as i64 * step - half));
             }
         }
     }
@@ -81,7 +97,10 @@ pub const LAKE_YS: [i32; 3] = [-38, -30, -22];
 
 pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64) -> Vec<crate::sea::Candidate> {
     let caverns = crate::sea::scan_world_v5(seed, p);
+    let t = std::time::Instant::now();
     let aq = AqNoises::new(seed);
+    let cheese = make_noise(seed, &p.cheese);
+    let layer = make_noise(seed, &p.layer);
     let mut out: Vec<crate::sea::Candidate> = caverns
         .into_iter()
         .take(12)
@@ -90,7 +109,7 @@ pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64) -> Vec<crate::sea::C
             let s: usize = LAKE_YS
                 .iter()
                 .map(|&y| {
-                    let mask = open_mask(seed, p, c.x, c.z, 448, step, y);
+                    let mask = open_mask_with(&cheese, &layer, p, c.x, c.z, 448, step, y);
                     lake_score(&aq, &mask, c.x, c.z, y as i64)
                 })
                 .sum();
@@ -99,5 +118,6 @@ pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64) -> Vec<crate::sea::C
         })
         .collect();
     out.sort_by(|a, b| b.volume.partial_cmp(&a.volume).unwrap());
+    crate::sea::PHASE_NS[3].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     out
 }
