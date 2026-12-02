@@ -260,8 +260,8 @@ fn main() {
                                 continue;
                             }
                             let (cx, cz) = (cx as i32, cz as i32);
-                            let h = if lake { 320 } else { 448 };
-                            let (ylo, yhi) = if lake { (-60, -8) } else { (seedfind::verify::MIN_Y, 0) };
+                            let h = 448;
+                            let (ylo, yhi) = if lake { (-56, -8) } else { (seedfind::verify::MIN_Y, 0) };
                             let l = match seedfind::verify::exact_bodies(seed, cx - h, cx + h, ylo, yhi, cz - h, cz + h, exact_threads) {
                                 Ok(bs) => {
                                     let top = pick(&bs);
@@ -287,7 +287,7 @@ fn main() {
                     for (cx, cz, fill) in for_real {
                         let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{cx}_{cz}"));
                         let t = Instant::now();
-                        let h = 448;
+                        let h = if lake { 640 } else { 448 };
                         let res = seedfind::verify::generate_area("26.3", seed, cx, cz, h, &keep, real_procs)
                             .and_then(|dim| seedfind::verify::lava_bodies(&dim, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h));
                         let l = match res {
