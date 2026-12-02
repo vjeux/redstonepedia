@@ -392,6 +392,20 @@ fn main() {
             // let the stage-B worker finish its queue
             drop(exact_tx);
             exact_worker.join().unwrap();
+            // the run's summary on stdout (a finished run's output is its report): the best
+            // official-server counts and the best exact fills so far
+            for (what, file, col) in [("official server", &real_out, 4usize), ("exact fill", &exact_out, 4usize)] {
+                let mut rows: Vec<(u64, String)> = std::fs::read_to_string(file)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|l| Some((l.split('\t').nth(col)?.parse().ok()?, l.to_string())))
+                    .collect();
+                rows.sort_by(|a, b| b.0.cmp(&a.0));
+                println!("best {what} counts ({file}):");
+                for (_, l) in rows.iter().take(8) {
+                    println!("  {l}");
+                }
+            }
         }
         "sea-debug" => {
             let seed: i64 = arg(&args, "--seed", 0);
