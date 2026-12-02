@@ -18,9 +18,100 @@
 //! above y -10 that reaches the sky (its top block is the column's highest non-air block).
 
 use crate::cluster::{components, PlacedLake};
+use crate::coarse::{accumulate_plane, octave_terms, OctaveTerm};
 use crate::lake::{lake_shape, surface_attempt, World, IDX_LAKE_LAVA_SURFACE, STEP_LAKES};
+use crate::noise::NormalNoise;
 use crate::rng::mix_stafford13;
 use std::collections::HashMap;
+
+/// The overworld's continentalness noise, `minecraft:continentalness` read at (x/4, 0, z/4) (the
+/// game adds a coordinate shift of a few blocks, left out): the oceans are its low values.
+pub fn continents_noise(seed: u64) -> NormalNoise {
+    crate::sea::make_noise(
+        seed,
+        &crate::sea::NoiseSpec {
+            name: "minecraft:continentalness".into(),
+            first_octave: -9,
+            amplitudes: vec![1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+            xz_scale: 0.25,
+            y_scale: 0.0,
+        },
+    )
+}
+
+/// The overworld's erosion noise, `minecraft:erosion` read at (x/4, 0, z/4): flat land is its
+/// high values, mountains its low ones.
+pub fn erosion_noise(seed: u64) -> NormalNoise {
+    crate::sea::make_noise(
+        seed,
+        &crate::sea::NoiseSpec { name: "minecraft:erosion".into(), first_octave: -9, amplitudes: vec![1.0, 1.0, 0.0, 1.0, 1.0], xz_scale: 0.25, y_scale: 0.0 },
+    )
+}
+
+/// Bins of the region filter's table: 0.1 wide over [-1.5, 1.5).
+pub const RBIN: f32 = 0.1;
+pub const RBINS: usize = 30;
+
+pub fn rbin(v: f32) -> usize {
+    (((v + 1.5) / RBIN).floor().max(0.0) as usize).min(RBINS - 1)
+}
+
+/// Stage A's region filter: coarse maps of the continentalness and erosion noises (their lowest
+/// `octaves` per Perlin sum) every `step` blocks; a map cell is scanned only when the bin of its
+/// corners' mean continentalness and erosion is kept (`keep[c_bin * RBINS + e_bin]`): oceans,
+/// mountains and hills, where lakes rarely or never place, are not tested at all. A filter that
+/// drops real lakes on purpose: the table comes from `surface-terrain`, which measures where
+/// lakes place (stage B) and keeps the bins that give the most merged lakes per chunk tested.
+pub struct RegionFilter<'a> {
+    pub cont: Vec<OctaveTerm<'a>>,
+    pub eros: Vec<OctaveTerm<'a>>,
+    pub step: i32,
+    pub keep: Vec<bool>,
+}
+
+impl<'a> RegionFilter<'a> {
+    pub fn new(c: &'a NormalNoise, e: &'a NormalNoise, octaves: usize, step: i32, keep: Vec<bool>) -> Self {
+        Self { cont: octave_terms(c, 0.25, 0.0, octaves), eros: octave_terms(e, 0.25, 0.0, octaves), step, keep }
+    }
+
+    /// Both maps at blocks (x0 + step i, z0 + step k), i < nx, k < nz (`[k nx + i]`).
+    pub fn maps(&self, x0: i32, z0: i32, nx: usize, nz: usize, mc: &mut Vec<f32>, me: &mut Vec<f32>) {
+        for (terms, out) in [(&self.cont, &mut *mc), (&self.eros, &mut *me)] {
+            out.clear();
+            out.resize(nx * nz, 0.0);
+            for t in terms.iter() {
+                accumulate_plane(t, 0, x0, z0, self.step, nx, nz, out);
+            }
+        }
+    }
+
+    /// The mean continentalness and erosion of the 4 corners of the cell holding block (x, z).
+    pub fn cell_means(&self, x: i32, z: i32) -> (f32, f32) {
+        let (cx, cz) = (x.div_euclid(self.step) * self.step, z.div_euclid(self.step) * self.step);
+        let (mut mc, mut me) = (Vec::new(), Vec::new());
+        self.maps(cx, cz, 2, 2, &mut mc, &mut me);
+        (mc.iter().sum::<f32>() / 4.0, me.iter().sum::<f32>() / 4.0)
+    }
+
+    pub fn keeps(&self, c: f32, e: f32) -> bool {
+        self.keep[rbin(c) * RBINS + rbin(e)]
+    }
+
+    /// The table from a file of `c_bin e_bin` lines (the kept bins).
+    pub fn read_keep(path: &str) -> anyhow::Result<Vec<bool>> {
+        let mut keep = vec![false; RBINS * RBINS];
+        for l in std::fs::read_to_string(path)?.lines() {
+            let f: Vec<usize> = l.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if let [c, e] = f[..] {
+                keep[c.min(RBINS - 1) * RBINS + e.min(RBINS - 1)] = true;
+            }
+        }
+        Ok(keep)
+    }
+}
+
+/// Grid columns tested and skipped by the region filter (stage A's counters).
+pub static SKIP_COLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Chunk coordinates of the world inside the border (blocks -29,999,984..29,999,983).
 pub const CHUNK_MIN: i32 = -1_875_000;
@@ -104,7 +195,9 @@ pub fn row_lakes(w: &World, cz: i32, x0: i32, x1: i32, out: &mut Vec<i32>) {
 }
 
 /// The even-row kernel: 0 = 8 vectors per 64 chunks, V in 1..=7 = V vectors and 64 - 8 V scalar
-/// tests (`simd::row_masks_hybrid`).
+/// tests (`simd::row_masks_hybrid`). Measured: no faster than 0; nor is running scalar threads
+/// on the SMT siblings of vector threads (8.2e10 chunks/s per box against 1.06e11 for 174
+/// vector threads: the scalar thread slows its sibling more than it adds).
 pub static KERNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The lake chunks among x0 + s j (j < n) of row `cz`, ascending, appended to `out` (s = 1: a
@@ -170,6 +263,28 @@ impl Neighbors {
         Self { offs, simd }
     }
 
+    /// `mask` of every chunk (x, z) of `xs` at once (one target-feature call for the row).
+    pub fn masks(&self, w: &World, z: i32, xs: &[i32], out: &mut Vec<u8>) {
+        out.clear();
+        if self.simd {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the CPU has AVX-512 F and DQ (checked in new)
+            unsafe {
+                simd::neighbors_many(w.seed, w.a, lin(w, 0, z), &self.offs, xs, out)
+            };
+        } else {
+            out.extend(xs.iter().map(|&x| self.mask(w, x, z)));
+            return;
+        }
+        // the world's edges drop the neighbors outside
+        let edge_row = z <= CHUNK_MIN || z >= CHUNK_MAX;
+        for (o, &x) in out.iter_mut().zip(xs) {
+            if edge_row || x <= CHUNK_MIN || x >= CHUNK_MAX {
+                *o = self.mask(w, x, z);
+            }
+        }
+    }
+
     /// Bit i set when neighbor `NEIGHBORS[i]` of chunk (x, z) is inside the world and draws a lake.
     pub fn mask(&self, w: &World, x: i32, z: i32) -> u8 {
         let lc = lin(w, x, z);
@@ -226,28 +341,192 @@ impl Grid {
     }
 }
 
+/// Stage A's ocean filter. The continentalness noise is, at y 0, the sum of two period tori:
+/// every octave of its first Perlin sum repeats every 524,288 blocks, the second sum is read at
+/// k = 1.0181 times the input (`torus`), so the world's field is first(x, z) + second(kx, kz).
+/// Both tori are sampled once per world (every `step` blocks, the lowest `octaves` octaves per
+/// sum), the field is read on a coarse lattice (`dx` x `dz` blocks) one lattice row at a time (the
+/// two torus rows it needs blended first: the reads along the row are then two 1D lerps), and a
+/// lattice cell whose 4 corners are all below `thr` is ocean: its chunks are not tested. No big
+/// lake (stage B >= 450) has been found below continentalness -0.2 (`surface-where`): 38% of the
+/// world's area.
+pub struct OceanFilter {
+    pub first: crate::torus::Torus,
+    pub second: crate::torus::Torus,
+    pub thr: f32,
+    pub dx: i32,
+    pub dz: i32,
+}
+
+/// A Perlin sum of the continentalness noise over its whole period, sampled on `threads`.
+fn cont_torus(p: &crate::noise::PerlinNoise, vf: f64, step: i32, octaves: usize, threads: usize) -> crate::torus::Torus {
+    let per = crate::torus::period(p, 0.25) as i64;
+    assert!(per % step as i64 == 0, "period {per} step {step}");
+    let n = (per / step as i64) as usize;
+    let mut vals = vec![0f32; n * n];
+    let terms: Vec<OctaveTerm> = crate::torus::perlin_terms(p, vf, 0.25, 0.0).into_iter().take(octaves).collect();
+    let rows_per = n.div_ceil(threads.max(1));
+    std::thread::scope(|sc| {
+        for (si, strip) in vals.chunks_mut(rows_per * n).enumerate() {
+            let terms = &terms;
+            sc.spawn(move || {
+                let rows = strip.len() / n;
+                for t in terms {
+                    accumulate_plane(t, 0, 0, (si * rows_per) as i32 * step, step, n, rows, strip);
+                }
+            });
+        }
+    });
+    crate::torus::Torus { period: per, step, n, vals }
+}
+
+impl OceanFilter {
+    pub fn new(seed: u64, step: i32, octaves: usize, thr: f32, dx: i32, dz: i32, threads: usize) -> Self {
+        let nn = continents_noise(seed);
+        let first = cont_torus(&nn.first, nn.value_factor, step, octaves, threads);
+        let second = cont_torus(&nn.second, nn.value_factor, step, octaves, threads);
+        Self { first, second, thr, dx, dz }
+    }
+
+    /// The field at block (x, z) (bilinear in both tori).
+    pub fn value(&self, x: i32, z: i32) -> f32 {
+        let k = crate::noise::NORMAL_INPUT_FACTOR;
+        self.first.at(x as f64, z as f64) + self.second.at(k * x as f64, k * z as f64)
+    }
+
+    /// The field at blocks (x0 + dx i, z), i < n, into `out` (`r1`, `r2`: scratch).
+    pub fn row(&self, z: i32, x0: i32, n: usize, out: &mut Vec<f32>, r1: &mut Vec<f32>, r2: &mut Vec<f32>) {
+        let k = crate::noise::NORMAL_INPUT_FACTOR;
+        // the torus row each sum needs at this z, blended
+        for (t, zz, r) in [(&self.first, z as f64, &mut *r1), (&self.second, k * z as f64, &mut *r2)] {
+            let zs = zz.rem_euclid(t.period as f64) / t.step as f64;
+            let (iz, fz) = (zs.floor() as usize % t.n, (zs - zs.floor()) as f32);
+            let (a, b) = (&t.vals[iz * t.n..(iz + 1) * t.n], &t.vals[((iz + 1) % t.n) * t.n..((iz + 1) % t.n + 1) * t.n]);
+            r.clear();
+            r.extend(a.iter().zip(b).map(|(&a, &b)| a + fz * (b - a)));
+        }
+        // along the row: both reads advance by a constant, wrapped at the torus size
+        let (n1, n2) = (self.first.n as f64, self.second.n as f64);
+        let mut u = (x0 as f64).rem_euclid(self.first.period as f64) / self.first.step as f64;
+        let mut v = (k * x0 as f64).rem_euclid(self.second.period as f64) / self.second.step as f64;
+        let (du, dv) = (self.dx as f64 / self.first.step as f64, k * self.dx as f64 / self.second.step as f64);
+        out.clear();
+        for _ in 0..n {
+            let (iu, iv) = (u as usize, v as usize);
+            let (fu, fv) = ((u - iu as f64) as f32, (v - iv as f64) as f32);
+            let (ju, jv) = (if iu + 1 == r1.len() { 0 } else { iu + 1 }, if iv + 1 == r2.len() { 0 } else { iv + 1 });
+            out.push(r1[iu] + fu * (r1[ju] - r1[iu]) + r2[iv] + fv * (r2[jv] - r2[iv]));
+            u += du;
+            if u >= n1 {
+                u -= n1;
+            }
+            v += dv;
+            if v >= n2 {
+                v -= n2;
+            }
+        }
+    }
+
+    /// Whether the lattice cell holding block (x, z) is skipped (its 4 corners below thr).
+    pub fn skips(&self, x: i32, z: i32) -> bool {
+        let (cx, cz) = (x.div_euclid(self.dx) * self.dx, z.div_euclid(self.dz) * self.dz);
+        [(cx, cz), (cx + self.dx, cz), (cx, cz + self.dz), (cx + self.dx, cz + self.dz)].iter().all(|&(a, b)| self.value(a, b) < self.thr)
+    }
+}
+
+/// A stage-A thread's ocean rows: the two lattice rows around the current grid row, the scratch
+/// of `OceanFilter::row`, and the open runs of grid columns.
+#[derive(Default)]
+struct OceanRows {
+    row0: Vec<f32>,
+    row1: Vec<f32>,
+    r1: Vec<f32>,
+    r2: Vec<f32>,
+    runs: Vec<(i32, i32)>,
+}
+
 /// Stage A on a sparse grid (its rows j0..j1): the lake test on the grid's chunks only, each lake
 /// found with a lake among its 8 neighbors grown into its whole 8-connected cluster of lake
 /// chunks. A cluster of k chunks holds a grid chunk with probability ~k / s^2, so per chunk tested
 /// this finds k/2 times more k-clusters than scanning whole rows (which reads half the chunks of
 /// the world to find each cluster once). Each cluster of `k_min` or more is reported once: from
-/// its first grid chunk (by z, then x).
-pub fn grid_clusters(w: &World, g: &Grid, j0: i32, j1: i32, k_min: usize) -> Vec<Vec<(i32, i32)>> {
+/// its first grid chunk (by z, then x). With `ocean`, the grid chunks of ocean cells are not tested.
+pub fn grid_clusters(w: &World, g: &Grid, j0: i32, j1: i32, k_min: usize, ocean: Option<&OceanFilter>) -> Vec<Vec<(i32, i32)>> {
+    thread_local! {
+        static ROWS: std::cell::RefCell<OceanRows> = std::cell::RefCell::new(OceanRows::default());
+    }
     let nb = Neighbors::new(w);
     let cols = g.columns();
     let mut hits: Vec<i32> = Vec::with_capacity(cols / 150 + 64);
+    let mut hmasks: Vec<u8> = Vec::with_capacity(cols / 150 + 64);
     let mut members: Vec<(i32, i32)> = Vec::with_capacity(16);
     let mut stack: Vec<(i32, i32, u8)> = Vec::with_capacity(16);
     let mut out = Vec::new();
-    for j in j0..j1.min(g.rows()) {
+    let j1 = j1.min(g.rows());
+    if j0 >= j1 {
+        return out;
+    }
+    ROWS.with(|rb| {
+    let OceanRows { row0, row1, r1, r2, runs } = &mut *rb.borrow_mut();
+    let mut band = i32::MIN;
+    for j in j0..j1 {
         let z = g.z0 + g.s * j;
         let t = std::time::Instant::now();
         hits.clear();
-        row_lakes_stride(w, z, g.x0, cols, g.s, &mut hits);
+        match ocean {
+            None => row_lakes_stride(w, z, g.x0, cols, g.s, &mut hits),
+            Some(of) => {
+                let (dx, dz) = (of.dx, of.dz);
+                let mx0 = (16 * g.x0).div_euclid(dx) * dx;
+                let nxm = ((16 * g.x1 - mx0) / dx + 2) as usize;
+                let k = (16 * z).div_euclid(dz);
+                if k != band {
+                    let tm = std::time::Instant::now();
+                    // the lattice rows k and k + 1 (row k + 1 of the band above is reused)
+                    if k == band + 1 {
+                        std::mem::swap(row0, row1);
+                    } else {
+                        of.row(k * dz, mx0, nxm, row0, r1, r2);
+                    }
+                    of.row((k + 1) * dz, mx0, nxm, row1, r1, r2);
+                    band = k;
+                    // the runs of open cells, as grid column ranges
+                    runs.clear();
+                    let open = |i: usize| row0[i].max(row0[i + 1]).max(row1[i]).max(row1[i + 1]) >= of.thr;
+                    let mut i = 0;
+                    while i + 1 < nxm {
+                        if !open(i) {
+                            i += 1;
+                            continue;
+                        }
+                        let ia = i;
+                        while i + 1 < nxm && open(i) {
+                            i += 1;
+                        }
+                        // cells [ia, i): blocks [mx0 + ia dx, mx0 + i dx), chunks / 16 (exact: dx and
+                        // mx0 are multiples of 16), then the grid columns inside
+                        let (cxa, cxb) = ((mx0 + ia as i32 * dx) / 16, (mx0 + i as i32 * dx) / 16);
+                        let ja = ((cxa - g.x0).max(0) + g.s - 1) / g.s;
+                        let jb = (((cxb - g.x0).max(0) + g.s - 1) / g.s).min(cols as i32);
+                        if jb > ja {
+                            runs.push((ja, jb));
+                        }
+                    }
+                    add_ns(2, tm);
+                }
+                let mut tested = 0u64;
+                for &(ja, jb) in runs.iter() {
+                    row_lakes_stride(w, z, g.x0 + g.s * ja, (jb - ja) as usize, g.s, &mut hits);
+                    tested += (jb - ja) as u64;
+                }
+                SKIP_COLS[0].fetch_add(tested, std::sync::atomic::Ordering::Relaxed);
+                SKIP_COLS[1].fetch_add(cols as u64 - tested, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         add_ns(0, t);
         let t = std::time::Instant::now();
-        for &x in &hits {
-            let m = nb.mask(w, x, z);
+        nb.masks(w, z, &hits, &mut hmasks);
+        for (&x, &m) in hits.iter().zip(hmasks.iter()) {
             if m == 0 {
                 continue;
             }
@@ -281,6 +560,7 @@ pub fn grid_clusters(w: &World, g: &Grid, j0: i32, j1: i32, k_min: usize) -> Vec
         }
         add_ns(1, t);
     }
+    });
     out
 }
 
@@ -421,6 +701,18 @@ mod simd {
             }
             l = _mm512_add_epi64(l, s8);
             i += 8;
+        }
+    }
+
+    /// `neighbors` of every chunk x of `xs` in a row whose `16 cz b` is `lz` (a = the world's x
+    /// scale), appended to `out`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub fn neighbors_many(seed: u64, a: u64, lz: u64, offs: &[u64; 8], xs: &[i32], out: &mut Vec<u8>) {
+        let sv = _mm512_set1_epi64(seed as i64);
+        let o = _mm512_set_epi64(offs[7] as i64, offs[6] as i64, offs[5] as i64, offs[4] as i64, offs[3] as i64, offs[2] as i64, offs[1] as i64, offs[0] as i64);
+        for &x in xs {
+            let lc = ((x as i64 * 16) as u64).wrapping_mul(a).wrapping_add(lz);
+            out.push(mask8(sv, _mm512_add_epi64(_mm512_set1_epi64(lc as i64), o)));
         }
     }
 
@@ -1126,7 +1418,7 @@ mod tests {
         // every 8-connected cluster of >= 2 lake chunks that holds a grid chunk, each once
         let w = World::new(77);
         let g = Grid { s: 4, x0: -3000, x1: 3000, z0: -400, z1: 400 };
-        let mut got = grid_clusters(&w, &g, 0, g.rows(), 2);
+        let mut got = grid_clusters(&w, &g, 0, g.rows(), 2, None);
         got.sort();
         let mut lakes = std::collections::HashSet::new();
         for cz in g.z0 - 30..g.z1 + 30 {

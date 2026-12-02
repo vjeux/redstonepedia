@@ -1077,6 +1077,15 @@ fn main() {
             // their clusters (surface::grid_clusters); 1 = whole rows (band_clusters)
             let grid: i32 = arg(&args, "--grid", 8);
             let grid_rows: i32 = arg(&args, "--grid-rows", 64);
+            // --region FILE: scan only the map cells whose (continentalness, erosion) bin is in the
+            // table (surface-terrain --out); --region-step / --region-octaves: the maps
+            // --ocean THR: do not test the chunks of ocean cells (the continentalness noise below THR
+            // at all 4 corners of a --ocean-dx x --ocean-dz block cell; surface::OceanFilter)
+            let ocean_thr: Option<f32> = args.iter().position(|a| a == "--ocean").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
+            let ocean_step: i32 = arg(&args, "--ocean-step", 64);
+            let ocean_octaves: usize = arg(&args, "--ocean-octaves", 5);
+            let ocean_dx: i32 = arg(&args, "--ocean-dx", 1024);
+            let ocean_dz: i32 = arg(&args, "--ocean-dz", 512);
             let k_min: usize = arg(&args, "--k-min", 3);
             let min: u32 = arg(&args, "--min", 400);
             let sim_min: u32 = arg(&args, "--sim-min", 700);
@@ -1211,6 +1220,13 @@ fn main() {
                 let t0 = Instant::now();
                 let w = seedfind::lake::World::new(seed as u64);
                 let gridv = seedfind::surface::Grid::world(grid.max(1));
+                // the ocean filter's tori for this world (when --ocean is given)
+                let tb = Instant::now();
+                let of = ocean_thr.map(|thr| seedfind::surface::OceanFilter::new(seed as u64, ocean_step, ocean_octaves, thr, ocean_dx, ocean_dz, threads));
+                let tori_secs = tb.elapsed().as_secs_f64();
+                let rf = of.as_ref();
+                seedfind::surface::SKIP_COLS[0].store(0, Ordering::Relaxed);
+                seedfind::surface::SKIP_COLS[1].store(0, Ordering::Relaxed);
                 let starts: Vec<i32> = if grid > 1 {
                     (0..gridv.rows()).step_by(grid_rows as usize).take(bands_limit).collect()
                 } else {
@@ -1228,7 +1244,7 @@ fn main() {
                             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(&z0) = starts.get(k) else { break };
                             let cl = if grid > 1 {
-                                seedfind::surface::grid_clusters(&w, &gridv, z0, z0 + grid_rows, k_min)
+                                seedfind::surface::grid_clusters(&w, &gridv, z0, z0 + grid_rows, k_min, rf)
                             } else {
                                 let z1 = (z0 + band).min(seedfind::surface::CHUNK_MAX + 1);
                                 seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, z0, z1, k_min)
@@ -1268,8 +1284,10 @@ fn main() {
                 append(&progress, &format!("{seed}\t{}\t{}\t{secs:.0}\t{}\n", found.len(), found.first().map_or(0, |f| f.0), sz.join(" ")));
                 let ns: Vec<f64> = seedfind::surface::BAND_NS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / 1e9).collect();
                 let eval = EVAL_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
+                let (kept, dropped) = (seedfind::surface::SKIP_COLS[0].load(Ordering::Relaxed) as f64, seedfind::surface::SKIP_COLS[1].load(Ordering::Relaxed) as f64);
+                let region_note = if rf.is_some() { format!("; ocean filter: {:.1}% of the grid tested, tori {tori_secs:.2} s, lattice rows {:.0} thread-s", 100.0 * kept / (kept + dropped).max(1.0), ns[2]) } else { String::new() };
                 eprintln!(
-                    "world {seed}: {} tasks in {secs:.1} s ({:.2} ns per chunk tested per thread, {:.3} per chunk of the world; thread-s: rows {:.0}, odd rows or neighbors {:.0}, neighbor checks {:.0}, groups {:.0}, lakes {eval:.0}); clusters by size {}; {} with potential >= {min}, best {}",
+                    "world {seed}: {} tasks in {secs:.1} s ({:.2} ns per chunk tested per thread, {:.3} per chunk of the world; thread-s: rows {:.0}, odd rows or neighbors {:.0}, neighbor checks {:.0}, groups {:.0}, lakes {eval:.0}); clusters by size {}; {} with potential >= {min}, best {}{region_note}",
                     starts.len(),
                     secs * 1e9 * threads as f64 / tested,
                     secs * 1e9 * threads as f64 / covered,
@@ -1415,6 +1433,314 @@ fn main() {
                     q(0.9),
                     hs[hs.len() - 1],
                     at63
+                );
+            }
+        }
+        "surface-terrain" => {
+            // surface-terrain --seeds A..B [--samples 5000] [--threads 64] [--step 2048]
+            // [--octaves 3] [--k 3] [--map-cost 0.05] [--min-n 40] [--out region.txt]: random lake
+            // spots of each world (as surface-census) through stage B, binned by the region
+            // filter's cell means of continentalness and erosion. Per bin: its share of the spots
+            // (= of the world's area) and how often a lake is placed there (p). The bins sorted by
+            // p, and for each prefix: the area kept, the placed lakes kept, and the gain in merged
+            // k-lake groups per thread-second against scanning everything,
+            // (sum_kept a p^k / sum_all a p^k) / (area kept + map cost). --out writes the prefix
+            // with the best gain (bins of at least --min-n spots only): the scan's --region.
+            let seeds: String = arg(&args, "--seeds", "1..10".to_string());
+            let (sa, sb) = seeds.split_once("..").map(|(a, b)| (a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap())).unwrap_or((1, 10));
+            let samples: usize = arg(&args, "--samples", 5000);
+            let threads: usize = arg(&args, "--threads", 64);
+            let step: i32 = arg(&args, "--step", 2048);
+            let octaves: usize = arg(&args, "--octaves", 3);
+            let k: i32 = arg(&args, "--k", 3);
+            let map_cost: f64 = arg(&args, "--map-cost", 0.05);
+            let min_n: u32 = arg(&args, "--min-n", 40);
+            let outp: String = arg(&args, "--out", String::new());
+            use seedfind::surface::{rbin, RBIN, RBINS};
+            // per spot: continentalness, erosion (cell means) and 0 water, 1 refused otherwise, 2 placed
+            let all: Mutex<Vec<(f32, f32, u8)>> = Mutex::new(Vec::new());
+            let t0 = Instant::now();
+            for seed in sa..=sb {
+                let w = seedfind::lake::World::new(seed as u64);
+                let wg = worldgen26::WorldGen::new(seed).unwrap();
+                let (cn, en) = (seedfind::surface::continents_noise(seed as u64), seedfind::surface::erosion_noise(seed as u64));
+                let rf = seedfind::surface::RegionFilter::new(&cn, &en, octaves, step, vec![true; RBINS * RBINS]);
+                let mut spots = Vec::new();
+                let mut r = 0x5151_7272u64 ^ (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut v = Vec::new();
+                while spots.len() < samples {
+                    r = seedfind::rng::mix_stafford13(r.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                    let z = seedfind::surface::CHUNK_MIN + (r % 3_750_000) as i32;
+                    let x0 = seedfind::surface::CHUNK_MIN + ((r >> 32) % (3_750_000 - 4096)) as i32;
+                    v.clear();
+                    seedfind::surface::row_lakes(&w, z, x0, x0 + 4096, &mut v);
+                    if let Some(&x) = v.first() {
+                        spots.push((x, z));
+                    }
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|sc| {
+                    for _ in 0..threads {
+                        sc.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(x, z)) = spots.get(i) else { break };
+                            let pl = seedfind::surface::cluster_lakes(&w, &[(x, z)]);
+                            let s = seedfind::surface::simulate(&wg, &pl, 1);
+                            let o = if s.placed == 1 {
+                                2
+                            } else if s.refusals.first().is_some_and(|r| r.1.starts_with("water")) {
+                                0
+                            } else {
+                                1
+                            };
+                            let (c, e) = rf.cell_means(pl[0].x0(), pl[0].z0());
+                            all.lock().unwrap().push((c, e, o));
+                        });
+                    }
+                });
+            }
+            let all = all.into_inner().unwrap();
+            let total = all.len() as f64;
+            let mut n = vec![0u32; RBINS * RBINS];
+            let mut water = vec![0u32; RBINS * RBINS];
+            let mut placed = vec![0u32; RBINS * RBINS];
+            for &(c, e, o) in &all {
+                let b = rbin(c) * RBINS + rbin(e);
+                n[b] += 1;
+                water[b] += (o == 0) as u32;
+                placed[b] += (o == 2) as u32;
+            }
+            let total_placed: u32 = placed.iter().sum();
+            let p = |b: usize| placed[b] as f64 / n[b].max(1) as f64;
+            let merged_all: f64 = (0..RBINS * RBINS).map(|b| n[b] as f64 / total * p(b).powi(k)).sum();
+            println!(
+                "{} lake spots of seeds {sa}..{sb} in {:.0} s: {:.1}% on water, {:.1}% placed (maps: {octaves} octaves every {step} blocks)",
+                all.len(),
+                t0.elapsed().as_secs_f64(),
+                100.0 * water.iter().sum::<u32>() as f64 / total,
+                100.0 * total_placed as f64 / total
+            );
+            // the marginals: by continentalness, by erosion
+            for (name, by_c) in [("continentalness", true), ("erosion", false)] {
+                let mut line = format!("  by {name}:");
+                for i in 0..RBINS {
+                    let bins: Vec<usize> = (0..RBINS).map(|j| if by_c { i * RBINS + j } else { j * RBINS + i }).collect();
+                    let (nn, ww, pp): (u32, u32, u32) = bins.iter().fold((0, 0, 0), |a, &b| (a.0 + n[b], a.1 + water[b], a.2 + placed[b]));
+                    if nn >= 30 {
+                        line.push_str(&format!(" {:+.1}: {} w{:.0}% p{:.3};", i as f32 * RBIN - 1.5, nn, 100.0 * ww as f64 / nn as f64, pp as f64 / nn as f64));
+                    }
+                }
+                println!("{line}");
+            }
+            // the eligible bins by placement rate
+            let mut order: Vec<usize> = (0..RBINS * RBINS).filter(|&b| n[b] >= min_n).collect();
+            order.sort_by(|&a, &b| p(b).partial_cmp(&p(a)).unwrap().then(n[b].cmp(&n[a])));
+            println!("  bin (continentalness, erosion)   spots  water  placed     p | prefix: area  placed kept  gain (k={k}, map cost {map_cost})");
+            let (mut area, mut pk, mut merged) = (0f64, 0u32, 0f64);
+            let mut best = (0f64, 0usize);
+            for (i, &b) in order.iter().enumerate() {
+                area += n[b] as f64 / total;
+                pk += placed[b];
+                merged += n[b] as f64 / total * p(b).powi(k);
+                let gain = (merged / merged_all) / (area + map_cost);
+                if gain > best.0 {
+                    best = (gain, i + 1);
+                }
+                let (cb, eb) = (b / RBINS, b % RBINS);
+                if i < 40 || i + 1 == order.len() {
+                    println!(
+                        "  [{:+.1},{:+.1}) x [{:+.1},{:+.1})  {:6} {:5.1}% {:6} {:5.3} | {:5.1}%  {:5.1}%  {:6.2}",
+                        cb as f32 * RBIN - 1.5,
+                        cb as f32 * RBIN - 1.4,
+                        eb as f32 * RBIN - 1.5,
+                        eb as f32 * RBIN - 1.4,
+                        n[b],
+                        100.0 * water[b] as f64 / n[b] as f64,
+                        placed[b],
+                        p(b),
+                        100.0 * area,
+                        100.0 * pk as f64 / total_placed.max(1) as f64,
+                        gain
+                    );
+                }
+            }
+            let kept: Vec<usize> = order[..best.1].to_vec();
+            let karea: f64 = kept.iter().map(|&b| n[b] as f64 / total).sum();
+            let kplaced: u32 = kept.iter().map(|&b| placed[b]).sum();
+            println!(
+                "best: the first {} bins: {:.1}% of the area, {:.1}% of the placed lakes, gain {:.2}x in merged {k}-lake groups per thread-second",
+                best.1,
+                100.0 * karea,
+                100.0 * kplaced as f64 / total_placed.max(1) as f64,
+                best.0
+            );
+            if !outp.is_empty() {
+                let mut f = std::fs::File::create(&outp).unwrap();
+                for b in kept {
+                    writeln!(f, "{} {}", b / RBINS, b % RBINS).unwrap();
+                }
+                println!("wrote {outp}");
+            }
+        }
+        "surface-where" => {
+            // surface-where --in A.sim,B.sim [--min 450]: where stage B's big lakes are: each
+            // .sim line (seed x z potential volume ...) with a volume >= --min gets its
+            // continentalness and erosion (all octaves, at the lake), tabulated by bin with the
+            // bin's share of the world's area (from random points of the same worlds)
+            let ins: String = arg(&args, "--in", String::new());
+            let min: u32 = arg(&args, "--min", 450);
+            use seedfind::surface::{rbin, RBIN, RBINS};
+            let mut rows: Vec<(i64, i32, i32, u32)> = Vec::new();
+            for f in ins.split(',').filter(|s| !s.is_empty()) {
+                for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    if c.len() < 5 {
+                        continue;
+                    }
+                    let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[4].parse::<u32>()) else { continue };
+                    if v >= min {
+                        rows.push((s, x, z, v));
+                    }
+                }
+            }
+            rows.sort();
+            // per seed: the lakes' bins, and the area's bins from 200 random points
+            let mut lake_c = vec![[0u32; 3]; RBINS];
+            let mut lake_e = vec![[0u32; 3]; RBINS];
+            let mut area_c = vec![0u32; RBINS];
+            let mut area_e = vec![0u32; RBINS];
+            let (mut nseeds, mut r) = (0, 0x7777u64);
+            let mut i = 0;
+            while i < rows.len() {
+                let seed = rows[i].0;
+                let (cn, en) = (seedfind::surface::continents_noise(seed as u64), seedfind::surface::erosion_noise(seed as u64));
+                let rf = seedfind::surface::RegionFilter::new(&cn, &en, 99, 1, vec![]);
+                let value = |x: i32, z: i32| {
+                    let (mut mc, mut me) = (Vec::new(), Vec::new());
+                    rf.maps(x, z, 1, 1, &mut mc, &mut me);
+                    (mc[0], me[0])
+                };
+                while i < rows.len() && rows[i].0 == seed {
+                    let (_, x, z, v) = rows[i];
+                    let (c, e) = value(x, z);
+                    for (t, thr) in [450u32, 500, 520].iter().enumerate() {
+                        if v >= *thr {
+                            lake_c[rbin(c)][t] += 1;
+                            lake_e[rbin(e)][t] += 1;
+                        }
+                    }
+                    i += 1;
+                }
+                for _ in 0..200 {
+                    r = seedfind::rng::mix_stafford13(r.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                    let x = -29_999_000 + (r % 59_998_000) as i32;
+                    let z = -29_999_000 + ((r >> 32) % 59_998_000) as i32;
+                    let (c, e) = value(x, z);
+                    area_c[rbin(c)] += 1;
+                    area_e[rbin(e)] += 1;
+                }
+                nseeds += 1;
+            }
+            let tot: [u32; 3] = [0, 1, 2].map(|t| lake_c.iter().map(|b| b[t]).sum());
+            let atot = area_c.iter().sum::<u32>().max(1) as f64;
+            println!("{} lakes (stage B) >= {min} in {nseeds} worlds: {} >= 450, {} >= 500, {} >= 520", rows.len(), tot[0], tot[1], tot[2]);
+            for (name, lakes, area) in [("continentalness", &lake_c, &area_c), ("erosion", &lake_e, &area_e)] {
+                println!("  by {name}: bin  area | lakes >= 450, 500, 520 (share; share / area)");
+                for b in 0..RBINS {
+                    if area[b] == 0 && lakes[b][0] == 0 {
+                        continue;
+                    }
+                    let a = area[b] as f64 / atot;
+                    let mut s = format!("    {:+.1}  {:5.1}% |", b as f32 * RBIN - 1.5, 100.0 * a);
+                    for t in 0..3 {
+                        let sh = lakes[b][t] as f64 / tot[t].max(1) as f64;
+                        s.push_str(&format!(" {:5} ({:5.1}%; {:4.2})", lakes[b][t], 100.0 * sh, if a > 0.0 { sh / a } else { 0.0 }));
+                    }
+                    println!("{s}");
+                }
+            }
+        }
+        "surface-ocean" => {
+            // surface-ocean --in A.sim,B.sim [--levels -0.45,-0.4,-0.35,-0.3,-0.25,-0.2] [--dx 1024]
+            // [--dz 512] [--step 64] [--octaves 5]: the ocean filter against stage B's big lakes:
+            // per threshold, the share of the world's area it skips (random cells of the same
+            // worlds) and how many lakes >= 450 / 500 / 520 it would have skipped
+            let ins: String = arg(&args, "--in", String::new());
+            let thrs: Vec<f32> = arg(&args, "--levels", "-0.45,-0.4,-0.35,-0.3,-0.25,-0.2".to_string()).split(',').filter_map(|v| v.parse().ok()).collect();
+            let (dx, dz): (i32, i32) = (arg(&args, "--dx", 1024), arg(&args, "--dz", 512));
+            let (step, octaves): (i32, usize) = (arg(&args, "--step", 64), arg(&args, "--octaves", 5));
+            let threads: usize = arg(&args, "--threads", 64);
+            let mut rows: Vec<(i64, i32, i32, u32)> = Vec::new();
+            for f in ins.split(',').filter(|s| !s.is_empty()) {
+                for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    if c.len() < 5 {
+                        continue;
+                    }
+                    let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[4].parse::<u32>()) else { continue };
+                    if v >= 450 {
+                        rows.push((s, x, z, v));
+                    }
+                }
+            }
+            rows.sort();
+            // per lake and per random cell: the largest of its cell's 4 corners
+            let mut lakes: Vec<(f32, u32)> = Vec::new();
+            let mut area: Vec<f32> = Vec::new();
+            let (mut r, mut nseeds, mut err, mut nerr) = (0x3131u64, 0, 0f64, 0);
+            let t0 = Instant::now();
+            let mut i = 0;
+            while i < rows.len() {
+                let seed = rows[i].0;
+                let of = seedfind::surface::OceanFilter::new(seed as u64, step, octaves, 0.0, dx, dz, threads);
+                let cmax = |x: i32, z: i32| {
+                    let (cx, cz) = (x.div_euclid(dx) * dx, z.div_euclid(dz) * dz);
+                    [(cx, cz), (cx + dx, cz), (cx, cz + dz), (cx + dx, cz + dz)].iter().map(|&(a, b)| of.value(a, b)).fold(f32::MIN, f32::max)
+                };
+                while i < rows.len() && rows[i].0 == seed {
+                    lakes.push((cmax(rows[i].1, rows[i].2), rows[i].3));
+                    i += 1;
+                }
+                let nn = seedfind::surface::continents_noise(seed as u64);
+                let terms = seedfind::coarse::octave_terms(&nn, 0.25, 0.0, 99);
+                for _ in 0..300 {
+                    r = seedfind::rng::mix_stafford13(r.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                    let x = -29_999_000 + (r % 59_998_000) as i32;
+                    let z = -29_999_000 + ((r >> 32) % 59_998_000) as i32;
+                    area.push(cmax(x, z));
+                    if nseeds < 5 {
+                        // the tori against the noise itself (all octaves)
+                        let mut v = vec![0f32; 1];
+                        for t in &terms {
+                            seedfind::coarse::accumulate_plane(t, 0, x, z, 1, 1, 1, &mut v);
+                        }
+                        err += (v[0] - of.value(x, z)).abs() as f64;
+                        nerr += 1;
+                    }
+                }
+                nseeds += 1;
+            }
+            println!(
+                "{} lakes (stage B >= 450) in {nseeds} worlds, {:.0} s; the tori ({octaves} octaves every {step} blocks) differ from the noise by {:.3} on average",
+                lakes.len(),
+                t0.elapsed().as_secs_f64(),
+                err / nerr.max(1) as f64
+            );
+            println!("  threshold  area skipped  lakes lost >= 450   >= 500   >= 520  (cells {dx} x {dz} blocks)");
+            for &thr in &thrs {
+                let skipped = area.iter().filter(|&&m| m < thr).count() as f64 / area.len().max(1) as f64;
+                let lost = |min: u32| (lakes.iter().filter(|l| l.0 < thr && l.1 >= min).count(), lakes.iter().filter(|l| l.1 >= min).count());
+                let (a, b, c) = (lost(450), lost(500), lost(520));
+                println!(
+                    "  {thr:+.2}      {:5.1}%        {:3} of {:3}      {:2} of {:2}  {:2} of {:2}   speedup if free: {:.2}x",
+                    100.0 * skipped,
+                    a.0,
+                    a.1,
+                    b.0,
+                    b.1,
+                    c.0,
+                    c.1,
+                    (1.0 - a.0 as f64 / a.1.max(1) as f64) / (1.0 - skipped)
                 );
             }
         }

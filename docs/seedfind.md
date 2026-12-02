@@ -103,6 +103,14 @@ when `/dev/shm` is small (a 1,300 x 1,300 area is ~90 MB):
 
 The second search (vjeux 2026-12-02): the largest lava lake **on the surface**.
 
+| seed | lava sources (official 26.3 server) | where |
+|---|---|---|
+| 1000019 | **587** (3 lakes at y 63, 286 blocks open to the sky) | /tp -24238093 63 1206909 |
+| 135 | 543 (3 lakes at y 72) | /tp -28286543 72 1815191 |
+| 1002778 | 541 | /tp 81904 65 20540303 |
+| 132 | 534 (4 lakes at y 64) | /tp -18243086 64 11611132 |
+| 4 | 521 (3 lakes) | /tp -15813013 63 22664240 |
+
 - **One lake.** `lake_lava_surface`: at most one per chunk, rarity 1/200 (the first float of the
   chunk's feature seed: its decoration seed + 1 + 10000 for the LAKES step's second feature),
   `in_square`, the WORLD_SURFACE_WG heightmap, every surface biome (deep_dark alone lacks it).
@@ -110,27 +118,42 @@ The second search (vjeux 2026-12-02): the largest lava lake **on the surface**.
   air the rest. The ellipsoids never reach the box's first row and column, so a lake holds at most
   13 x 13 x 3 = 507 lava blocks; over 10M draws: mean 93, 99.9999% 267, largest 295
   (`seedfind surface-stats`). It is placed only when every block next to its lava half is solid
-  (or the same lava) and nothing next to its air half is a liquid: flat or hollow ground. In 12
-  worlds the official server generated, 21 of 344 lake chunks held a lake.
+  (or the same lava) and nothing next to its air half is a liquid: flat or hollow ground. Of
+  50,000 random lake spots (`surface-census`, `surface-terrain`), 46% sit on water (always
+  refused), 45% are refused on slopes and overhangs and 8.8% are placed (stage B; the official
+  server places ~6%: carvers).
 - **Merged lakes.** Lakes of neighboring chunks (diagonals too) at one height union into one body;
   at different heights the later one's check fails where they meet. So the big ones are clusters
   of lake chunks on flat ground at one height. A world has about 32M clusters of 3 lake chunks,
   900k of 4, 26k of 5, 740 of 6 and 20 of 7.
-- **Stage A** (`surface::band_clusters`): the lake test of 8 chunks per AVX-512 vector (two
-  Stafford mixes and one Xoroshiro output each), even rows whole and odd rows only next to lakes
-  (only the clusters lying in one odd row are missed), clusters of 3 or more lake chunks scored
-  by the largest union of their lava at one height (`potential`): ~2 ns per chunk per thread, a
-  whole world (1.4e13 chunks) in ~165 s on a 174-core box.
+- **Stage A** (`surface::grid_clusters`, `--grid 8`): the lake test (two Stafford mixes and one
+  Xoroshiro output per chunk, 8 chunks per AVX-512 vector) on every 8th chunk of every 8th row;
+  each lake with a lake among its 8 neighbors is grown into its whole cluster. A k-chunk cluster
+  holds a grid chunk with probability k/64, so per chunk tested this finds k/2 times more
+  k-clusters than testing whole rows: a world in ~2.3 s per 174-core box (1.74 ns per chunk per
+  thread, 1.06e11 chunks/s per box), ~7,000 worlds an hour on 5 boxes. Clusters of 3 or more are
+  scored by the largest union of their lava at one height (`potential`, an upper bound of the
+  merged lake). `--grid 1` tests whole rows (`band_clusters`, ~80 s a world).
 - **Stage B** (`surface::simulate`): the exact noise fill (`worldgen26`) gives each lake's height
   and the blocks its border check reads; the lakes are placed in chunk order and the largest
   6-connected body of their lava is the estimate. Against the 12 official worlds: 19 of 21 placed
   lakes right, 2 placed that were not and 2 missed (carvers, which the fill lacks).
 - **Stage C** (`surface-verify`): the official server; the largest lava body open to the sky.
-  It counted 399 and 385 where stage B said 399 and 385 (seed 1).
+  It counted 399 and 385 where stage B said 399 and 385 (seed 1), and 587 for seed 1000019's 587.
 
-`seedfind surface-scan --base 1 --machine M --machines 5 --worlds 2000 --threads 170 --min 350
---sim-min 350 --real-min 450 --sim-workers 16 --out surf-mM.tsv`: stage A on whole worlds (seeds
-1 + M + 5 i, resumable per world: `.progress` with the cluster counts by size), every cluster with
-a potential >= `--min` in the file, stage B on those >= `--sim-min` (`.sim`: seed x z potential
-lava lakes placed tried heights /tp) and stage C on those >= `--real-min` (`.real`: seed x z
-potential sim sources flowing open /tp secs).
+What did not pay (measured 2026-12-02):
+- **Skipping oceans or mountains in stage A.** No stage-B lake >= 450 lies below continentalness
+  -0.2 (38% of the world: `surface-where` over 611 of them), but that noise varies within ~128
+  blocks: even one 128-block cell per chunk tested skips only 19% of the area when all 4 of its
+  corners must be ocean, and reading the noise costs about as much as the ~1 ns chunk test it
+  saves (`surface-ocean`, `--ocean`; coarse maps of continentalness and erosion every 2 km cost
+  more than the whole scan and barely predict where lakes place: `surface-terrain`).
+- **Scalar tests on the SMT siblings of the vector threads**: 8.2e10 chunks/s per box against
+  1.06e11 for 174 vector threads. Hybrid vector + scalar kernels in one thread: no faster.
+
+`seedfind surface-scan --grid 8 --base 1000001 --machine M --machines 5 --worlds 40000 --threads
+170 --min 400 --sim-min 450 --real-min 580 --sim-workers 8 --out grid-mM.tsv`: stage A on whole
+worlds (seeds 1000001 + M + 5 i, resumable per world: `.progress` with the cluster counts by
+size), every cluster with a potential >= `--min` in the file, stage B on those >= `--sim-min`
+(`.sim`: seed x z potential lava lakes placed tried heights /tp) and stage C on those >=
+`--real-min` (`.real`: seed x z potential sim sources flowing open /tp secs).

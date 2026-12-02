@@ -130,7 +130,46 @@ pub fn lake_shape(rng: &mut XRand) -> LakeShape {
 }
 
 /// The grid's lava half only (y 1..=3; the same draws): enough to count or union a lake's lava.
+/// Each (x, y) line of an ellipsoid is one z interval (|z - zp| < hz sqrt(1 - dx^2 - dy^2)) set as
+/// a bit range: ~14x fewer evaluations than the cell loop; a cell exactly on an ellipsoid's
+/// boundary may round the other way (stage A's estimate only: stage B uses `lake_shape`).
 pub fn lake_lava_shape(rng: &mut XRand) -> LakeShape {
+    let mut layers = [[0u16; 16]; 8];
+    let count = rng.next_int_bound(4) + 4;
+    for _ in 0..count {
+        let sx = rng.next_double() * 6.0 + 3.0;
+        let sy = rng.next_double() * 4.0 + 2.0;
+        let sz = rng.next_double() * 6.0 + 3.0;
+        let px = rng.next_double() * (16.0 - sx - 2.0) + 1.0 + sx / 2.0;
+        let py = rng.next_double() * (8.0 - sy - 4.0) + 2.0 + sy / 2.0;
+        let pz = rng.next_double() * (16.0 - sz - 2.0) + 1.0 + sz / 2.0;
+        let (hx, hy, hz) = (sx / 2.0, sy / 2.0, sz / 2.0);
+        for (y, layer) in layers.iter_mut().enumerate().take(4).skip(1) {
+            let dy = (y as f64 - py) / hy;
+            let ry = 1.0 - dy * dy;
+            if ry <= 0.0 {
+                continue;
+            }
+            for (x, row) in layer.iter_mut().enumerate().take(15).skip(1) {
+                let dx = (x as f64 - px) / hx;
+                let r = ry - dx * dx;
+                if r <= 0.0 {
+                    continue;
+                }
+                let wz = hz * r.sqrt();
+                let lo = ((pz - wz).floor() as i32 + 1).max(1);
+                let hi = ((pz + wz).ceil() as i32 - 1).min(14);
+                if lo <= hi {
+                    *row |= ((1u32 << (hi + 1)) - (1u32 << lo)) as u16;
+                }
+            }
+        }
+    }
+    LakeShape { layers, ellipsoids: count as u8 }
+}
+
+#[allow(dead_code)]
+fn lake_lava_shape_exact(rng: &mut XRand) -> LakeShape {
     lake_shape_ys(rng, 1..4)
 }
 
@@ -193,14 +232,24 @@ mod tests {
 
     #[test]
     fn lava_shape_is_the_lava_half_of_the_shape() {
-        for s in 0..3000u64 {
+        // the interval form agrees with the game's cell loop but for cells on a boundary
+        let (mut cells, mut diff) = (0u32, 0u32);
+        for s in 0..20000u64 {
             let seed = s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234;
             let full = lake_shape(&mut XRand::new(seed));
             let lava = lake_lava_shape(&mut XRand::new(seed));
-            assert_eq!(full.layers[1..4], lava.layers[1..4]);
-            assert_eq!(full.lava_volume(), lava.lava_volume());
+            let exact = lake_lava_shape_exact(&mut XRand::new(seed));
+            assert_eq!(full.layers[1..4], exact.layers[1..4]);
             assert!(lava.layers[4..].iter().all(|l| l.iter().all(|&r| r == 0)));
+            assert_eq!(lava.ellipsoids, full.ellipsoids);
+            cells += full.lava_volume();
+            for y in 1..4 {
+                for x in 0..16 {
+                    diff += (full.layers[y][x] ^ lava.layers[y][x]).count_ones();
+                }
+            }
         }
+        assert!(diff * 10_000 <= cells, "{diff} of {cells} lava cells differ");
     }
 
     #[test]
