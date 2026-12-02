@@ -4,13 +4,28 @@ Finds world seeds of the official Java 26.3 game with an interesting feature. Th
 the **largest connected lava body in caves** of the overworld (vjeux 2026-12-01: "lava in caves,
 not surface").
 
-## The lava sea
+## Results (official 26.3 server, 6-connected lava sources)
 
-Below y = -54 every open cave block is lava (the aquifer's global fluid). The biggest bodies are
-"lava seas": wide `cave_cheese` caverns that reach the bottom, where `cave_layer` is near zero.
-Prior art: the 1.18 video "Finding the Biggest Lava Lake in Minecraft" (411,513 blocks, seed
--6927795221712720884, x 9230406 z 9121965). The official 26.3 server counts **416,702** lava
-sources in one 6-connected body there (`seedfind verify`, the body still touched the +-400 box).
+| seed | kind | where | lava sources |
+|---|---|---|---|
+| 639921 | aquifer lake, y -51..-15 | /tp -1498671 -39 9526744 | **538,861** |
+| 446 | aquifer lake, y -51..-15 | /tp -6618114 -32 -13506610 | **536,718** (copies 531,609; 478,355) |
+| 521415 | aquifer lake | | 488,145 |
+| 7980571 | bottom sea, y -62..-54 | /tp 25991314 -54 4059990 | **466,619** (copies 357k-458k) |
+| 4424331 | bottom sea | /tp 9649464 -54 26726012 | 465,831 (copies 452,869-457,471) |
+| 3992514 | bottom sea | /tp 22728676 -54 -3977464 | 441,640 |
+| -6927795221712720884 | bottom sea | /tp 9230178 -54 9122082 | 417,055 (the 1.18 video's record: 411,513) |
+
+## Two kinds of big lava bodies
+
+- **The lava sea.** Below y = -54 every open cave block is lava (the aquifer's global fluid):
+  wide `cave_cheese` caverns that reach the bottom, where `cave_layer` is near zero, hold 4 to 8
+  levels of lava. Prior art: the 1.18 video "Finding the Biggest Lava Lake in Minecraft"
+  (411,513 blocks, seed -6927795221712720884).
+- **The aquifer lake.** Higher up, aquifer cells located in y -40..-1 that are partially flooded
+  (floodedness in (0.4, 0.8]) inside a lava macro cell (`|aquifer_lava| > 0.3` at (x/64, y/40,
+  z/64)) fill a cavern with lava up to their level (about -20): 25 to 37 levels deep. The
+  biggest of these beat the biggest seas by 15%.
 
 ## Why a whole world fits in two tori (the period trick)
 
@@ -23,53 +38,53 @@ blocks per axis, and each realizes the second torus at offset (k - 1) P m mod P,
 alignment of a first-torus place with a second-torus place exists somewhere in the world (within
 +-75 blocks). A world's best cavern is the best pair of deep regions of the two tori.
 
-## Stage A (`sea-scan`, v5): per world, ~0.07 s of one core
+Every 331 period blocks (21,692,416 blocks) the second sum's offset comes back to 0.02 blocks, so
+each cavern has up to 9 copies in the world. Every noise whose lowest octave period divides
+65,536 repeats there too (cheese, layer, noodles, spaghetti, the aquifer's lava and floodedness);
+what differs between copies is the terrain (continents, erosion: octave -9), the aquifer's spread
+levels and cell jitter, carvers and structures. Seas differ by a few % between copies; lakes by
+up to 15%; a structure can cut a sea (seed 7980571: 466,619 in one copy, 357,382 in another).
 
+## The pipeline (`sea-scan`, each box runs all of it on its own worlds)
+
+**Stage A, seas (default; ~0.07 s per world on one core, ~940 worlds/s per 174-core box):**
 1. Each cheese sum's 2 lowest octaves are streamed over its torus at 32-block spacing in strips,
    box-filtered at 256 and 512 blocks and reduced to the 256 deepest per-block minima per scale
    (`stream_blobs`; no torus is kept, ~1 MB per thread); the third octave's box mean is added at
    those candidates only and the 64 deepest kept (`refine_blobs`).
-2. Every pair of blobs is realized in the world (`Realizer`: the period block whose second-torus
-   offset lands closest) and scored on a 15 x 15 window at 64-block spacing read from the two
-   blobs' patches (cheese + `cave_layer`), largest 4-connected component of the proxy
-   `g = 4 L^2 + clamp(0.27 + C, -1, 1) < -0.234375` (the y = -56 corner), depth from the
-   y = -64/-56/-48 interpolation.
+2. Every pair of blobs is realized in the world (`Realizer`) and scored on a 15 x 15 window at
+   64-block spacing read from the two blobs' patches (cheese + `cave_layer`), largest
+   4-connected component of the proxy `g = 4 L^2 + clamp(0.27 + C, -1, 1) < -0.234375` (the
+   y = -56 corner), depth from the y = -64/-56/-48 interpolation; a pair whose center is far from
+   open is skipped.
 3. The 24 best are evaluated from the noises on an 81 x 81 window at 16 blocks (4 octaves).
 
 Quality is measured against a slow "gold" configuration on 1,500 worlds (`sea-quality`,
 `sea-compare`; gold = `--v1 --blobs 48 --pairs 120 --alts 3`): v5 is within 2% of gold in 15/15
-of gold's top worlds and finds more in 699/1500. Throughput: ~940 worlds/s per 174-core box (v1
-was 265/s at lower quality). Pairs whose window center is far from open are skipped
-(`--center-margin 0.15`, no quality change). Allocation-free hot loops matter: small
-allocations on 170 threads made the pair loop 20x slower.
+of gold's top worlds. Allocation-free hot loops matter: small allocations on 170 threads made
+the pair loop 20x slower.
 
-## Stage C (`verify`): the official server's count
+**Stage A, lakes (`--lake`):** the same caverns at y -30 (threshold 0: no bottom slide up there),
+each scored on y -38, -30 and -22 by its aquifer-lava area (`aqlake`): one slice alone barely
+ranks lakes. On 1,500 random worlds the 8 best scores held exact lakes of 86k to 325k.
 
-`seedfind verify --seed S --x X --z Z --half 512` generates the area with the unmodified 26.3 jar
-(`terrain::worldgen::generate`, as `mctas terrain gen`), reads the saved chunks back and
-flood-fills the lava (6-connected; sources and flowing counted apart). ~2-3 minutes per
-candidate. The proxy over-merges caverns separated by thin walls (seed 1373340: proxy 438k, real
-279,184 + 136,081), so every candidate is verified before it is called a record.
+**Stage B (inline, `--exact-min`):** the exact noise fill (`worldgen26`, bit-exact with the
+game's `doFill`: final density and aquifers, no carvers or structures) of each copy of a
+candidate, flood-filled. The proxy is off by -6% to +9% (seed 7980571: estimated 420k, filled
+454k), so B runs on everything near the top.
 
-## Results so far (official 26.3 server)
-
-| seed | where | lava sources |
-|---|---|---|
-| 4424331 | /tp -12042933 -54 26725827 | **457,471** (its copies: 455,951; 453,726; 452,869) |
-| 3992514 | /tp 1036260 -54 -3977464 | 440,602 (its 7 copies: 435,910 to 440,500) |
-| 497332 | /tp 28321185 -54 11709298 | 417,374 |
-| -6927795221712720884 | /tp 9230178 -54 9122082 | 417,055 (the video's; 416,702 in a +-400 box) |
-| 2162270 | /tp -28068913 -54 26994939 | 412,005 |
-| 1373340 | /tp -24967493 -55 -21571824 | 279,184 (the proxy said 438k: two seas split by a wall) |
-
-A cavern repeats every 331 period blocks (21,692,416 blocks): the cheese and layer sums
-realize the same alignment to 0.02 blocks there, so each candidate has up to 9 copies in the
-world, the same cavern with its own noodles, pillars and aquifers (`verify-list --copies`).
-Copies differ by about +-1% in the real game.
+**Stage C (inline, `--real-min`; or `verify`, `verify-list`):** the official server generates the
+area (`terrain::worldgen::generate`, as `mctas terrain gen`, `--processors` worldgen threads) and
+the saved chunks' lava is flood-filled (sources and flowing apart). Carvers add 1-4% to a sea
+and up to 3% to a lake; structures can cut a sea.
 
 ## Running a search
 
-`seedfind sea-scan --machine M --machines 5 --batch 100000 --min 300000 --out sea-mM.tsv` on
-each box (the defaults are the fleet config); `seedfind verify-list --in <tsvs> --min 440000
---copies --parallel 4 --processors 24 --out real.tsv` with `MCTAS_VANILLA_DIR` on disk when
-`/dev/shm` is small (a 900 x 900 area is ~45 MB).
+On each box, with `MCTAS_HOME` holding the 26.3 server and JDK and `MCTAS_VANILLA_DIR` on disk
+when `/dev/shm` is small (a 1,300 x 1,300 area is ~90 MB):
+
+`seedfind sea-scan --lake --machine M --machines 4 --batch 100000 --min 300000 --exact-min 600000
+--exact-threads 24 --real-min 450000 --out lake-mM.tsv` (lakes), or without `--lake` and with
+`--exact-min 390000 --real-min 445000` (seas). Results: `lake-mM.tsv` (stage A), `.exact`
+(stage B, one line per copy), `.real` (stage C). `exact-list` / `verify-list` (`--copies`,
+`--lake`) rerun B or C on any candidate list.
