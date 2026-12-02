@@ -733,7 +733,11 @@ fn main() {
                             .and_then(|dim| seedfind::verify::lava_bodies(&dim, x - half, x + half, seedfind::verify::MIN_Y, 0, z - half, z + half));
                         let line = match res {
                             Ok(b) => {
-                                let top = b.first().cloned().unwrap_or_default();
+                                let top = if lake {
+                                    b.iter().filter(|b| b.min[1] >= -53).max_by_key(|b| b.sources).cloned().unwrap_or_default()
+                                } else {
+                                    b.first().cloned().unwrap_or_default()
+                                };
                                 let second = b.get(1).map_or(0, |b| b.sources);
                                 format!(
                                     "{seed}\t{x}\t{z}\t{est:.0}\t{}\t{}\t{}\t{}\t{}..{}\t{}..{}\t{}..{}\t/tp {} {} {}\t{second}\t{:.0}",
