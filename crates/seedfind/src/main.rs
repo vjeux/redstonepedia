@@ -146,6 +146,8 @@ fn main() {
     // lake mode: caverns at y -30 (no bottom slide: threshold 0) scored by their aquifer-lava
     // area; stages B and C then measure the largest body entirely above the sea (min y >= -53)
     let lake = args.iter().any(|a| a == "--lake");
+    // lake mode: how many of the world's best caverns get the aquifer score
+    let lake_caverns: usize = arg(&args, "--lake-caverns", 12);
     if lake {
         p.y = arg(&args, "--y", -30);
         p.thr = arg(&args, "--thr", 0.0);
@@ -153,7 +155,7 @@ fn main() {
     let p = p;
     let scan = |seed: u64| {
         if lake {
-            seedfind::aqlake::scan_world_lake(seed, &p, 32)
+            seedfind::aqlake::scan_world_lake(seed, &p, 32, lake_caverns)
         } else if v1 {
             sea::scan_world(seed, &p)
         } else if v4 {

@@ -95,7 +95,7 @@ pub fn lake_score(aq: &AqNoises, mask: &[(i64, i64)], x: i64, z: i64, y: i64) ->
 /// within a band of the -30 score).
 pub const LAKE_YS: [i32; 3] = [-38, -30, -22];
 
-pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64) -> Vec<crate::sea::Candidate> {
+pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64, caverns_scored: usize) -> Vec<crate::sea::Candidate> {
     let caverns = crate::sea::scan_world_v5(seed, p);
     let t = std::time::Instant::now();
     let aq = AqNoises::new(seed);
@@ -103,7 +103,7 @@ pub fn scan_world_lake(seed: u64, p: &SeaParams, step: i64) -> Vec<crate::sea::C
     let layer = make_noise(seed, &p.layer);
     let mut out: Vec<crate::sea::Candidate> = caverns
         .into_iter()
-        .take(12)
+        .take(caverns_scored)
         .map(|mut c| {
             // each slice stands for 8 levels: the score reads as lake blocks
             let s: usize = LAKE_YS
