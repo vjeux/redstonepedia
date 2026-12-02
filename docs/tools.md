@@ -1027,6 +1027,25 @@ An enchanting seed is 8 hex digits (`5F94CCE0`) or a number; a player seed 12 he
 (`bridge/rng/`: mock players ticked like network clients; it only acts and reads, every comparison
 is made in Rust). crates/rng's unit tests replay the recordings without a server.
 
+## The overworld's terrain fill (`worldgen26`)
+
+`crates/worldgen26` is an exact port of 26.3's overworld noise fill
+(`NoiseBasedChunkGenerator.doFill`: the final density and the aquifers, before surface rules,
+carvers and features; no structures, no blending): per block stone / air / water / lava and its
+final density, for any seed and box (`worldgen26::fill(seed, BlockBox)`, `WorldGen::fill_chunk`).
+It ports the compiled density functions with both of the game's evaluation paths (one point,
+whole volumes: they round coordinates differently), the per-chunk sampler caches, the float
+noises and the aquifer, and reads the datapack's own JSON (`data/worldgen-26.3.json`). A
+1024 x 1024 x 64 box takes about 0.5 s on 64 threads (2.7 ms per chunk on one).
+
+| command | when to use it |
+|---|---|
+| `worldgen26 validate --seed S --chunk CX,CZ [--radius 4] [--ymin -64 --ymax 0] [--game-file F]` | the game's own fill of (2R)^2 chunks (its private `doFill` on fresh `ProtoChunk`s, run by the Java harness `crates/worldgen26/java/`) against the port, block by block and density bit by bit; `--game-file` keeps the game's side to compare again without a JVM |
+| `worldgen26 bench --seed S [--x X --z Z --size 1024 --ymin -64 --ymax -1 --threads 64]` | time a box fill; prints the block counts and the aquifer lava (lava at y >= -54) |
+| `worldgen26 dump --seed S --chunk CX,CZ` | one chunk's blocks as text layers |
+| `worldgen26 known --game-file F --chunks 36` | the unit test's literals (chunk digests, sample blocks) from a kept game fill |
+| `worldgen26 extract-data` | write `crates/worldgen26/data/worldgen-26.3.json` from the server jar: once per game version |
+
 ## Videos and showcase (coordinator only: the X displays are shared)
 
 | command | when to use it |
@@ -1048,6 +1067,7 @@ Never edit these by hand; change their generator or its inputs and regenerate:
 | `designs/piston-door-3x3/LEADERBOARD.md` | `door leaderboard` | every design on main and `explore/*`, the verdict and shape caches, the `videos` release (GIFs, videos, montages), `archive/captions.tsv` |
 | `designs/piston-door-3x3/archive/README.md` | `door catalog`, `door video-all` | the archive files, the verdict cache, `archive/records.tsv`, `archive/captions.tsv`, `tracks/buildable/scripts/`, the `videos` release |
 | the `gh-pages` branch (REDSTONEPEDIA, https://vjeux.github.io/redstonepedia/) | `site publish` | every archive and its caches, captions, traces, `web/viewer/`, `web/site/`, `web/tools/` and `crates/rng/` (the Tools pages) ([site.md](site.md)) |
+| `crates/worldgen26/data/worldgen-26.3.json` | `worldgen26 extract-data` | the 26.3 server jar's `data/minecraft/worldgen` (the overworld's noise settings, the density functions they reach, the noises) |
 
 `archive/records.tsv` (the solid record progression, one row per record) and
 `archive/captions.tsv` (one line per design: how it works) are hand-edited data: add a row when
