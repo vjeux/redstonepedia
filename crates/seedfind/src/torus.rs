@@ -41,11 +41,9 @@ pub fn period(p: &PerlinNoise, xz_scale: f64) -> f64 {
     256.0 / (p.lowest_freq_input_factor * xz_scale)
 }
 
-/// One Perlin sum sampled on its torus at fixed y: `vals[iz * n + ix]` at input coordinate
-/// (ix * step, iz * step).
-/// Big f32 buffers are recycled per thread: allocating and freeing ~70 MB per world on 170
-/// threads turns into mmap/munmap and TLB-shootdown storms (40 threads ran 8x slower per world
-/// than one).
+// Big f32 buffers are recycled per thread: allocating and freeing ~70 MB per world on 170
+// threads turns into mmap/munmap and TLB-shootdown storms (40 threads ran 8x slower per world
+// than one).
 thread_local! {
     static POOL: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -84,6 +82,8 @@ impl Drop for Torus {
     }
 }
 
+/// One Perlin sum sampled on its torus at fixed y: `vals[iz * n + ix]` at input coordinate
+/// (ix * step, iz * step).
 #[derive(Clone, Debug)]
 pub struct Torus {
     pub period: i64,

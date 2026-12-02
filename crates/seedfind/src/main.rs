@@ -46,20 +46,21 @@ fn main() {
     p.prune = arg(&args, "--prune", p.prune);
     p.coarse_half = arg(&args, "--coarse-half", p.coarse_half);
     p.exact_top = arg(&args, "--exact-top", p.exact_top);
+    let v1 = args.iter().any(|a| a == "--v1");
     let v2 = args.iter().any(|a| a == "--v2");
     let v3 = args.iter().any(|a| a == "--v3");
     let v4 = args.iter().any(|a| a == "--v4");
-    let v5 = args.iter().any(|a| a == "--v5");
     p.coarse_step = arg(&args, "--coarse-step", p.coarse_step);
     p.center_margin = arg(&args, "--center-margin", p.center_margin);
     p.blob_down = args.iter().any(|a| a == "--blob-down");
     p.blob_octaves = arg(&args, "--blob-octaves", p.blob_octaves);
     p.blob_over = arg(&args, "--blob-over", p.blob_over);
+    p.refine_step = arg(&args, "--refine-step", p.refine_step);
     p.layer_rank = args.iter().any(|a| a == "--layer-rank");
     let p = p;
     let scan = |seed: u64| {
-        if v5 {
-            sea::scan_world_v5(seed, &p)
+        if v1 {
+            sea::scan_world(seed, &p)
         } else if v4 {
             sea::scan_world_v4(seed, &p)
         } else if v3 {
@@ -67,7 +68,8 @@ fn main() {
         } else if v2 {
             sea::scan_world_v2(seed, &p)
         } else {
-            sea::scan_world(seed, &p)
+            // the default (v5; `--v5` is accepted and changes nothing)
+            sea::scan_world_v5(seed, &p)
         }
     };
     match args[1].as_str() {

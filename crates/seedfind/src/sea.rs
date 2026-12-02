@@ -71,6 +71,8 @@ pub struct SeaParams {
     /// v5: with blob_octaves < pair_octaves, stream blobs * blob_over candidates and re-rank
     /// them with the remaining octaves (computed at the candidates only)
     pub blob_over: usize,
+    /// v5: spacing (blocks) of the refinement's box means (<= pair_step)
+    pub refine_step: i32,
 }
 
 impl SeaParams {
@@ -99,20 +101,24 @@ impl SeaParams {
             pair_octaves: 3,
             win_octaves: 4,
             scales: vec![8, 16],
-            blobs: 24,
+            // the fleet config (v5): 64 blobs per scale, one realization per axis, 15 x 15
+            // coarse windows gated on their center, blobs streamed from 2 octaves (4x
+            // candidates) and re-ranked with the third
+            blobs: 64,
             pairs: 40,
-            alts: 2,
+            alts: 1,
             win_step: 16,
             half: 40,
             limit: 29_999_000.0,
             prune: 300,
-            coarse_half: 10,
+            coarse_half: 7,
             exact_top: 24,
             coarse_step: 64.0,
-            center_margin: 10.0,
+            center_margin: 0.15,
             blob_down: false,
-            blob_octaves: 3,
-            blob_over: 1,
+            blob_octaves: 2,
+            blob_over: 4,
+            refine_step: 32,
         }
     }
 }
@@ -701,7 +707,7 @@ impl Realizer {
 pub fn scan_world_v3(seed: u64, p: &SeaParams) -> Vec<Candidate> {
     let timing = std::env::var_os("SEEDFIND_TIMING").is_some();
     let t0 = std::time::Instant::now();
-    let mut lap = |what: &str| {
+    let lap = |what: &str| {
         if timing {
             eprintln!("  {what}: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -724,7 +730,6 @@ pub fn scan_world_v3(seed: u64, p: &SeaParams) -> Vec<Candidate> {
     lap("tori");
     let per = wt.c1.period as f64;
     let realizer = Realizer::new(per, p.limit);
-    let stf = st as f64;
     let mut coarse: Vec<(f64, f64, f64)> = Vec::new();
     let mut windows = 0;
     // blobs on the 2 x 2 means (a quarter of the memory traffic): sample i of the half-res
@@ -1091,34 +1096,6 @@ impl Patch {
         }
         Self { h, step: step as f64, c, l }
     }
-
-    /// Bilinear read at grid coordinates (gx, gz) relative to the center (clamped inside).
-    #[inline]
-    fn at(&self, gx: f64, gz: f64) -> (f32, f32) {
-        let w = 2 * self.h + 1;
-        let fx = (gx + self.h as f64).clamp(0.0, (w - 1) as f64 - 1e-9);
-        let fz = (gz + self.h as f64).clamp(0.0, (w - 1) as f64 - 1e-9);
-        let (ix, iz) = (fx as usize, fz as usize);
-        let (tx, tz) = ((fx - ix as f64) as f32, (fz - iz as f64) as f32);
-        let i00 = iz * w + ix;
-        let rd = |a: &[f32]| {
-            let v00 = a[i00];
-            let v10 = a[i00 + 1];
-            let v01 = a[i00 + w];
-            let v11 = a[i00 + w + 1];
-            let top = v00 + tx * (v10 - v00);
-            let bot = v01 + tx * (v11 - v01);
-            top + tz * (bot - top)
-        };
-        (rd(&self.c), rd(&self.l))
-    }
-
-    #[inline]
-    fn grid(&self, i: isize, j: isize) -> (f32, f32) {
-        let w = 2 * self.h + 1;
-        let idx = ((j + self.h as isize) as usize) * w + (i + self.h as isize) as usize;
-        (self.c[idx], self.l[idx])
-    }
 }
 
 /// Stage A v5: v4's streamed blobs; every pair scored from the two blobs' patches (no noise
@@ -1151,8 +1128,8 @@ pub fn scan_world_v5(seed: u64, p: &SeaParams) -> Vec<Candidate> {
         let s1 = stream_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.blob_octaves, &p.scales, kk);
         let s2 = stream_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.blob_octaves, &p.scales, kk);
         (
-            refine_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.blob_octaves, p.pair_octaves, &p.scales, s1, p.blobs),
-            refine_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.blob_octaves, p.pair_octaves, &p.scales, s2, p.blobs),
+            refine_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.refine_step, p.blob_octaves, p.pair_octaves, &p.scales, s1, p.blobs),
+            refine_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.refine_step, p.blob_octaves, p.pair_octaves, &p.scales, s2, p.blobs),
         )
     } else {
         (
@@ -1369,7 +1346,7 @@ mod tests {
 /// are kept. The streamed pass can then skip the costly high octave (at 32-block spacing the
 /// third cheese octave fills a lattice cell every 2 samples) and still rank like the full sum.
 #[allow(clippy::too_many_arguments)]
-pub fn refine_blobs(p: &crate::noise::PerlinNoise, value_factor: f64, xz_scale: f64, y_scale: f64, y_mult: f64, y: i32, step: i32, from: usize, to: usize, scales: &[usize], blobs: Vec<Vec<(f32, usize, usize)>>, k: usize) -> Vec<Vec<(f32, usize, usize)>> {
+pub fn refine_blobs(p: &crate::noise::PerlinNoise, value_factor: f64, xz_scale: f64, y_scale: f64, y_mult: f64, y: i32, step: i32, fine: i32, from: usize, to: usize, scales: &[usize], blobs: Vec<Vec<(f32, usize, usize)>>, k: usize) -> Vec<Vec<(f32, usize, usize)>> {
     use crate::torus::perlin_terms;
     let terms: Vec<crate::coarse::OctaveTerm> = perlin_terms(p, value_factor, xz_scale, y_scale)
         .into_iter()
@@ -1380,23 +1357,27 @@ pub fn refine_blobs(p: &crate::noise::PerlinNoise, value_factor: f64, xz_scale: 
             t
         })
         .collect();
+    // the extra octaves are box-averaged at `fine` spacing over the box's span (a coarse
+    // stream at 64 blocks would alias the third octave's 64-block wavelength)
+    let fine = fine.clamp(1, step);
     let mut buf = Vec::new();
     blobs
         .into_iter()
         .zip(scales)
         .map(|(list, &w)| {
             let h = w / 2;
+            let nf = (w as i64 * step as i64 / fine as i64) as usize;
             let mut out: Vec<(f32, usize, usize)> = list
                 .into_iter()
                 .map(|(v, ix, iz)| {
                     buf.clear();
-                    buf.resize(w * w, 0f32);
+                    buf.resize(nf * nf, 0f32);
                     let x0 = ((ix as i64 - h as i64) * step as i64) as i32;
                     let z0 = ((iz as i64 - h as i64) * step as i64) as i32;
                     for t in &terms {
-                        accumulate_plane(t, y, x0, z0, step, w, w, &mut buf);
+                        accumulate_plane(t, y, x0, z0, fine, nf, nf, &mut buf);
                     }
-                    let extra: f32 = buf.iter().sum::<f32>() / (w * w) as f32;
+                    let extra: f32 = buf.iter().sum::<f32>() / (nf * nf) as f32;
                     (v + extra, ix, iz)
                 })
                 .collect();
