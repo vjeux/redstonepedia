@@ -1,0 +1,13 @@
+[package]
+name = "seedfind"
+description = "World seed finding for the official 26.3 game (docs/seedfind.md): bit-exact RNGs and noises, the period trick that reads a whole world's cave noise from two tori, whole-world scans across machines (seedfind sea-scan), and the official server's own count of a candidate (seedfind verify)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+mctas = { path = "../mctas" }
+terrain = { path = "../terrain" }

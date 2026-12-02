@@ -1,0 +1,411 @@
+//! `seedfind`: command line for the seed searches.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use seedfind::noise::NORMAL_INPUT_FACTOR;
+use seedfind::sea::{self, SeaParams};
+use seedfind::torus::NoiseTori;
+
+fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    match args.iter().position(|a| a == name) {
+        Some(i) => args[i + 1].parse().ok().unwrap_or_else(|| panic!("bad value for {name}")),
+        None => default,
+    }
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "seedfind <command>\n\
+         \x20 sea-world --seed S [--top N]           stage A on one world (candidates + timing)\n\
+         \x20 sea-near --seed S --x X --z Z          proxy window at a world position\n\
+         \x20 sea-scan --from A --to B [--threads T] --out FILE   stage A over seeds A..B"
+    );
+    std::process::exit(2)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        usage();
+    }
+    let mut p = SeaParams::vanilla_guess();
+    p.pair_step = arg(&args, "--pair-step", p.pair_step);
+    p.pair_cell = arg(&args, "--pair-cell", p.pair_cell);
+    p.pair_octaves = arg(&args, "--pair-octaves", p.pair_octaves);
+    p.win_octaves = arg(&args, "--win-octaves", p.win_octaves);
+    p.blobs = arg(&args, "--blobs", p.blobs);
+    p.pairs = arg(&args, "--pairs", p.pairs);
+    p.alts = arg(&args, "--alts", p.alts);
+    p.half = arg(&args, "--half", p.half);
+    if let Some(i) = args.iter().position(|a| a == "--scales") {
+        p.scales = args[i + 1].split(',').map(|s| s.parse().expect("--scales")).collect();
+    }
+    p.prune = arg(&args, "--prune", p.prune);
+    p.coarse_half = arg(&args, "--coarse-half", p.coarse_half);
+    p.exact_top = arg(&args, "--exact-top", p.exact_top);
+    let v2 = args.iter().any(|a| a == "--v2");
+    let v3 = args.iter().any(|a| a == "--v3");
+    let v4 = args.iter().any(|a| a == "--v4");
+    let v5 = args.iter().any(|a| a == "--v5");
+    p.coarse_step = arg(&args, "--coarse-step", p.coarse_step);
+    p.center_margin = arg(&args, "--center-margin", p.center_margin);
+    p.blob_down = args.iter().any(|a| a == "--blob-down");
+    p.blob_octaves = arg(&args, "--blob-octaves", p.blob_octaves);
+    p.layer_rank = args.iter().any(|a| a == "--layer-rank");
+    let p = p;
+    let scan = |seed: u64| {
+        if v5 {
+            sea::scan_world_v5(seed, &p)
+        } else if v4 {
+            sea::scan_world_v4(seed, &p)
+        } else if v3 {
+            sea::scan_world_v3(seed, &p)
+        } else if v2 {
+            sea::scan_world_v2(seed, &p)
+        } else {
+            sea::scan_world(seed, &p)
+        }
+    };
+    match args[1].as_str() {
+        "sea-world" => {
+            let seed: i64 = arg(&args, "--seed", 0);
+            let top: usize = arg(&args, "--top", 10);
+            let t0 = Instant::now();
+            let c = scan(seed as u64);
+            println!("seed {seed}: {} candidates in {:.3} s", c.len(), t0.elapsed().as_secs_f64());
+            for k in c.iter().take(top) {
+                println!(
+                    "  x {:>9} z {:>9}  est volume {:>9.0}  area {:>8.0}{}",
+                    k.x,
+                    k.z,
+                    k.volume,
+                    k.area,
+                    if k.touches_edge { "  (touches window edge)" } else { "" }
+                );
+            }
+        }
+        "sea-near" => {
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: f64 = arg(&args, "--x", 0.0);
+            let z: f64 = arg(&args, "--z", 0.0);
+            let cheese = sea::make_noise(seed as u64, &p.cheese);
+            let layer = sea::make_noise(seed as u64, &p.layer);
+            let exact_c = cheese.get_value(x, p.y as f64 * p.cheese.y_scale, z);
+            println!("cheese at ({x},{},{z}): {exact_c:.4}", p.y);
+            match sea::evaluate_window(seed as u64, &cheese, &layer, x as i64, z as i64, &p) {
+                Some(k) => println!(
+                    "largest component in window: est volume {:.0} area {:.0} near x {} z {}{}",
+                    k.volume,
+                    k.area,
+                    k.x,
+                    k.z,
+                    if k.touches_edge { " (touches edge)" } else { "" }
+                ),
+                None => println!("nothing open in the window"),
+            }
+        }
+        "sea-scan" => {
+            // Seeds [base + b*batch, base + (b+1)*batch) for batches b = machine, machine +
+            // machines, ... < batches. Worlds whose best estimate >= --min are appended to
+            // --out; finished batches go to --progress (re-running skips them).
+            let base: i64 = arg(&args, "--base", 0);
+            let batch: i64 = arg(&args, "--batch", 100_000);
+            let batches: i64 = arg(&args, "--batches", 1_000_000);
+            let machine: i64 = arg(&args, "--machine", 0);
+            let machines: i64 = arg(&args, "--machines", 1);
+            let min: f64 = arg(&args, "--min", 300_000.0);
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let out: String = arg(&args, "--out", "sea.tsv".to_string());
+            let progress: String = arg(&args, "--progress", format!("{out}.progress"));
+            let done: std::collections::HashSet<i64> = std::fs::read_to_string(&progress)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split('\t').next()?.parse().ok())
+                .collect();
+            let f = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap());
+            let pf = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&progress).unwrap());
+            let t0 = Instant::now();
+            let best = Mutex::new(0f64);
+            let worlds = AtomicU64::new(0);
+            for b in (machine..batches).step_by(machines as usize) {
+                if done.contains(&b) {
+                    continue;
+                }
+                let from = base + b * batch;
+                let next = AtomicU64::new(0);
+                let tb = Instant::now();
+                let batch_best = Mutex::new((0f64, 0i64));
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= batch as u64 {
+                                break;
+                            }
+                            let seed = from + i as i64;
+                            let c = scan(seed as u64);
+                            worlds.fetch_add(1, Ordering::Relaxed);
+                            let Some(k) = c.first() else { continue };
+                            {
+                                let mut bb = batch_best.lock().unwrap();
+                                if k.volume > bb.0 {
+                                    *bb = (k.volume, seed);
+                                }
+                            }
+                            if k.volume < min {
+                                continue;
+                            }
+                            // seed, then every distinct candidate >= min/2: x z volume area edge
+                            let mut line = format!("{seed}");
+                            for k2 in c.iter().filter(|k2| k2.volume >= min * 0.5).take(8) {
+                                line.push_str(&format!(
+                                    "\t{}\t{}\t{:.0}\t{:.0}\t{}",
+                                    k2.x, k2.z, k2.volume, k2.area, k2.touches_edge as u8
+                                ));
+                            }
+                            line.push('\n');
+                            f.lock().unwrap().write_all(line.as_bytes()).unwrap();
+                            let mut b = best.lock().unwrap();
+                            if k.volume > *b {
+                                *b = k.volume;
+                                eprintln!(
+                                    "[{:.0}s] new best: seed {seed} x {} z {} est {:.0}",
+                                    t0.elapsed().as_secs_f64(),
+                                    k.x,
+                                    k.z,
+                                    k.volume
+                                );
+                            }
+                        });
+                    }
+                });
+                let (bv, bs) = *batch_best.lock().unwrap();
+                writeln!(
+                    pf.lock().unwrap(),
+                    "{b}\t{from}\t{}\t{:.1}\t{bs}\t{bv:.0}",
+                    from + batch,
+                    tb.elapsed().as_secs_f64()
+                )
+                .unwrap();
+                eprintln!(
+                    "[{:.0}s] batch {b} done ({} worlds total, {:.0} worlds/s), batch best seed {bs} est {bv:.0}",
+                    t0.elapsed().as_secs_f64(),
+                    worlds.load(Ordering::Relaxed),
+                    worlds.load(Ordering::Relaxed) as f64 / t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+        "sea-debug" => {
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: f64 = arg(&args, "--x", 0.0);
+            let z: f64 = arg(&args, "--z", 0.0);
+            let cheese = sea::make_noise(seed as u64, &p.cheese);
+            let c = NoiseTori::new(&cheese, 1.0, p.cheese.y_scale, p.y, 16, 99);
+            let k = NORMAL_INPUT_FACTOR;
+            for (name, t, px, pz) in [("first", &c.first, x, z), ("second", &c.second, k * x, k * z)] {
+                let per = t.period as f64;
+                let (ux, uz) = (px.rem_euclid(per), pz.rem_euclid(per));
+                let v = t.at(px, pz);
+                for w in [4usize, 8, 16, 32] {
+                    let sm = seedfind::sea::smoothed(t, w);
+                    let (ix, iz) = ((ux / p.pair_step as f64) as usize, (uz / p.pair_step as f64) as usize);
+                    let here = sm[iz * t.n + ix];
+                    let below = sm.iter().filter(|&&s| s < here).count();
+                    let min = sm.iter().cloned().fold(f32::MAX, f32::min);
+                    println!(
+                        "{name}: input ({ux:.0},{uz:.0}) raw {v:.3}  w{w:>2}: smoothed {here:.3} (min {min:.3}), {below} of {} samples lower",
+                        sm.len()
+                    );
+                }
+            }
+        }
+        "sea-quality" => {
+            // per-world best estimate for seeds [from, to), sorted by seed, to compare configs
+            let from: i64 = arg(&args, "--from", 0);
+            let to: i64 = arg(&args, "--to", 1000);
+            let threads: usize = arg(&args, "--threads", 32);
+            let out: String = arg(&args, "--out", "quality.tsv".to_string());
+            let next = AtomicU64::new(0);
+            let res = Mutex::new(Vec::new());
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= (to - from) as u64 {
+                            break;
+                        }
+                        let seed = from + i as i64;
+                        let c = scan(seed as u64);
+                        let (v, x, z) = c.first().map_or((0.0, 0, 0), |k| (k.volume, k.x, k.z));
+                        res.lock().unwrap().push((seed, v, x, z));
+                    });
+                }
+            });
+            let dt = t0.elapsed().as_secs_f64();
+            let ph: Vec<f64> = sea::PHASE_NS.iter().map(|a| a.load(Ordering::Relaxed) as f64 / 1e6 / (to - from) as f64).collect();
+            if ph.iter().any(|&v| v > 0.0) {
+                eprintln!("phases per world (ms, v5): blobs {:.1} (planes {:.1}, smoothing {:.1}), patches {:.1}, pairs {:.1}", ph[0], ph[4], ph[5], ph[1], ph[2]);
+            }
+            let mut r = res.into_inner().unwrap();
+            r.sort_by_key(|e| e.0);
+            let mut f = std::fs::File::create(&out).unwrap();
+            for (s, v, x, z) in &r {
+                writeln!(f, "{s}\t{v:.0}\t{x}\t{z}").unwrap();
+            }
+            eprintln!("{} worlds in {dt:.1} s on {threads} threads ({:.2} ms/world/thread)", r.len(), dt * 1e3 * threads as f64 / r.len() as f64);
+        }
+        "sea-compare" => {
+            // sea-compare GOLD TEST: how much of the gold config's per-world best the test keeps
+            let read = |p: &str| -> std::collections::HashMap<i64, f64> {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|l| {
+                        let mut it = l.split('\t');
+                        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                    })
+                    .collect()
+            };
+            let gold = read(&args[2]);
+            let test = read(&args[3]);
+            let mut pairs: Vec<(f64, f64)> = gold.iter().filter_map(|(s, g)| Some((*g, *test.get(s)?))).collect();
+            pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            let n = pairs.len();
+            for frac in [1.0, 0.1, 0.01] {
+                let m = ((n as f64 * frac).ceil() as usize).max(1);
+                let top = &pairs[..m];
+                let kept = top.iter().filter(|(g, t)| *t >= 0.98 * g).count();
+                let ratio: f64 = top.iter().map(|(g, t)| if *g > 0.0 { t / g } else { 1.0 }).sum::<f64>() / m as f64;
+                let better = top.iter().filter(|(g, t)| *t > 1.02 * g).count();
+                println!(
+                    "top {:>5} worlds by gold: test >= 98% of gold in {kept} ({:.1}%), mean ratio {ratio:.3}, test better in {better}",
+                    m,
+                    100.0 * kept as f64 / m as f64
+                );
+            }
+        }
+        "sea-score" => {
+            // cheap cascade score per world: seed then one column per --score-scales entry
+            let from: i64 = arg(&args, "--from", 0);
+            let to: i64 = arg(&args, "--to", 1000);
+            let threads: usize = arg(&args, "--threads", 32);
+            let cell: i64 = arg(&args, "--cell", 128);
+            let scales: Vec<usize> = arg(&args, "--score-scales", "3,5".to_string())
+                .split(',')
+                .map(|s| s.parse().expect("--score-scales"))
+                .collect();
+            let out: String = arg(&args, "--out", "score.tsv".to_string());
+            let next = AtomicU64::new(0);
+            let res = Mutex::new(Vec::new());
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= (to - from) as u64 {
+                            break;
+                        }
+                        let seed = from + i as i64;
+                        let sc = sea::world_score(seed as u64, &p, cell, &scales);
+                        res.lock().unwrap().push((seed, sc));
+                    });
+                }
+            });
+            let dt = t0.elapsed().as_secs_f64();
+            let mut r = res.into_inner().unwrap();
+            r.sort_by_key(|e| e.0);
+            let mut f = std::fs::File::create(&out).unwrap();
+            for (s, sc) in &r {
+                let cols: Vec<String> = sc.iter().map(|v| format!("{v:.5}")).collect();
+                writeln!(f, "{s}\t{}", cols.join("\t")).unwrap();
+            }
+            eprintln!("{} worlds in {dt:.1} s on {threads} threads ({:.2} ms/world/thread)", r.len(), dt * 1e3 * threads as f64 / r.len() as f64);
+        }
+        "sea-recall" => {
+            // sea-recall GOLD SCORES: where the gold config's best worlds rank by each score column
+            let gold: Vec<(i64, f64)> = std::fs::read_to_string(&args[2])
+                .unwrap()
+                .lines()
+                .filter_map(|l| {
+                    let mut it = l.split('\t');
+                    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                })
+                .collect();
+            let scores: std::collections::HashMap<i64, Vec<f64>> = std::fs::read_to_string(&args[3])
+                .unwrap()
+                .lines()
+                .filter_map(|l| {
+                    let mut it = l.split('\t');
+                    let s: i64 = it.next()?.parse().ok()?;
+                    Some((s, it.filter_map(|v| v.parse().ok()).collect()))
+                })
+                .collect();
+            let ncol = scores.values().next().map_or(0, |v| v.len());
+            let mut g = gold.clone();
+            g.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            for col in 0..ncol {
+                let mut ranked: Vec<(f64, i64)> = scores.iter().map(|(s, v)| (v[col], *s)).collect();
+                ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                let rank: std::collections::HashMap<i64, usize> = ranked.iter().enumerate().map(|(i, (_, s))| (*s, i)).collect();
+                let n = ranked.len() as f64;
+                for top in [5usize, 15, 50] {
+                    let pct: Vec<f64> = g.iter().take(top).filter_map(|(s, _)| rank.get(s)).map(|&r| 100.0 * r as f64 / n).collect();
+                    let worst = pct.iter().cloned().fold(0.0, f64::max);
+                    let within = |c: f64| pct.iter().filter(|&&p| p < c).count();
+                    println!(
+                        "score col {col}: gold top {top}: within best 2% {}, 5% {}, 10% {}, 20% {}; worst percentile {worst:.1}",
+                        within(2.0),
+                        within(5.0),
+                        within(10.0),
+                        within(20.0)
+                    );
+                }
+            }
+        }
+        "verify" => {
+            // the official server generates the area; the saved chunks' lava is flood-filled
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: i32 = arg(&args, "--x", 0);
+            let z: i32 = arg(&args, "--z", 0);
+            let half: i32 = arg(&args, "--half", 400);
+            let y_max: i32 = arg(&args, "--y-max", 0);
+            let version: String = arg(&args, "--version", "26.3".to_string());
+            let keep: String = arg(&args, "--keep", format!("/tmp/seedfind-verify/{seed}_{x}_{z}"));
+            let keep = std::path::PathBuf::from(keep);
+            let t0 = Instant::now();
+            let dim = if args.iter().any(|a| a == "--reuse") && keep.exists() {
+                let modern = keep.join("dimensions").join("minecraft").join("overworld");
+                if modern.exists() { modern } else { keep.clone() }
+            } else {
+                seedfind::verify::generate_area(&version, seed, x, z, half, &keep).unwrap_or_else(|e| panic!("generate: {e:#}"))
+            };
+            eprintln!("generated in {:.0} s; world {}", t0.elapsed().as_secs_f64(), keep.display());
+            let bodies = seedfind::verify::lava_bodies(&dim, x - half, x + half, seedfind::verify::MIN_Y, y_max, z - half, z + half)
+                .unwrap_or_else(|e| panic!("read: {e:#}"));
+            println!("seed {seed} around x {x} z {z} (+-{half}, y -64..{y_max}), official {version} server:");
+            for b in bodies.iter().take(6) {
+                println!(
+                    "  {:>8} lava sources ({:>6} flowing) over {:>7} columns, x {}..{} y {}..{} z {}..{}{}  /tp {} {} {}",
+                    b.sources,
+                    b.flowing,
+                    b.columns,
+                    b.min[0],
+                    b.max[0],
+                    b.min[1],
+                    b.max[1],
+                    b.min[2],
+                    b.max[2],
+                    if b.touches_edge { " (TOUCHES THE BOX EDGE)" } else { "" },
+                    b.at[0],
+                    b.at[1] + 1,
+                    b.at[2]
+                );
+            }
+        }
+        _ => usage(),
+    }
+}
