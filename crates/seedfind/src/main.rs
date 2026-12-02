@@ -139,11 +139,22 @@ fn main() {
     p.blob_down = args.iter().any(|a| a == "--blob-down");
     p.blob_octaves = arg(&args, "--blob-octaves", p.blob_octaves);
     p.blob_over = arg(&args, "--blob-over", p.blob_over);
+    p.y = arg(&args, "--y", p.y);
+    p.thr = arg(&args, "--thr", p.thr);
     p.refine_step = arg(&args, "--refine-step", p.refine_step);
     p.layer_rank = args.iter().any(|a| a == "--layer-rank");
+    // lake mode: caverns at y -30 (no bottom slide: threshold 0) scored by their aquifer-lava
+    // area; stages B and C then measure the largest body entirely above the sea (min y >= -53)
+    let lake = args.iter().any(|a| a == "--lake");
+    if lake {
+        p.y = arg(&args, "--y", -30);
+        p.thr = arg(&args, "--thr", 0.0);
+    }
     let p = p;
     let scan = |seed: u64| {
-        if v1 {
+        if lake {
+            seedfind::aqlake::scan_world_lake(seed, &p, 32)
+        } else if v1 {
             sea::scan_world(seed, &p)
         } else if v4 {
             sea::scan_world_v4(seed, &p)
@@ -230,6 +241,14 @@ fn main() {
             let mut rf = std::fs::OpenOptions::new().create(true).append(true).open(&real_out).unwrap();
             let (tx, rx) = std::sync::mpsc::channel::<(i64, i64, i64, f64)>();
             let exact_tx = Mutex::new(tx);
+            // the body a line reports: the largest, or in lake mode the largest above the sea
+            let pick = move |bs: &[seedfind::verify::LavaBody]| -> seedfind::verify::LavaBody {
+                if lake {
+                    bs.iter().filter(|b| b.min[1] >= -53).max_by_key(|b| b.sources).cloned().unwrap_or_default()
+                } else {
+                    bs.first().cloned().unwrap_or_default()
+                }
+            };
             let exact_worker = std::thread::spawn(move || {
                 for (seed, x, z, est) in rx {
                     const COPY: i64 = 331 * 65536;
@@ -241,10 +260,11 @@ fn main() {
                                 continue;
                             }
                             let (cx, cz) = (cx as i32, cz as i32);
-                            let h = 448;
-                            let l = match seedfind::verify::exact_bodies(seed, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h, exact_threads) {
+                            let h = if lake { 320 } else { 448 };
+                            let (ylo, yhi) = if lake { (-60, -8) } else { (seedfind::verify::MIN_Y, 0) };
+                            let l = match seedfind::verify::exact_bodies(seed, cx - h, cx + h, ylo, yhi, cz - h, cz + h, exact_threads) {
                                 Ok(bs) => {
-                                    let top = bs.first().cloned().unwrap_or_default();
+                                    let top = pick(&bs);
                                     if top.sources >= real_min {
                                         for_real.push((cx, cz, top.sources));
                                     }
@@ -272,7 +292,7 @@ fn main() {
                             .and_then(|dim| seedfind::verify::lava_bodies(&dim, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h));
                         let l = match res {
                             Ok(bs) => {
-                                let top = bs.first().cloned().unwrap_or_default();
+                                let top = pick(&bs);
                                 if top.sources < 455_000 {
                                     let _ = std::fs::remove_dir_all(&keep);
                                 }
@@ -579,6 +599,37 @@ fn main() {
             println!("seed {seed} around x {x} z {z} (+-{half}, y -64..{y_max}), exact noise fill ({:.2} s):", t0.elapsed().as_secs_f64());
             print_bodies(&bodies, args.iter().any(|a| a == "--profile"));
         }
+        "lake-score" => {
+            // lake-score --seed S --x X --z Z [--exact]: each copy's aquifer-lava score at y -30
+            // over the cavern's open points (and, with --exact, its largest lake in the exact fill)
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: i64 = arg(&args, "--x", 0);
+            let z: i64 = arg(&args, "--z", 0);
+            let half: i64 = arg(&args, "--half", 448);
+            let step: i64 = arg(&args, "--step", 16);
+            let yl: i32 = arg(&args, "--lake-y", -30);
+            let mask = seedfind::aqlake::open_mask(seed as u64, &p, x, z, half, step, yl);
+            let aq = seedfind::aqlake::AqNoises::new(seed as u64);
+            println!("seed {seed} cavern at x {x} z {z}: {} open points at y {yl} (step {step})", mask.len());
+            const COPY: i64 = 331 * 65536;
+            for mx in -2i64..=2 {
+                for mz in -2i64..=2 {
+                    let (cx, cz) = (x + mx * COPY, z + mz * COPY);
+                    if cx.abs() >= 29_999_000 || cz.abs() >= 29_999_000 {
+                        continue;
+                    }
+                    let s = seedfind::aqlake::lake_score(&aq, &mask, cx, cz, yl as i64);
+                    let mut line = format!("  copy x {cx} z {cz}: score {s}");
+                    if args.iter().any(|a| a == "--exact") {
+                        let (h, x0, z0) = (half as i32, cx as i32, cz as i32);
+                        let bs = seedfind::verify::exact_bodies(seed, x0 - h, x0 + h, seedfind::verify::MIN_Y, 0, z0 - h, z0 + h, 96).unwrap();
+                        let lake = bs.iter().filter(|b| b.min[1] >= -53).map(|b| b.sources).max().unwrap_or(0);
+                        line.push_str(&format!(", exact sea {} lake {lake}", bs.first().map_or(0, |b| b.sources)));
+                    }
+                    println!("{line}");
+                }
+            }
+        }
         "probe" => {
             // probe --world DIR --x X --z Z [--y0 -64 --y1 0]: the saved block states of a column
             let world = std::path::PathBuf::from(arg(&args, "--world", String::new()));
@@ -623,7 +674,12 @@ fn main() {
                 let t0 = Instant::now();
                 let line = match seedfind::verify::exact_bodies(seed, x - half, x + half, seedfind::verify::MIN_Y, 0, z - half, z + half, threads) {
                     Ok(b) => {
-                        let top = b.first().cloned().unwrap_or_default();
+                        // lake mode: the largest body entirely above the sea (min y >= -53)
+                        let top = if lake {
+                            b.iter().filter(|b| b.min[1] >= -53).max_by_key(|b| b.sources).cloned().unwrap_or_default()
+                        } else {
+                            b.first().cloned().unwrap_or_default()
+                        };
                         let second = b.get(1).map_or(0, |b| b.sources);
                         format!(
                             "{seed}\t{x}\t{z}\t{est:.0}\t{}\t{}\t{}\t{}..{}\t{}..{}\t{}..{}\t/tp {} {} {}\t{second}\t{:.2}",
