@@ -11,3 +11,4 @@ anyhow.workspace = true
 serde_json.workspace = true
 mctas = { path = "../mctas" }
 terrain = { path = "../terrain" }
+worldgen26 = { path = "../worldgen26" }

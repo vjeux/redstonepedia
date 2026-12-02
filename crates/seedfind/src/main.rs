@@ -16,6 +16,90 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     }
 }
 
+/// The candidates of `--in` (sea-scan lines: seed, x, z, estimate) at or above `min`, not yet in
+/// `out` (keyed by seed, x, z), best first; with `--copies`, every copy of each (a cavern repeats
+/// every 331 period blocks: the cheese and layer sums realize the same alignment to 0.02 blocks
+/// there, with their own noodles, pillars and aquifers).
+fn candidate_list(args: &[String], min: f64, out: &str) -> Vec<(i64, i32, i32, f64)> {
+    let ins: String = arg(args, "--in", String::new());
+    let done: std::collections::HashSet<(i64, i32, i32)> = std::fs::read_to_string(out)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split('\t');
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect();
+    let mut found: Vec<(i64, i32, i32, f64)> = Vec::new();
+    for f in ins.split(',').filter(|s| !s.is_empty()) {
+        for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+            let c: Vec<&str> = l.split('\t').collect();
+            if c.len() < 4 {
+                continue;
+            }
+            let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[3].parse::<f64>()) else {
+                continue;
+            };
+            if v >= min {
+                found.push((s, x, z, v));
+            }
+        }
+    }
+    let mut keys: Vec<(i64, i32, i32, f64)> = Vec::new();
+    for &(s, x, z, v) in &found {
+        if args.iter().any(|a| a == "--copies") {
+            const COPY: i64 = 331 * 65536;
+            let lim = 29_999_000i64;
+            for mx in -2i64..=2 {
+                for mz in -2i64..=2 {
+                    let (cx, cz) = (x as i64 + mx * COPY, z as i64 + mz * COPY);
+                    if cx.abs() < lim && cz.abs() < lim {
+                        keys.push((s, cx as i32, cz as i32, v));
+                    }
+                }
+            }
+        } else {
+            keys.push((s, x, z, v));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut todo: Vec<(i64, i32, i32, f64)> = keys.into_iter().filter(|t| !done.contains(&(t.0, t.1, t.2)) && seen.insert((t.0, t.1, t.2))).collect();
+    todo.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+    todo
+}
+
+/// The largest bodies, one line each (and their sources per y with `profile`).
+fn print_bodies(bodies: &[seedfind::verify::LavaBody], profile: bool) {
+    for b in bodies.iter().take(6) {
+        println!(
+            "  {:>8} lava sources ({:>6} flowing) over {:>7} columns, x {}..{} y {}..{} z {}..{}{}  /tp {} {} {}",
+            b.sources,
+            b.flowing,
+            b.columns,
+            b.min[0],
+            b.max[0],
+            b.min[1],
+            b.max[1],
+            b.min[2],
+            b.max[2],
+            if b.touches_edge { " (TOUCHES THE BOX EDGE)" } else { "" },
+            b.at[0],
+            b.at[1] + 1,
+            b.at[2]
+        );
+        if profile {
+            let rows: Vec<String> = b
+                .per_y
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| **n > 0)
+                .map(|(i, n)| format!("y{}:{n}", seedfind::verify::MIN_Y + i as i32))
+                .collect();
+            println!("      sources per y: {}", rows.join(" "));
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
         "seedfind <command>\n\
@@ -390,34 +474,22 @@ fn main() {
             let bodies = seedfind::verify::lava_bodies(&dim, x - half, x + half, seedfind::verify::MIN_Y, y_max, z - half, z + half)
                 .unwrap_or_else(|e| panic!("read: {e:#}"));
             println!("seed {seed} around x {x} z {z} (+-{half}, y -64..{y_max}), official {version} server:");
-            for b in bodies.iter().take(6) {
-                println!(
-                    "  {:>8} lava sources ({:>6} flowing) over {:>7} columns, x {}..{} y {}..{} z {}..{}{}  /tp {} {} {}",
-                    b.sources,
-                    b.flowing,
-                    b.columns,
-                    b.min[0],
-                    b.max[0],
-                    b.min[1],
-                    b.max[1],
-                    b.min[2],
-                    b.max[2],
-                    if b.touches_edge { " (TOUCHES THE BOX EDGE)" } else { "" },
-                    b.at[0],
-                    b.at[1] + 1,
-                    b.at[2]
-                );
-                if args.iter().any(|a| a == "--profile") {
-                    let rows: Vec<String> = b
-                        .per_y
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, n)| **n > 0)
-                        .map(|(i, n)| format!("y{}:{n}", seedfind::verify::MIN_Y + i as i32))
-                        .collect();
-                    println!("      sources per y: {}", rows.join(" "));
-                }
-            }
+            print_bodies(&bodies, args.iter().any(|a| a == "--profile"));
+        }
+        "exact" => {
+            // exact --seed S --x X --z Z [--half 448 --y-max 0 --threads N --profile]: the exact
+            // port of the game's noise fill (worldgen26; no carvers, no features) flood-filled
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: i32 = arg(&args, "--x", 0);
+            let z: i32 = arg(&args, "--z", 0);
+            let half: i32 = arg(&args, "--half", 448);
+            let y_max: i32 = arg(&args, "--y-max", 0);
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let t0 = Instant::now();
+            let bodies = seedfind::verify::exact_bodies(seed, x - half, x + half, seedfind::verify::MIN_Y, y_max, z - half, z + half, threads)
+                .unwrap_or_else(|e| panic!("exact: {e:#}"));
+            println!("seed {seed} around x {x} z {z} (+-{half}, y -64..{y_max}), exact noise fill ({:.2} s):", t0.elapsed().as_secs_f64());
+            print_bodies(&bodies, args.iter().any(|a| a == "--profile"));
         }
         "probe" => {
             // probe --world DIR --x X --z Z [--y0 -64 --y1 0]: the saved block states of a column
@@ -449,11 +521,49 @@ fn main() {
                 println!("  y {lo}..{hi}: {name}");
             }
         }
+        "exact-list" => {
+            // exact-list --in A.tsv,B.tsv --min 380000 [--copies] --out exact.tsv: stage B, the
+            // exact noise fill (worldgen26) of every candidate, flood-filled; ~0.5 s each
+            let min: f64 = arg(&args, "--min", 380_000.0);
+            let out: String = arg(&args, "--out", "exact.tsv".to_string());
+            let half: i32 = arg(&args, "--half", 448);
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let todo = candidate_list(&args, min, &out);
+            eprintln!("exact-list: {} candidates >= {min}", todo.len());
+            let mut outf = std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap();
+            for (seed, x, z, est) in todo {
+                let t0 = Instant::now();
+                let line = match seedfind::verify::exact_bodies(seed, x - half, x + half, seedfind::verify::MIN_Y, 0, z - half, z + half, threads) {
+                    Ok(b) => {
+                        let top = b.first().cloned().unwrap_or_default();
+                        let second = b.get(1).map_or(0, |b| b.sources);
+                        format!(
+                            "{seed}\t{x}\t{z}\t{est:.0}\t{}\t{}\t{}\t{}..{}\t{}..{}\t{}..{}\t/tp {} {} {}\t{second}\t{:.2}",
+                            top.sources,
+                            top.columns,
+                            top.touches_edge,
+                            top.min[0],
+                            top.max[0],
+                            top.min[1],
+                            top.max[1],
+                            top.min[2],
+                            top.max[2],
+                            top.at[0],
+                            top.at[1] + 1,
+                            top.at[2],
+                            t0.elapsed().as_secs_f64()
+                        )
+                    }
+                    Err(e) => format!("{seed}\t{x}\t{z}\t{est:.0}\terror\t{e:#}"),
+                };
+                println!("{line}");
+                writeln!(outf, "{line}").unwrap();
+            }
+        }
         "verify-list" => {
             // verify-list --in A.tsv,B.tsv --min 400000 --out real.tsv [--parallel 3]: every
             // candidate (a sea-scan line's best) at or above --min not yet in --out goes through
             // the official server; one result line per candidate
-            let ins: String = arg(&args, "--in", String::new());
             let min: f64 = arg(&args, "--min", 400_000.0);
             let out: String = arg(&args, "--out", "real.tsv".to_string());
             let par: usize = arg(&args, "--parallel", 3);
@@ -461,58 +571,8 @@ fn main() {
             let version: String = arg(&args, "--version", "26.3".to_string());
             let keep_dir: String = arg(&args, "--keep-dir", "/tmp/seedfind-verify".to_string());
             let procs: u32 = arg(&args, "--processors", 16);
-            let done: std::collections::HashSet<(i64, i32, i32)> = std::fs::read_to_string(&out)
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| {
-                    let mut it = l.split('\t');
-                    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
-                })
-                .collect();
-            let mut todo: Vec<(i64, i32, i32, f64)> = Vec::new();
-            let mut seen_in: Vec<(i64, i32, i32, f64)> = Vec::new();
-            for f in ins.split(',').filter(|s| !s.is_empty()) {
-                for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
-                    let c: Vec<&str> = l.split('\t').collect();
-                    if c.len() < 4 {
-                        continue;
-                    }
-                    let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[3].parse::<f64>()) else {
-                        continue;
-                    };
-                    if v >= min {
-                        seen_in.push((s, x, z, v));
-                    }
-                    if v >= min && !done.contains(&(s, x, z)) && !todo.iter().any(|t| (t.0, t.1, t.2) == (s, x, z)) {
-                        todo.push((s, x, z, v));
-                    }
-                }
-            }
-            todo.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
-            if args.iter().any(|a| a == "--copies") {
-                // the cheese and layer sums repeat (to 0.02 blocks) every 331 period blocks
-                // (21,692,416 blocks): every copy of a cavern is the same cavern, with its own
-                // noodles, pillars and aquifers
-                const COPY: i64 = 331 * 65536;
-                let lim = 29_999_000i64;
-                let base = seen_in.clone();
-                for (s, x, z, v) in base {
-                    for mx in -2i64..=2 {
-                        for mz in -2i64..=2 {
-                            let (cx, cz) = (x as i64 + mx * COPY, z as i64 + mz * COPY);
-                            if cx.abs() >= lim || cz.abs() >= lim {
-                                continue;
-                            }
-                            let key = (s, cx as i32, cz as i32);
-                            if !done.contains(&key) && !todo.iter().any(|t| (t.0, t.1, t.2) == key) {
-                                todo.push((s, cx as i32, cz as i32, v));
-                            }
-                        }
-                    }
-                }
-                todo.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
-            }
-            eprintln!("verify-list: {} candidates >= {min} to verify ({} already done)", todo.len(), done.len());
+            let todo = candidate_list(&args, min, &out);
+            eprintln!("verify-list: {} candidates >= {min} to verify", todo.len());
             let next = AtomicU64::new(0);
             let outf = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap());
             std::thread::scope(|s| {

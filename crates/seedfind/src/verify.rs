@@ -86,6 +86,37 @@ pub fn lava_bodies(dim: &Path, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: 
     if missing > 0 {
         bail!("{missing} chunks of the box are not generated (FULL) in {}", dim.display());
     }
+    Ok(flood(&cell, [nx, ny, nz], [x0, y0, z0]))
+}
+
+/// The lava bodies the exact port of the game's noise fill (`worldgen26`: final density and
+/// aquifers, before carvers and features) puts in the box: every lava block is a source.
+pub fn exact_bodies(seed: i64, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, threads: usize) -> Result<Vec<LavaBody>> {
+    let wg = worldgen26::WorldGen::new(seed)?;
+    let bbox = worldgen26::BlockBox::new(x0, y0, z0, x1, y1, z1);
+    let fill = wg.fill(bbox, false, threads);
+    let (nx, ny, nz) = (bbox.size_x(), bbox.size_y(), bbox.size_z());
+    let mut cell = vec![0u8; nx * ny * nz];
+    // the fill is (y, z, x)-major; the flood is (x, z, y)-major
+    for y in 0..ny {
+        for z in 0..nz {
+            let row = &fill.blocks[(y * nz + z) * nx..(y * nz + z + 1) * nx];
+            for (x, &b) in row.iter().enumerate() {
+                if b == worldgen26::Block::Lava as u8 {
+                    cell[(x * nz + z) * ny + y] = 2;
+                }
+            }
+        }
+    }
+    Ok(flood(&cell, [nx, ny, nz], [x0, y0, z0]))
+}
+
+/// 6-connected bodies of `cell` (0 none, 1 flowing lava, 2 source; (x, z, y)-major), largest
+/// (by sources) first; bodies under 64 blocks are dropped.
+pub fn flood(cell: &[u8], n: [usize; 3], origin: [i32; 3]) -> Vec<LavaBody> {
+    let [nx, ny, nz] = n;
+    let [x0, y0, z0] = origin;
+    let idx = |x: usize, y: usize, z: usize| (x * nz + z) * ny + y;
     let mut seen = vec![false; cell.len()];
     let mut stack = Vec::new();
     let mut out = Vec::new();
@@ -158,5 +189,5 @@ pub fn lava_bodies(dim: &Path, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: 
         }
     }
     out.sort_by(|a, b| b.sources.cmp(&a.sources));
-    Ok(out)
+    out
 }
