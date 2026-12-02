@@ -405,7 +405,99 @@ fn main() {
                     b.at[1] + 1,
                     b.at[2]
                 );
+                if args.iter().any(|a| a == "--profile") {
+                    let rows: Vec<String> = b
+                        .per_y
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| **n > 0)
+                        .map(|(i, n)| format!("y{}:{n}", seedfind::verify::MIN_Y + i as i32))
+                        .collect();
+                    println!("      sources per y: {}", rows.join(" "));
+                }
             }
+        }
+        "verify-list" => {
+            // verify-list --in A.tsv,B.tsv --min 400000 --out real.tsv [--parallel 3]: every
+            // candidate (a sea-scan line's best) at or above --min not yet in --out goes through
+            // the official server; one result line per candidate
+            let ins: String = arg(&args, "--in", String::new());
+            let min: f64 = arg(&args, "--min", 400_000.0);
+            let out: String = arg(&args, "--out", "real.tsv".to_string());
+            let par: usize = arg(&args, "--parallel", 3);
+            let half: i32 = arg(&args, "--half", 448);
+            let version: String = arg(&args, "--version", "26.3".to_string());
+            let keep_dir: String = arg(&args, "--keep-dir", "/tmp/seedfind-verify".to_string());
+            let done: std::collections::HashSet<i64> = std::fs::read_to_string(&out)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split('\t').next()?.parse().ok())
+                .collect();
+            let mut todo: Vec<(i64, i32, i32, f64)> = Vec::new();
+            for f in ins.split(',').filter(|s| !s.is_empty()) {
+                for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    if c.len() < 4 {
+                        continue;
+                    }
+                    let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[3].parse::<f64>()) else {
+                        continue;
+                    };
+                    if v >= min && !done.contains(&s) && !todo.iter().any(|t| t.0 == s) {
+                        todo.push((s, x, z, v));
+                    }
+                }
+            }
+            todo.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+            eprintln!("verify-list: {} candidates >= {min} to verify ({} already done)", todo.len(), done.len());
+            let next = AtomicU64::new(0);
+            let outf = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap());
+            std::thread::scope(|s| {
+                for _ in 0..par {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        if i >= todo.len() {
+                            break;
+                        }
+                        let (seed, x, z, est) = todo[i];
+                        let keep = std::path::PathBuf::from(format!("{keep_dir}/{seed}_{x}_{z}"));
+                        let t0 = Instant::now();
+                        let res = seedfind::verify::generate_area(&version, seed, x, z, half, &keep)
+                            .and_then(|dim| seedfind::verify::lava_bodies(&dim, x - half, x + half, seedfind::verify::MIN_Y, 0, z - half, z + half));
+                        let line = match res {
+                            Ok(b) => {
+                                let top = b.first().cloned().unwrap_or_default();
+                                let second = b.get(1).map_or(0, |b| b.sources);
+                                format!(
+                                    "{seed}\t{x}\t{z}\t{est:.0}\t{}\t{}\t{}\t{}\t{}..{}\t{}..{}\t{}..{}\t/tp {} {} {}\t{second}\t{:.0}",
+                                    top.sources,
+                                    top.flowing,
+                                    top.columns,
+                                    top.touches_edge,
+                                    top.min[0],
+                                    top.max[0],
+                                    top.min[1],
+                                    top.max[1],
+                                    top.min[2],
+                                    top.max[2],
+                                    top.at[0],
+                                    top.at[1] + 1,
+                                    top.at[2],
+                                    t0.elapsed().as_secs_f64()
+                                )
+                            }
+                            Err(e) => format!("{seed}\t{x}\t{z}\t{est:.0}\terror\t{e:#}"),
+                        };
+                        eprintln!("{line}");
+                        writeln!(outf.lock().unwrap(), "{line}").unwrap();
+                        // the world folders are big: keep only the record-class ones
+                        let keep_it = line.split('\t').nth(4).and_then(|v| v.parse::<u64>().ok()).is_some_and(|v| v >= 400_000);
+                        if !keep_it {
+                            let _ = std::fs::remove_dir_all(&keep);
+                        }
+                    });
+                }
+            });
         }
         _ => usage(),
     }

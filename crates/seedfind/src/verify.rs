@@ -44,6 +44,8 @@ pub struct LavaBody {
     pub touches_edge: bool,
     /// one of its source blocks (a /tp target)
     pub at: [i32; 3],
+    /// sources per y, from the box's lowest y up
+    pub per_y: Vec<u64>,
 }
 
 /// Every 6-connected lava body inside the block box [x0, x1] x [y0, y1] x [z0, z1], largest
@@ -104,6 +106,10 @@ pub fn lava_bodies(dim: &Path, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: 
                     if c == 2 {
                         b.sources += 1;
                         b.at = w;
+                        if b.per_y.is_empty() {
+                            b.per_y = vec![0; ny];
+                        }
+                        b.per_y[py] += 1;
                     } else {
                         b.flowing += 1;
                     }

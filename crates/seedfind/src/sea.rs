@@ -1242,6 +1242,23 @@ pub fn scan_world_v5(seed: u64, p: &SeaParams) -> Vec<Candidate> {
                     }
                     let wa = 2 * pa_.h + 1;
                     let oa = pa_.h - hw; // the window's first sample in the first patch
+                    if p.center_margin < 5.0 {
+                        // cheap gate: the window's center sample must (nearly) be open
+                        let (j, i) = (hw, hw);
+                        let ra = (oa + j) * wa + oa;
+                        let (r0, r1) = (zi[j] * wp, zi[j] * wp + wp);
+                        let (i0, tx, tz) = (xi[i], xt[i], zt[j]);
+                        let bil = |a: &[f32]| {
+                            let top = a[r0 + i0] + tx * (a[r0 + i0 + 1] - a[r0 + i0]);
+                            let bot = a[r1 + i0] + tx * (a[r1 + i0 + 1] - a[r1 + i0]);
+                            top + tz * (bot - top)
+                        };
+                        let l = pa_.l[ra + i] + bil(&pb_.l);
+                        let g = 4.0 * l * l + (0.27 + pa_.c[ra + i] + bil(&pb_.c)).clamp(-1.0, 1.0);
+                        if g >= thr32 + p.center_margin as f32 {
+                            continue;
+                        }
+                    }
                     let mut total = 0u32;
                     for j in 0..w {
                         let ra = (oa + j) * wa + oa;
