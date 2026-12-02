@@ -107,6 +107,183 @@ pub fn row_lakes(w: &World, cz: i32, x0: i32, x1: i32, out: &mut Vec<i32>) {
 /// tests (`simd::row_masks_hybrid`).
 pub static KERNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The lake chunks among x0 + s j (j < n) of row `cz`, ascending, appended to `out` (s = 1: a
+/// whole row; s > 1: a row of the sparse grid).
+pub fn row_lakes_stride(w: &World, cz: i32, x0: i32, n: usize, s: i32, out: &mut Vec<i32>) {
+    if n == 0 {
+        return;
+    }
+    let step = ((s as i64 * 16) as u64).wrapping_mul(w.a);
+    let l00 = lin(w, x0, cz);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512dq") {
+        let mut m = [0u64; 64];
+        let mut done = 0usize;
+        while done < n {
+            let words = (n - done).div_ceil(64).min(64);
+            let l0 = l00.wrapping_add(step.wrapping_mul(done as u64));
+            // SAFETY: the CPU has AVX-512 F and DQ (checked above)
+            unsafe { simd::row_masks(w.seed, l0, step, &mut m[..words]) };
+            for (i, &word) in m[..words].iter().enumerate() {
+                let mut b = word;
+                while b != 0 {
+                    let j = done + i * 64 + b.trailing_zeros() as usize;
+                    if j < n {
+                        out.push(x0 + s * j as i32);
+                    }
+                    b &= b - 1;
+                }
+            }
+            done += words * 64;
+        }
+        return;
+    }
+    let mut l = l00;
+    for j in 0..n {
+        if lake_bit(w.seed, l) {
+            out.push(x0 + s * j as i32);
+        }
+        l = l.wrapping_add(step);
+    }
+}
+
+/// A chunk's 8 neighbors, in the bit order of `Neighbors::mask`.
+pub const NEIGHBORS: [(i32, i32); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
+
+/// The lake test of a chunk's 8 neighbors at once (one AVX-512 vector).
+pub struct Neighbors {
+    offs: [u64; 8],
+    simd: bool,
+}
+
+impl Neighbors {
+    pub fn new(w: &World) -> Self {
+        let mut offs = [0u64; 8];
+        // lin is linear in (cx, cz) modulo 2^64: a neighbor's value is the chunk's plus its offset's
+        for (o, &(dx, dz)) in offs.iter_mut().zip(NEIGHBORS.iter()) {
+            *o = lin(w, dx, dz);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let simd = std::arch::is_x86_feature_detected!("avx512dq");
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd = false;
+        Self { offs, simd }
+    }
+
+    /// Bit i set when neighbor `NEIGHBORS[i]` of chunk (x, z) is inside the world and draws a lake.
+    pub fn mask(&self, w: &World, x: i32, z: i32) -> u8 {
+        let lc = lin(w, x, z);
+        let mut m = 0u8;
+        if self.simd {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the CPU has AVX-512 F and DQ (checked in new)
+            unsafe {
+                m = simd::neighbors(w.seed, lc, &self.offs)
+            };
+        } else {
+            for (i, o) in self.offs.iter().enumerate() {
+                m |= (lake_bit(w.seed, lc.wrapping_add(*o)) as u8) << i;
+            }
+        }
+        if x <= CHUNK_MIN || x >= CHUNK_MAX || z <= CHUNK_MIN || z >= CHUNK_MAX {
+            for (i, &(dx, dz)) in NEIGHBORS.iter().enumerate() {
+                let (a, b) = (x + dx, z + dz);
+                if a < CHUNK_MIN || a > CHUNK_MAX || b < CHUNK_MIN || b > CHUNK_MAX {
+                    m &= !(1u8 << i);
+                }
+            }
+        }
+        m
+    }
+}
+
+/// A sparse grid of chunks: every `s`-th chunk of every `s`-th row of [x0, x1) x [z0, z1).
+#[derive(Clone, Copy, Debug)]
+pub struct Grid {
+    pub s: i32,
+    pub x0: i32,
+    pub x1: i32,
+    pub z0: i32,
+    pub z1: i32,
+}
+
+impl Grid {
+    /// The grid over the whole world.
+    pub fn world(s: i32) -> Self {
+        Self { s, x0: CHUNK_MIN, x1: CHUNK_MAX + 1, z0: CHUNK_MIN, z1: CHUNK_MAX + 1 }
+    }
+
+    pub fn columns(&self) -> usize {
+        ((self.x1 - self.x0 + self.s - 1) / self.s) as usize
+    }
+
+    pub fn rows(&self) -> i32 {
+        (self.z1 - self.z0 + self.s - 1) / self.s
+    }
+
+    pub fn on(&self, x: i32, z: i32) -> bool {
+        x >= self.x0 && x < self.x1 && z >= self.z0 && z < self.z1 && (x - self.x0) % self.s == 0 && (z - self.z0) % self.s == 0
+    }
+}
+
+/// Stage A on a sparse grid (its rows j0..j1): the lake test on the grid's chunks only, each lake
+/// found with a lake among its 8 neighbors grown into its whole 8-connected cluster of lake
+/// chunks. A cluster of k chunks holds a grid chunk with probability ~k / s^2, so per chunk tested
+/// this finds k/2 times more k-clusters than scanning whole rows (which reads half the chunks of
+/// the world to find each cluster once). Each cluster of `k_min` or more is reported once: from
+/// its first grid chunk (by z, then x).
+pub fn grid_clusters(w: &World, g: &Grid, j0: i32, j1: i32, k_min: usize) -> Vec<Vec<(i32, i32)>> {
+    let nb = Neighbors::new(w);
+    let cols = g.columns();
+    let mut hits: Vec<i32> = Vec::with_capacity(cols / 150 + 64);
+    let mut members: Vec<(i32, i32)> = Vec::with_capacity(16);
+    let mut stack: Vec<(i32, i32, u8)> = Vec::with_capacity(16);
+    let mut out = Vec::new();
+    for j in j0..j1.min(g.rows()) {
+        let z = g.z0 + g.s * j;
+        let t = std::time::Instant::now();
+        hits.clear();
+        row_lakes_stride(w, z, g.x0, cols, g.s, &mut hits);
+        add_ns(0, t);
+        let t = std::time::Instant::now();
+        for &x in &hits {
+            let m = nb.mask(w, x, z);
+            if m == 0 {
+                continue;
+            }
+            members.clear();
+            members.push((x, z));
+            stack.clear();
+            stack.push((x, z, m));
+            while let Some((cx, cz, m)) = stack.pop() {
+                for (b, &(dx, dz)) in NEIGHBORS.iter().enumerate() {
+                    if m >> b & 1 == 0 {
+                        continue;
+                    }
+                    let p = (cx + dx, cz + dz);
+                    if members.contains(&p) {
+                        continue;
+                    }
+                    members.push(p);
+                    stack.push((p.0, p.1, nb.mask(w, p.0, p.1)));
+                }
+            }
+            if members.len() < k_min {
+                continue;
+            }
+            let first = members.iter().filter(|&&(a, b)| g.on(a, b)).min_by_key(|&&(a, b)| (b, a));
+            if first != Some(&(x, z)) {
+                continue;
+            }
+            let mut c = members.clone();
+            c.sort_by_key(|&(a, b)| (b, a));
+            out.push(c);
+        }
+        add_ns(1, t);
+    }
+    out
+}
+
 /// `row_lakes` with the first kernel (32 chunks per step, pushing as it goes): kept to compare.
 pub fn row_lakes_v1(w: &World, cz: i32, x0: i32, x1: i32, out: &mut Vec<i32>) {
     #[cfg(target_arch = "x86_64")]
@@ -245,6 +422,13 @@ mod simd {
             l = _mm512_add_epi64(l, s8);
             i += 8;
         }
+    }
+
+    /// The lake test of 8 linear values lc + offs[i] (a chunk's neighbors).
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub fn neighbors(seed: u64, lc: u64, offs: &[u64; 8]) -> u8 {
+        let o = _mm512_set_epi64(offs[7] as i64, offs[6] as i64, offs[5] as i64, offs[4] as i64, offs[3] as i64, offs[2] as i64, offs[1] as i64, offs[0] as i64);
+        mask8(_mm512_set1_epi64(seed as i64), _mm512_add_epi64(_mm512_set1_epi64(lc as i64), o))
     }
 
     /// The lake masks of chunks `xs` (a multiple of 8 long) of a row whose `16 cz b` is `lz`:
@@ -936,6 +1120,47 @@ pub fn official_surface(seed: i64, x: i32, z: i32, half: i32, y0: i32, y1: i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_clusters_match_a_brute_force_scan() {
+        // every 8-connected cluster of >= 2 lake chunks that holds a grid chunk, each once
+        let w = World::new(77);
+        let g = Grid { s: 4, x0: -3000, x1: 3000, z0: -400, z1: 400 };
+        let mut got = grid_clusters(&w, &g, 0, g.rows(), 2);
+        got.sort();
+        let mut lakes = std::collections::HashSet::new();
+        for cz in g.z0 - 30..g.z1 + 30 {
+            for cx in g.x0 - 30..g.x1 + 30 {
+                if has_lake(&w, cx, cz) {
+                    lakes.insert((cx, cz));
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut want = Vec::new();
+        for &s in &lakes {
+            if !seen.insert(s) {
+                continue;
+            }
+            let (mut comp, mut st) = (vec![], vec![s]);
+            while let Some((x, z)) = st.pop() {
+                comp.push((x, z));
+                for (dx, dz) in NEIGHBORS {
+                    let n = (x + dx, z + dz);
+                    if lakes.contains(&n) && seen.insert(n) {
+                        st.push(n);
+                    }
+                }
+            }
+            if comp.len() >= 2 && comp.iter().any(|&(a, b)| g.on(a, b)) {
+                comp.sort_by_key(|&(x, z)| (z, x));
+                want.push(comp);
+            }
+        }
+        want.sort();
+        assert!(want.len() > 20, "{} clusters", want.len());
+        assert_eq!(got, want);
+    }
 
     #[test]
     fn has_lake_matches_the_attempt() {

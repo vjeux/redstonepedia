@@ -1073,6 +1073,10 @@ fn main() {
             let out: String = arg(&args, "--out", "surface.tsv".to_string());
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
             let band: i32 = arg(&args, "--band", 1024);
+            // --grid S (default 8): stage A on every S-th chunk of every S-th row, lakes grown into
+            // their clusters (surface::grid_clusters); 1 = whole rows (band_clusters)
+            let grid: i32 = arg(&args, "--grid", 8);
+            let grid_rows: i32 = arg(&args, "--grid-rows", 64);
             let k_min: usize = arg(&args, "--k-min", 3);
             let min: u32 = arg(&args, "--min", 400);
             let sim_min: u32 = arg(&args, "--sim-min", 700);
@@ -1206,7 +1210,15 @@ fn main() {
                 }
                 let t0 = Instant::now();
                 let w = seedfind::lake::World::new(seed as u64);
-                let starts: Vec<i32> = (seedfind::surface::CHUNK_MIN..=seedfind::surface::CHUNK_MAX).step_by(band as usize).take(bands_limit).collect();
+                let gridv = seedfind::surface::Grid::world(grid.max(1));
+                let starts: Vec<i32> = if grid > 1 {
+                    (0..gridv.rows()).step_by(grid_rows as usize).take(bands_limit).collect()
+                } else {
+                    (seedfind::surface::CHUNK_MIN..=seedfind::surface::CHUNK_MAX).step_by(band as usize).take(bands_limit).collect()
+                };
+                // chunks covered by the tasks (for the per-chunk time)
+                let covered = if grid > 1 { starts.len() as f64 * grid_rows as f64 * gridv.columns() as f64 * (grid * grid) as f64 } else { starts.len() as f64 * band as f64 * 3_750_000.0 };
+                let tested = if grid > 1 { covered / (grid * grid) as f64 } else { covered };
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let found: std::sync::Mutex<Vec<(u32, usize, i32, i32, Vec<(i32, i32)>)>> = std::sync::Mutex::new(Vec::new());
                 let sizes: Vec<std::sync::atomic::AtomicU64> = (0..16).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
@@ -1215,8 +1227,12 @@ fn main() {
                         sc.spawn(|| loop {
                             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(&z0) = starts.get(k) else { break };
-                            let z1 = (z0 + band).min(seedfind::surface::CHUNK_MAX + 1);
-                            let cl = seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, z0, z1, k_min);
+                            let cl = if grid > 1 {
+                                seedfind::surface::grid_clusters(&w, &gridv, z0, z0 + grid_rows, k_min)
+                            } else {
+                                let z1 = (z0 + band).min(seedfind::surface::CHUNK_MAX + 1);
+                                seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, z0, z1, k_min)
+                            };
                             let te = Instant::now();
                             let mut mine = Vec::new();
                             for c in cl {
@@ -1253,9 +1269,10 @@ fn main() {
                 let ns: Vec<f64> = seedfind::surface::BAND_NS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / 1e9).collect();
                 let eval = EVAL_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
                 eprintln!(
-                    "world {seed}: {} bands in {secs:.1} s ({:.2} ns per chunk per thread; thread-s: even rows {:.0}, odd rows {:.0}, neighbors {:.0}, groups {:.0}, lakes {eval:.0}); clusters by size {}; {} with potential >= {min}, best {}",
+                    "world {seed}: {} tasks in {secs:.1} s ({:.2} ns per chunk tested per thread, {:.3} per chunk of the world; thread-s: rows {:.0}, odd rows or neighbors {:.0}, neighbor checks {:.0}, groups {:.0}, lakes {eval:.0}); clusters by size {}; {} with potential >= {min}, best {}",
                     starts.len(),
-                    secs * 1e9 * threads as f64 / (starts.len() as f64 * band as f64 * 3_750_000.0),
+                    secs * 1e9 * threads as f64 / tested,
+                    secs * 1e9 * threads as f64 / covered,
                     ns[0],
                     ns[1],
                     ns[2],
@@ -1337,6 +1354,68 @@ fn main() {
             println!("seed {seed} around x {x} z {z} (+-{half}, y {y0}..{y1}), official 26.3 server, {:.0} s:", t.elapsed().as_secs_f64());
             for b in bodies.iter().filter(|b| b.exposed > 0).take(10) {
                 println!("  {} sources ({} flowing, {} open to the sky), x {}..{} y {}..{} z {}..{}, /tp {} {} {}", b.sources, b.flowing, b.exposed, b.min[0], b.max[0], b.min[1], b.max[1], b.min[2], b.max[2], b.at[0], b.at[1] + 1, b.at[2]);
+            }
+        }
+        "surface-census" => {
+            // surface-census --seed S [--samples 4000] [--threads 32]: random lake chunks of a
+            // world (one per random 4,096-chunk stretch of a random row) through stage B one at a
+            // time: how many the game places, why the rest fail (water by the lava half: the
+            // surface is water, an ocean, river or lake; air by the lava half: slopes and
+            // overhangs) and at which heights
+            let seed: i64 = arg(&args, "--seed", 1);
+            let samples: usize = arg(&args, "--samples", 4000);
+            let threads: usize = arg(&args, "--threads", 32);
+            let w = seedfind::lake::World::new(seed as u64);
+            let wg = worldgen26::WorldGen::new(seed).unwrap();
+            let mut spots = Vec::new();
+            let mut r = 0x1234_5678u64 ^ seed as u64;
+            let mut v = Vec::new();
+            while spots.len() < samples {
+                r = seedfind::rng::mix_stafford13(r.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                let z = seedfind::surface::CHUNK_MIN + (r % 3_750_000) as i32;
+                let x0 = seedfind::surface::CHUNK_MIN + ((r >> 32) % (3_750_000 - 4096)) as i32;
+                v.clear();
+                seedfind::surface::row_lakes(&w, z, x0, x0 + 4096, &mut v);
+                if let Some(&x) = v.first() {
+                    spots.push((x, z));
+                }
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let res: Mutex<Vec<(&'static str, i32)>> = Mutex::new(Vec::new());
+            let t = Instant::now();
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(x, z)) = spots.get(i) else { break };
+                        let pl = seedfind::surface::cluster_lakes(&w, &[(x, z)]);
+                        let s = seedfind::surface::simulate(&wg, &pl, 1);
+                        let why = if s.placed == 1 { "placed" } else { s.refusals.first().map(|r| r.1).unwrap_or("not tried (bedrock)") };
+                        res.lock().unwrap().push((why, s.heights[0]));
+                    });
+                }
+            });
+            let res = res.into_inner().unwrap();
+            println!("seed {seed}: {} random lake chunks through stage B in {:.0} s", res.len(), t.elapsed().as_secs_f64());
+            let mut whys: Vec<&str> = res.iter().map(|r| r.0).collect();
+            whys.sort();
+            whys.dedup();
+            for why in whys {
+                let mut hs: Vec<i32> = res.iter().filter(|r| r.0 == why).map(|r| r.1).collect();
+                hs.sort();
+                let q = |f: f64| hs[((hs.len() - 1) as f64 * f) as usize];
+                let at63 = hs.iter().filter(|&&h| h == 63).count();
+                println!(
+                    "  {why}: {} ({:.1}%), heights min {} 10% {} median {} 90% {} max {}, at 63 (the sea's surface + 1): {}",
+                    hs.len(),
+                    100.0 * hs.len() as f64 / res.len() as f64,
+                    hs[0],
+                    q(0.1),
+                    q(0.5),
+                    q(0.9),
+                    hs[hs.len() - 1],
+                    at63
+                );
             }
         }
         "surface-check" => {
