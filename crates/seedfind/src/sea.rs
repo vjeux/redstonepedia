@@ -68,6 +68,9 @@ pub struct SeaParams {
     pub blob_down: bool,
     /// v5: octaves of each cheese sum the streamed blob finder uses (the patches use pair_octaves)
     pub blob_octaves: usize,
+    /// v5: with blob_octaves < pair_octaves, stream blobs * blob_over candidates and re-rank
+    /// them with the remaining octaves (computed at the candidates only)
+    pub blob_over: usize,
 }
 
 impl SeaParams {
@@ -109,6 +112,7 @@ impl SeaParams {
             center_margin: 10.0,
             blob_down: false,
             blob_octaves: 3,
+            blob_over: 1,
         }
     }
 }
@@ -1141,8 +1145,21 @@ pub fn scan_world_v5(seed: u64, p: &SeaParams) -> Vec<Candidate> {
     let layer = make_noise(seed, &p.layer);
     let cs = &p.cheese;
     let st = p.pair_step;
-    let b1 = stream_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.blob_octaves, &p.scales, p.blobs);
-    let b2 = stream_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.blob_octaves, &p.scales, p.blobs);
+    let (b1, b2) = if p.blob_octaves < p.pair_octaves && p.blob_over > 1 {
+        // stream the cheap octaves with more candidates, then re-rank with the rest
+        let kk = p.blobs * p.blob_over;
+        let s1 = stream_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.blob_octaves, &p.scales, kk);
+        let s2 = stream_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.blob_octaves, &p.scales, kk);
+        (
+            refine_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.blob_octaves, p.pair_octaves, &p.scales, s1, p.blobs),
+            refine_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.blob_octaves, p.pair_octaves, &p.scales, s2, p.blobs),
+        )
+    } else {
+        (
+            stream_blobs(&cheese.first, cheese.value_factor, cs.xz_scale, cs.y_scale, 1.0, p.y, st, p.blob_octaves, &p.scales, p.blobs),
+            stream_blobs(&cheese.second, cheese.value_factor, cs.xz_scale, cs.y_scale, k, p.y, st, p.blob_octaves, &p.scales, p.blobs),
+        )
+    };
     tp = add_phase(0, tp);
     let per = crate::torus::period(&cheese.first, cs.xz_scale);
     let realizer = Realizer::new(per, p.limit);
@@ -1328,4 +1345,47 @@ mod tests {
         let near = |a: i64, b: i64| (-2..=2).any(|m| (a - b - m * copy).abs() < 600);
         assert!(near(best.x, 9230406) && near(best.z, 9121965), "at {} {}", best.x, best.z);
     }
+}
+
+/// Re-rank streamed blobs with more octaves: each candidate's box mean gets the box mean of
+/// octaves `from..to` over the same w x w samples (computed only there), then the `k` lowest
+/// are kept. The streamed pass can then skip the costly high octave (at 32-block spacing the
+/// third cheese octave fills a lattice cell every 2 samples) and still rank like the full sum.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_blobs(p: &crate::noise::PerlinNoise, value_factor: f64, xz_scale: f64, y_scale: f64, y_mult: f64, y: i32, step: i32, from: usize, to: usize, scales: &[usize], blobs: Vec<Vec<(f32, usize, usize)>>, k: usize) -> Vec<Vec<(f32, usize, usize)>> {
+    use crate::torus::perlin_terms;
+    let terms: Vec<crate::coarse::OctaveTerm> = perlin_terms(p, value_factor, xz_scale, y_scale)
+        .into_iter()
+        .skip(from)
+        .take(to.saturating_sub(from))
+        .map(|mut t| {
+            t.fy *= y_mult;
+            t
+        })
+        .collect();
+    let mut buf = Vec::new();
+    blobs
+        .into_iter()
+        .zip(scales)
+        .map(|(list, &w)| {
+            let h = w / 2;
+            let mut out: Vec<(f32, usize, usize)> = list
+                .into_iter()
+                .map(|(v, ix, iz)| {
+                    buf.clear();
+                    buf.resize(w * w, 0f32);
+                    let x0 = ((ix as i64 - h as i64) * step as i64) as i32;
+                    let z0 = ((iz as i64 - h as i64) * step as i64) as i32;
+                    for t in &terms {
+                        accumulate_plane(t, y, x0, z0, step, w, w, &mut buf);
+                    }
+                    let extra: f32 = buf.iter().sum::<f32>() / (w * w) as f32;
+                    (v + extra, ix, iz)
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            out.truncate(k);
+            out
+        })
+        .collect()
 }

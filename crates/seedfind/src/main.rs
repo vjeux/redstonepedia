@@ -54,6 +54,7 @@ fn main() {
     p.center_margin = arg(&args, "--center-margin", p.center_margin);
     p.blob_down = args.iter().any(|a| a == "--blob-down");
     p.blob_octaves = arg(&args, "--blob-octaves", p.blob_octaves);
+    p.blob_over = arg(&args, "--blob-over", p.blob_over);
     p.layer_rank = args.iter().any(|a| a == "--layer-rank");
     let p = p;
     let scan = |seed: u64| {
