@@ -76,6 +76,9 @@ pub struct SeaParams {
     /// lake mode: cheese octaves (per sum) of the lake score's open masks (the high octaves
     /// are pure noise at 32-block spacing and cost most: every sample its own lattice cell)
     pub lake_mask_octaves: usize,
+    /// v5: return the coarse windows' caverns without the exact 81 x 81 windows (lake mode:
+    /// the lake score reads each cavern again)
+    pub coarse_only: bool,
 }
 
 impl SeaParams {
@@ -123,6 +126,7 @@ impl SeaParams {
             blob_over: 4,
             refine_step: 32,
             lake_mask_octaves: 3,
+            coarse_only: false,
         }
     }
 }
@@ -1281,19 +1285,26 @@ pub fn scan_world_v5(seed: u64, p: &SeaParams) -> Vec<Candidate> {
     }
     let _ = add_phase(2, tp);
     coarse.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    let mut picked: Vec<(f64, f64)> = Vec::new();
-    for &(_, x, z) in &coarse {
+    let mut picked: Vec<(f64, f64, f64)> = Vec::new();
+    for &(v, x, z) in &coarse {
         if picked.len() >= p.exact_top {
             break;
         }
-        if picked.iter().any(|q| (q.0 - x).abs() < 512.0 && (q.1 - z).abs() < 512.0) {
+        if picked.iter().any(|q| (q.1 - x).abs() < 512.0 && (q.2 - z).abs() < 512.0) {
             continue;
         }
-        picked.push((x, z));
+        picked.push((v, x, z));
+    }
+    if p.coarse_only {
+        // the coarse windows' caverns as they are (the lake score re-reads each cavern itself)
+        return picked
+            .iter()
+            .map(|&(v, x, z)| Candidate { seed, x: x as i64, z: z as i64, volume: v, area: 0.0, touches_edge: false })
+            .collect();
     }
     let mut out: Vec<Candidate> = picked
         .iter()
-        .filter_map(|&(x, z)| evaluate_window(seed, &cheese, &layer, x as i64, z as i64, p))
+        .filter_map(|&(_, x, z)| evaluate_window(seed, &cheese, &layer, x as i64, z as i64, p))
         .collect();
     out.sort_by(|x, y| y.volume.partial_cmp(&x.volume).unwrap());
     let mut kept: Vec<Candidate> = Vec::new();

@@ -190,12 +190,15 @@ fn main() {
     p.thr = arg(&args, "--thr", p.thr);
     p.refine_step = arg(&args, "--refine-step", p.refine_step);
     p.lake_mask_octaves = arg(&args, "--lake-mask-octaves", p.lake_mask_octaves);
+    p.coarse_only = args.iter().any(|a| a == "--coarse-only");
     p.layer_rank = args.iter().any(|a| a == "--layer-rank");
     // lake mode: caverns at y -30 (no bottom slide: threshold 0) scored by their aquifer-lava
     // area; stages B and C then measure the largest body entirely above the sea (min y >= -53)
     let lake = args.iter().any(|a| a == "--lake");
     // lake mode: how many of the world's best caverns get the aquifer score
     let lake_caverns: usize = arg(&args, "--lake-caverns", 12);
+    // lake mode: the level-aware score at every copy of each cavern (aqlake::scan_world_lake2)
+    let lake_copies = args.iter().any(|a| a == "--lake-copies");
     if lake {
         p.y = arg(&args, "--y", -30);
         p.thr = arg(&args, "--thr", 0.0);
@@ -203,7 +206,11 @@ fn main() {
     let p = p;
     let scan = |seed: u64| {
         if lake {
-            seedfind::aqlake::scan_world_lake(seed, &p, 32, lake_caverns)
+            if lake_copies {
+                seedfind::aqlake::scan_world_lake2(seed, &p, 32, lake_caverns)
+            } else {
+                seedfind::aqlake::scan_world_lake(seed, &p, 32, lake_caverns)
+            }
         } else if v1 {
             sea::scan_world(seed, &p)
         } else if v4 {
@@ -682,6 +689,7 @@ fn main() {
             let ys: Vec<i32> = arg(&args, "--ys", "-30".to_string()).split(',').map(|s| s.parse().expect("--ys")).collect();
             let step: i64 = arg(&args, "--step", 32);
             let mut rows: Vec<(f64, f64, f64)> = Vec::new();
+            let mut seeds: Vec<i64> = Vec::new();
             for l in std::fs::read_to_string(&ins).unwrap_or_default().lines() {
                 let c: Vec<&str> = l.split('\t').collect();
                 if c.len() < 5 {
@@ -695,14 +703,44 @@ fn main() {
                     let m = seedfind::aqlake::open_mask(s as u64, &p, x, z, 448, step, -30);
                     seedfind::aqlake::lake_score(&aq, &m, x, z, -30) as f64
                 };
+                let level = args.iter().any(|a| a == "--level");
                 let multi: f64 = ys
                     .iter()
                     .map(|&y| {
                         let m = seedfind::aqlake::open_mask(s as u64, &p, x, z, 448, step, y);
-                        seedfind::aqlake::lake_score(&aq, &m, x, z, y as i64) as f64
+                        if level {
+                            seedfind::aqlake::lake_score_level(&aq, &m, x, z, y as i64) as f64
+                        } else {
+                            seedfind::aqlake::lake_score(&aq, &m, x, z, y as i64) as f64
+                        }
                     })
                     .sum();
                 rows.push((one, multi, lake));
+                seeds.push(s);
+            }
+            // per seed: the exact lake of the copy the score ranks first, against the best copy
+            // and the mean copy (how well the score picks a world's best copy)
+            {
+                let mut by: std::collections::BTreeMap<i64, Vec<(f64, f64)>> = std::collections::BTreeMap::new();
+                for (s, r) in seeds.iter().zip(&rows) {
+                    by.entry(*s).or_default().push((r.1, r.2));
+                }
+                let (mut picked, mut best, mut mean, mut n) = (0f64, 0f64, 0f64, 0f64);
+                for v in by.values().filter(|v| v.len() >= 2) {
+                    let top = v.iter().cloned().fold((f64::MIN, 0.0), |a, b| if b.0 > a.0 { b } else { a });
+                    picked += top.1;
+                    best += v.iter().map(|x| x.1).fold(0.0, f64::max);
+                    mean += v.iter().map(|x| x.1).sum::<f64>() / v.len() as f64;
+                    n += 1.0;
+                }
+                if n > 0.0 {
+                    println!(
+                        "{n} seeds with copies: the score's top copy {:.0}, the best copy {:.0}, the mean copy {:.0} (mean lake)",
+                        picked / n,
+                        best / n,
+                        mean / n
+                    );
+                }
             }
             let rank = |v: Vec<f64>| -> Vec<f64> {
                 let mut idx: Vec<usize> = (0..v.len()).collect();
