@@ -1046,6 +1046,20 @@ noises and the aquifer, and reads the datapack's own JSON (`data/worldgen-26.3.j
 | `worldgen26 known --game-file F --chunks 36` | the unit test's literals (chunk digests, sample blocks) from a kept game fill |
 | `worldgen26 extract-data` | write `crates/worldgen26/data/worldgen-26.3.json` from the server jar: once per game version |
 
+## Seed search (`seedfind`)
+
+`crates/seedfind` finds world seeds with the largest connected lava body in caves (bottom lava
+seas and aquifer lava lakes): how it works, the records and how to run a search are in
+[seedfind.md](seedfind.md).
+
+| command | when to use it |
+|---|---|
+| `seedfind sea-scan [--lake] --machine M --machines N --batch 100000 --min 300000 --exact-min E --real-min R --out F` | scan worlds: stage A (the two-tori estimate) on every world, stage B (the exact noise fill, `worldgen26`) on every copy of a candidate >= `--exact-min`, stage C (the official server) on copies whose fill is >= `--real-min`; resumable per batch (`F.progress`); results in `F`, `F.exact`, `F.real` |
+| `seedfind verify --seed S --x X --z Z [--half 448 --processors 16 --profile]` | the official server generates the area; its lava bodies (6-connected, sources and flowing apart) |
+| `seedfind exact --seed S --x X --z Z [--half 448]` | the same from the exact noise fill (no carvers, no structures), in about a second |
+| `seedfind exact-list` / `verify-list --in A.tsv,B.tsv --min V [--copies] [--lake] --out F` | stage B or C on a candidate list (and every copy of each) |
+| `seedfind sea-world --seed S` / `sea-quality` / `sea-compare` | one world's stage A; stage A's quality against a slow reference configuration |
+
 ## Videos and showcase (coordinator only: the X displays are shared)
 
 | command | when to use it |

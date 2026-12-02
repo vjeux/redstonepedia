@@ -238,6 +238,8 @@ pub const RULES: &[(&str, Pick)] = &[
     ("crates/mobfarm/", Pick::Nothing("the mob farm tools: no calibration pieces; a mob farm design runs its own judge and game gate")),
     ("crates/bedrock/", Pick::Nothing("the bedrock tools: no calibration pieces; a bedrock design runs its own judge")),
     ("crates/terrain/", Pick::Nothing("the terrain tools (the official server's terrain samples): no calibration pieces")),
+    ("crates/seedfind/", Pick::Nothing("the seed search tools (lava seas and lakes, docs/seedfind.md): no calibration pieces")),
+    ("crates/worldgen26/", Pick::Nothing("the exact port of the overworld's terrain fill: no calibration pieces; its own tests hold blocks of the game's own fill")),
     ("crates/farmopt", Pick::Nothing("the farm optimizer (farmopt, farmopt-iron): no calibration pieces; the farms it finds run their own judge")),
     // the site, the viewer, docs: nothing (publishing runs no tests)
     ("crates/site/", Pick::Nothing("the site")),
