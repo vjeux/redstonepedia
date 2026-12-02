@@ -219,12 +219,21 @@ fn main() {
             let exact_min: f64 = arg(&args, "--exact-min", 420_000.0);
             let exact_out: String = arg(&args, "--exact-out", format!("{out}.exact"));
             let exact_threads: usize = arg(&args, "--exact-threads", 8);
+            // stage C inline: a copy whose exact fill is >= --real-min goes through the official
+            // server on this box (needs MCTAS_HOME set up; MCTAS_VANILLA_DIR on disk for a small
+            // /dev/shm), one line per copy in --real-out
+            let real_min: u64 = arg(&args, "--real-min", 445_000);
+            let real_out: String = arg(&args, "--real-out", format!("{out}.real"));
+            let real_dir: String = arg(&args, "--real-dir", "/tmp/sf/verify-local".to_string());
+            let real_procs: u32 = arg(&args, "--real-processors", 24);
             let mut ef = std::fs::OpenOptions::new().create(true).append(true).open(&exact_out).unwrap();
+            let mut rf = std::fs::OpenOptions::new().create(true).append(true).open(&real_out).unwrap();
             let (tx, rx) = std::sync::mpsc::channel::<(i64, i64, i64, f64)>();
             let exact_tx = Mutex::new(tx);
             let exact_worker = std::thread::spawn(move || {
                 for (seed, x, z, est) in rx {
                     const COPY: i64 = 331 * 65536;
+                    let mut for_real: Vec<(i32, i32, u64)> = Vec::new();
                     for mx in -2i64..=2 {
                         for mz in -2i64..=2 {
                             let (cx, cz) = (x + mx * COPY, z + mz * COPY);
@@ -236,6 +245,9 @@ fn main() {
                             let l = match seedfind::verify::exact_bodies(seed, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h, exact_threads) {
                                 Ok(bs) => {
                                     let top = bs.first().cloned().unwrap_or_default();
+                                    if top.sources >= real_min {
+                                        for_real.push((cx, cz, top.sources));
+                                    }
                                     format!(
                                         "{seed}\t{cx}\t{cz}\t{est:.0}\t{}\t{}\t{}\t/tp {} {} {}\t{}\n",
                                         top.sources,
@@ -251,6 +263,35 @@ fn main() {
                             };
                             ef.write_all(l.as_bytes()).unwrap();
                         }
+                    }
+                    for (cx, cz, fill) in for_real {
+                        let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{cx}_{cz}"));
+                        let t = Instant::now();
+                        let h = 448;
+                        let res = seedfind::verify::generate_area("26.3", seed, cx, cz, h, &keep, real_procs)
+                            .and_then(|dim| seedfind::verify::lava_bodies(&dim, cx - h, cx + h, seedfind::verify::MIN_Y, 0, cz - h, cz + h));
+                        let l = match res {
+                            Ok(bs) => {
+                                let top = bs.first().cloned().unwrap_or_default();
+                                if top.sources < 455_000 {
+                                    let _ = std::fs::remove_dir_all(&keep);
+                                }
+                                format!(
+                                    "{seed}\t{cx}\t{cz}\t{fill}\t{}\t{}\t{}\t{}\t/tp {} {} {}\t{}\t{:.0}\n",
+                                    top.sources,
+                                    top.flowing,
+                                    top.columns,
+                                    top.touches_edge,
+                                    top.at[0],
+                                    top.at[1] + 1,
+                                    top.at[2],
+                                    bs.get(1).map_or(0, |b| b.sources),
+                                    t.elapsed().as_secs_f64()
+                                )
+                            }
+                            Err(e) => format!("{seed}\t{cx}\t{cz}\t{fill}\terror\t{e:#}\n"),
+                        };
+                        rf.write_all(l.as_bytes()).unwrap();
                     }
                 }
             });
