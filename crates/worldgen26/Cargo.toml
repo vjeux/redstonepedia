@@ -1,0 +1,12 @@
+[package]
+name = "worldgen26"
+description = "An exact Rust port of the official 26.3 overworld terrain fill (NoiseBasedChunkGenerator.doFill: the final density and the aquifers, no structures, no blending): per block SOLID / AIR / WATER / LAVA and the final density, bit-exact with the game; validated block by block against the game's own fill (worldgen26 validate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+zip.workspace = true
+mctas = { path = "../mctas" }
