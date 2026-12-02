@@ -189,6 +189,7 @@ fn main() {
     p.y = arg(&args, "--y", p.y);
     p.thr = arg(&args, "--thr", p.thr);
     p.refine_step = arg(&args, "--refine-step", p.refine_step);
+    p.lake_mask_octaves = arg(&args, "--lake-mask-octaves", p.lake_mask_octaves);
     p.layer_rank = args.iter().any(|a| a == "--layer-rank");
     // lake mode: caverns at y -30 (no bottom slide: threshold 0) scored by their aquifer-lava
     // area; stages B and C then measure the largest body entirely above the sea (min y >= -53)
@@ -481,6 +482,18 @@ fn main() {
             let mut f = std::fs::File::create(&out).unwrap();
             for (s, v, x, z) in &r {
                 writeln!(f, "{s}\t{v:.0}\t{x}\t{z}").unwrap();
+            }
+            // --cand-out F --cand-top N: the N best worlds as candidate lines (seed x z estimate),
+            // the input of exact-list / verify-list
+            let cand_out: String = arg(&args, "--cand-out", String::new());
+            if !cand_out.is_empty() {
+                let n: usize = arg(&args, "--cand-top", 40);
+                let mut by_v: Vec<&(i64, f64, i64, i64)> = r.iter().collect();
+                by_v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                let mut cf = std::fs::File::create(&cand_out).unwrap();
+                for (s, v, x, z) in by_v.into_iter().take(n) {
+                    writeln!(cf, "{s}\t{x}\t{z}\t{v:.0}").unwrap();
+                }
             }
             eprintln!("{} worlds in {dt:.1} s on {threads} threads ({:.2} ms/world/thread)", r.len(), dt * 1e3 * threads as f64 / r.len() as f64);
         }
@@ -825,8 +838,11 @@ fn main() {
             rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
             let mut seen = std::collections::HashSet::new();
             let mut thresholds = [0usize; 4];
+            let (mut sum, mut cnt) = (0f64, 0usize);
             for (v, s, _) in &rows {
                 if !per_seed || seen.insert(s.clone()) {
+                    sum += v;
+                    cnt += 1;
                     for (i, t) in [500_000.0, 600_000.0, 700_000.0, 750_000.0].iter().enumerate() {
                         if v >= t {
                             thresholds[i] += 1;
@@ -835,9 +851,10 @@ fn main() {
                 }
             }
             println!(
-                "{} lines ({}): >= 500k {}, >= 600k {}, >= 700k {}, >= 750k {}",
+                "{} lines, {cnt} counted ({}), mean {:.0}: >= 500k {}, >= 600k {}, >= 700k {}, >= 750k {}",
                 rows.len(),
                 if per_seed { "best per seed" } else { "all" },
+                if cnt > 0 { sum / cnt as f64 } else { 0.0 },
                 thresholds[0],
                 thresholds[1],
                 thresholds[2],

@@ -63,7 +63,7 @@ pub fn open_mask_with(cheese: &NormalNoise, layer: &NormalNoise, p: &SeaParams, 
     let (x0, z0) = ((x - half) as i32, (z - half) as i32);
     let mut c = vec![0f32; n * n];
     let mut l = vec![0f32; n * n];
-    for t in octave_terms(cheese, p.cheese.xz_scale, p.cheese.y_scale, 99) {
+    for t in octave_terms(cheese, p.cheese.xz_scale, p.cheese.y_scale, p.lake_mask_octaves) {
         accumulate_plane(&t, y, x0, z0, step as i32, n, n, &mut c);
     }
     for t in octave_terms(layer, p.layer.xz_scale, p.layer.y_scale, 99) {

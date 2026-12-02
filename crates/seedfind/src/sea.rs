@@ -73,6 +73,9 @@ pub struct SeaParams {
     pub blob_over: usize,
     /// v5: spacing (blocks) of the refinement's box means (<= pair_step)
     pub refine_step: i32,
+    /// lake mode: cheese octaves (per sum) of the lake score's open masks (the high octaves
+    /// are pure noise at 32-block spacing and cost most: every sample its own lattice cell)
+    pub lake_mask_octaves: usize,
 }
 
 impl SeaParams {
@@ -119,6 +122,7 @@ impl SeaParams {
             blob_octaves: 2,
             blob_over: 4,
             refine_step: 32,
+            lake_mask_octaves: 3,
         }
     }
 }
