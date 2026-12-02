@@ -9,16 +9,22 @@ not surface").
 | seed | kind | where | lava sources |
 |---|---|---|---|
 | 8867270 | aquifer lake, y -51..-14 | /tp -1835906 -36 -24223899 | **771,517** (copies 717,571; 581,660; 561,454; 547,990) |
+| 12730391 | aquifer lake | /tp -1734918 -30 -20959028 | 734,814 |
+| 113158708 | aquifer lake | /tp -6298212 -17 2638494 | 706,404 |
+| 21298537 | aquifer lake | /tp 1965628 -34 15955033 | 701,609 |
+| 14724469 | aquifer lake | /tp 18326090 -22 6789309 | 698,463 |
 | 155483 | aquifer lake, y -51..-15 | /tp -8092558 -30 -308931 | 630,417 (copies 606,471; 497,994) |
-| 639921 | aquifer lake | /tp -1498671 -39 9526744 | 538,861 |
-| 446 | aquifer lake | /tp -6618114 -32 -13506610 | 536,718 (copies 531,609; 478,355) |
-| 112541 | aquifer lake | /tp 13168221 -30 -1687489 | 535,920 |
-| 354061 | aquifer lake | /tp -936581 -27 11459294 | 514,220 |
-| 521415 | aquifer lake | | 488,145 |
 | 7980571 | bottom sea, y -62..-54 | /tp 25991314 -54 4059990 | **466,619** (copies 357k-458k) |
 | 4424331 | bottom sea | /tp 9649464 -54 26726012 | 465,831 (copies 452,869-457,471) |
 | 3992514 | bottom sea | /tp 22728676 -54 -3977464 | 441,640 |
 | -6927795221712720884 | bottom sea | /tp 9230178 -54 9122082 | 417,055 (the 1.18 video's record: 411,513) |
+
+**The 1,000 largest found** (one row per world, its best copy):
+[designs/seedfind/cave-lava-top1000.tsv](../designs/seedfind/cave-lava-top1000.tsv), written by
+`seedfind top-list` from every run's `.exact` and `.real` files. `measured` is `server` for an
+official count and `fill` for the exact noise fill alone (no carvers, no structures): the server's
+count of a lake has been 82% to 106% of its fill (seed 19354161's 810,798-block fill counts
+661,561: a carver cut 96,055 off it).
 
 ## Two kinds of big lava bodies
 
@@ -92,3 +98,39 @@ when `/dev/shm` is small (a 1,300 x 1,300 area is ~90 MB):
 `--exact-min 390000 --real-min 445000` (seas). Results: `lake-mM.tsv` (stage A), `.exact`
 (stage B, one line per copy), `.real` (stage C). `exact-list` / `verify-list` (`--copies`,
 `--lake`) rerun B or C on any candidate list.
+
+## Surface lava lakes (`surface-scan`)
+
+The second search (vjeux 2026-12-02): the largest lava lake **on the surface**.
+
+- **One lake.** `lake_lava_surface`: at most one per chunk, rarity 1/200 (the first float of the
+  chunk's feature seed: its decoration seed + 1 + 10000 for the LAKES step's second feature),
+  `in_square`, the WORLD_SURFACE_WG heightmap, every surface biome (deep_dark alone lacks it).
+  `LakeFeature` draws 4 to 7 ellipsoids in a 16 x 16 x 8 box: lava fills its 3 lower layers, cave
+  air the rest. The ellipsoids never reach the box's first row and column, so a lake holds at most
+  13 x 13 x 3 = 507 lava blocks; over 10M draws: mean 93, 99.9999% 267, largest 295
+  (`seedfind surface-stats`). It is placed only when every block next to its lava half is solid
+  (or the same lava) and nothing next to its air half is a liquid: flat or hollow ground. In 12
+  worlds the official server generated, 21 of 344 lake chunks held a lake.
+- **Merged lakes.** Lakes of neighboring chunks (diagonals too) at one height union into one body;
+  at different heights the later one's check fails where they meet. So the big ones are clusters
+  of lake chunks on flat ground at one height. A world has about 32M clusters of 3 lake chunks,
+  900k of 4, 26k of 5, 740 of 6 and 20 of 7.
+- **Stage A** (`surface::band_clusters`): the lake test of 8 chunks per AVX-512 vector (two
+  Stafford mixes and one Xoroshiro output each), even rows whole and odd rows only next to lakes
+  (only the clusters lying in one odd row are missed), clusters of 3 or more lake chunks scored
+  by the largest union of their lava at one height (`potential`): ~2 ns per chunk per thread, a
+  whole world (1.4e13 chunks) in ~165 s on a 174-core box.
+- **Stage B** (`surface::simulate`): the exact noise fill (`worldgen26`) gives each lake's height
+  and the blocks its border check reads; the lakes are placed in chunk order and the largest
+  6-connected body of their lava is the estimate. Against the 12 official worlds: 19 of 21 placed
+  lakes right, 2 placed that were not and 2 missed (carvers, which the fill lacks).
+- **Stage C** (`surface-verify`): the official server; the largest lava body open to the sky.
+  It counted 399 and 385 where stage B said 399 and 385 (seed 1).
+
+`seedfind surface-scan --base 1 --machine M --machines 5 --worlds 2000 --threads 170 --min 350
+--sim-min 350 --real-min 450 --sim-workers 16 --out surf-mM.tsv`: stage A on whole worlds (seeds
+1 + M + 5 i, resumable per world: `.progress` with the cluster counts by size), every cluster with
+a potential >= `--min` in the file, stage B on those >= `--sim-min` (`.sim`: seed x z potential
+lava lakes placed tried heights /tp) and stage C on those >= `--real-min` (`.real`: seed x z
+potential sim sources flowing open /tp secs).

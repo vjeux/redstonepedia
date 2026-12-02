@@ -1059,6 +1059,11 @@ seas and aquifer lava lakes): how it works, the records and how to run a search 
 | `seedfind exact --seed S --x X --z Z [--half 448]` | the same from the exact noise fill (no carvers, no structures), in about a second |
 | `seedfind exact-list` / `verify-list --in A.tsv,B.tsv --min V [--copies] [--lake] --out F` | stage B or C on a candidate list (and every copy of each) |
 | `seedfind sea-world --seed S` / `sea-quality` / `sea-compare` | one world's stage A; stage A's quality against a slow reference configuration |
+| `seedfind top-list --lake-real A,B --lake-exact C --sea-real D --sea-exact E --top 1000 --out F [--unverified-out U]` | the largest bodies of every run's result files, one row per world (its best copy; the server's count wins over the fill's): `designs/seedfind/cave-lava-top1000.tsv`; `--unverified-out` lists the lake copies over `--unverified-min` the server never counted |
+| `seedfind best --in A,B --col 5 [--top 10] [--per-seed]` | the best lines of result files and how many pass 500k-750k |
+| `seedfind surface-scan --base B --machine M --machines N --worlds W --min P --sim-min S --real-min R --out F` | surface lava lakes: stage A (clusters of lake chunks, AVX-512) on whole worlds, stage B (the noise fill) and C (the official server) beside it; see [seedfind.md](seedfind.md#surface-lava-lakes-surface-scan) |
+| `seedfind surface-sim --seed S --chunks "cx,cz ..."` / `surface-verify --seed S --x X --z Z [--half 96]` | stage B or C on one cluster: heights, the lakes refused and why; the official server's lava bodies open to the sky |
+| `seedfind surface-check --worlds-dir D [--half 620]` / `surface-stats --samples N` | the surface model against worlds the server generated (lakes found, stage B right or wrong); one lake's lava over random draws |
 
 ## Videos and showcase (coordinator only: the X displays are shared)
 

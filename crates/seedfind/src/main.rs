@@ -910,6 +910,471 @@ fn main() {
                 }
             }
         }
+        "top-list" => {
+            // top-list --lake-real A,B --lake-exact C --sea-real D --sea-exact E [--top 1000]
+            // --out F: one row per (seed, kind), its best measured copy, ranked by lava sources.
+            // A copy's official count (the 26.3 server) wins over its exact fill (noise and
+            // aquifers, no carvers or structures); lines are seed x z est sources ... /tp ...
+            let top: usize = arg(&args, "--top", 1000);
+            let out: String = arg(&args, "--out", "top.tsv".to_string());
+            // (seed, kind) -> copy (x, z) -> (server count, fill count, tp)
+            type Copies = std::collections::HashMap<(i64, i64), (f64, f64, String)>;
+            let mut by: std::collections::HashMap<(i64, &str), Copies> = std::collections::HashMap::new();
+            for (flag, kind, server) in [("--lake-real", "lake", true), ("--lake-exact", "lake", false), ("--sea-real", "sea", true), ("--sea-exact", "sea", false)] {
+                let files: String = arg(&args, flag, String::new());
+                for f in files.split(',').filter(|s| !s.is_empty()) {
+                    for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+                        let c: Vec<&str> = l.split('\t').collect();
+                        if c.len() < 5 {
+                            continue;
+                        }
+                        let (Ok(s), Ok(x), Ok(z), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i64>(), c[2].parse::<i64>(), c[4].parse::<f64>()) else {
+                            continue;
+                        };
+                        let tp = c.iter().find(|f| f.starts_with("/tp ")).map(|s| s.to_string()).unwrap_or_default();
+                        let e = by.entry((s, kind)).or_default().entry((x, z)).or_insert((0.0, 0.0, String::new()));
+                        if server {
+                            e.0 = e.0.max(v);
+                        } else {
+                            e.1 = e.1.max(v);
+                        }
+                        if e.2.is_empty() || (server && !tp.is_empty()) {
+                            if !tp.is_empty() {
+                                e.2 = tp;
+                            }
+                        }
+                    }
+                }
+            }
+            // per (seed, kind): the copy with the largest count (its server count if it has one)
+            let mut rows: Vec<(f64, i64, &str, &str, String, usize)> = by
+                .iter()
+                .filter_map(|(&(s, kind), copies)| {
+                    copies
+                        .values()
+                        .map(|(srv, fill, tp)| if *srv > 0.0 { (*srv, "server", tp.clone()) } else { (*fill, "fill", tp.clone()) })
+                        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+                        .map(|(v, m, tp)| (v, s, kind, m, tp, copies.len()))
+                })
+                .collect();
+            rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+            // --unverified-out F [--unverified-min 700000]: the lake copies whose fill reaches the
+            // bar but the server never counted (a candidate list for exact-list --real-min)
+            let unv: String = arg(&args, "--unverified-out", String::new());
+            if !unv.is_empty() {
+                let umin: f64 = arg(&args, "--unverified-min", 700_000.0);
+                let mut u: Vec<(f64, i64, i64, i64)> = by
+                    .iter()
+                    .filter(|((_, kind), _)| *kind == "lake")
+                    .flat_map(|(&(s, _), copies)| copies.iter().filter(|(_, e)| e.0 == 0.0 && e.1 >= umin).map(move |(&(x, z), e)| (e.1, s, x, z)))
+                    .collect();
+                u.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                let mut uf = std::fs::File::create(&unv).unwrap();
+                for (v, s, x, z) in &u {
+                    writeln!(uf, "{s}\t{x}\t{z}\t{v:.0}").unwrap();
+                }
+                println!("{} lake copies with a fill >= {umin:.0} and no server count -> {unv}", u.len());
+            }
+            let mut f = std::fs::File::create(&out).unwrap();
+            writeln!(f, "rank\tseed\tkind\tlava_sources\tmeasured\ttp\tcopies_measured").unwrap();
+            for (i, (v, s, kind, m, tp, n)) in rows.iter().take(top).enumerate() {
+                writeln!(f, "{}\t{s}\t{kind}\t{v:.0}\t{m}\t{}\t{n}", i + 1, if tp.is_empty() { "-" } else { tp }).unwrap();
+            }
+            let taken = &rows[..rows.len().min(top)];
+            println!(
+                "{} (seed, kind) rows from {} copies; wrote the top {} to {out}: {} measured by the server, {} lakes, {} seas, the last at {:.0}",
+                rows.len(),
+                by.values().map(|c| c.len()).sum::<usize>(),
+                taken.len(),
+                taken.iter().filter(|r| r.3 == "server").count(),
+                taken.iter().filter(|r| r.2 == "lake").count(),
+                taken.iter().filter(|r| r.2 == "sea").count(),
+                taken.last().map(|r| r.0).unwrap_or(0.0)
+            );
+        }
+        "surface-stats" => {
+            // surface-stats --samples N [--threads T]: one surface lake's lava blocks over N
+            // random draws of LakeFeature's grid (mean, tail, the largest draw and its picture)
+            let n: u64 = arg(&args, "--samples", 100_000_000);
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let t0 = Instant::now();
+            let hists: Vec<(Vec<u64>, u32, u64)> = std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|t| {
+                        sc.spawn(move || {
+                            let mut h = vec![0u64; 16 * 16 * 8 + 1];
+                            let (mut best, mut best_seed) = (0u32, 0u64);
+                            let mut i = t as u64;
+                            while i < n {
+                                let s = seedfind::rng::mix_stafford13(i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+                                let v = seedfind::lake::lake_shape(&mut seedfind::rng::XRand::new(s)).lava_volume();
+                                h[v as usize] += 1;
+                                if v > best {
+                                    (best, best_seed) = (v, s);
+                                }
+                                i += threads as u64;
+                            }
+                            (h, best, best_seed)
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut h = vec![0u64; 16 * 16 * 8 + 1];
+            for (hh, _, _) in &hists {
+                for (a, b) in h.iter_mut().zip(hh) {
+                    *a += b;
+                }
+            }
+            let (best, best_seed) = hists.iter().map(|x| (x.1, x.2)).max().unwrap();
+            let total: u64 = h.iter().sum();
+            let mean = h.iter().enumerate().map(|(v, c)| v as f64 * *c as f64).sum::<f64>() / total as f64;
+            let quantile = |q: f64| -> usize {
+                let mut acc = 0u64;
+                for (v, c) in h.iter().enumerate() {
+                    acc += c;
+                    if acc as f64 >= q * total as f64 {
+                        return v;
+                    }
+                }
+                h.len() - 1
+            };
+            println!(
+                "{total} lakes in {:.0} s: lava blocks mean {mean:.1}, median {}, 99% {}, 99.99% {}, 99.9999% {}, max {best}",
+                t0.elapsed().as_secs_f64(),
+                quantile(0.5),
+                quantile(0.99),
+                quantile(0.9999),
+                quantile(0.999999)
+            );
+            let tail: Vec<String> = h.iter().enumerate().rev().filter(|(_, c)| **c > 0).take(8).map(|(v, c)| format!("{v}: {c}")).collect();
+            println!("largest values (blocks: draws): {}", tail.join(", "));
+            let shape = seedfind::lake::lake_shape(&mut seedfind::rng::XRand::new(best_seed));
+            let l = seedfind::cluster::PlacedLake { cx: 0, cz: 0, ox: 0, oz: 0, shape };
+            let comps = seedfind::cluster::components(&[l]);
+            println!("the largest ({} ellipsoids, {} lava columns), its lava from above:\n{}", shape.ellipsoids, shape.top_area(), seedfind::cluster::picture(&[l], &comps[0]));
+        }
+        "surface-scan" => {
+            // surface-scan --base B [--machine M --machines N] --worlds W --out F [--threads T]
+            // [--band 256] [--k-min 3] [--min 400] [--sim-min 700] [--real-min 900]
+            // [--bands-limit K]: stage A over whole worlds (seeds B + M + i N), bands of rows
+            // spread over the threads; every cluster's potential >= --min goes to F (seed x z
+            // potential lakes chunks), those >= --sim-min through stage B (F.sim: seed x z
+            // potential volume lakes placed tried heights /tp), those >= --real-min through the
+            // official server (F.real: seed x z potential sim sources flowing exposed /tp secs).
+            // Resumable: F.progress lists the finished worlds.
+            let base: i64 = arg(&args, "--base", 0);
+            let machine: i64 = arg(&args, "--machine", 0);
+            let machines: i64 = arg(&args, "--machines", 1);
+            let worlds: i64 = arg(&args, "--worlds", 1);
+            let out: String = arg(&args, "--out", "surface.tsv".to_string());
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+            let band: i32 = arg(&args, "--band", 256);
+            let k_min: usize = arg(&args, "--k-min", 3);
+            let min: u32 = arg(&args, "--min", 400);
+            let sim_min: u32 = arg(&args, "--sim-min", 700);
+            let real_min: u32 = arg(&args, "--real-min", 900);
+            let sim_threads: usize = arg(&args, "--sim-threads", 8);
+            let bands_limit: usize = arg(&args, "--bands-limit", usize::MAX);
+            let real_dir: String = arg(&args, "--real-dir", "/tmp/sf/verify-surface".to_string());
+            let bench_rows: i32 = arg(&args, "--bench-rows", 0);
+            if bench_rows > 0 {
+                // one thread: the even-row scan alone, then whole bands
+                let w = seedfind::lake::World::new(base as u64);
+                let t = Instant::now();
+                let mut v = Vec::new();
+                for r in 0..bench_rows {
+                    v.clear();
+                    seedfind::surface::row_lakes(&w, r * 2, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, &mut v);
+                }
+                let dt = t.elapsed().as_secs_f64();
+                println!("row_lakes: {:.3} ns per chunk ({} lakes in the last row)", dt * 1e9 / (bench_rows as f64 * 3_750_000.0), v.len());
+                let t = Instant::now();
+                let c = seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, 0, band, 99);
+                let dt = t.elapsed().as_secs_f64();
+                println!("band_clusters ({band} rows, k_min 99): {:.3} s = {:.3} ns per chunk of the band ({} clusters)", dt, dt * 1e9 / (band as f64 * 3_750_000.0), c.len());
+                return;
+            }
+            let progress = format!("{out}.progress");
+            let done: std::collections::HashSet<i64> = std::fs::read_to_string(&progress).unwrap_or_default().lines().filter_map(|l| l.split('\t').next()?.parse().ok()).collect();
+            let append = |path: &str, s: &str| {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                f.write_all(s.as_bytes()).unwrap();
+            };
+            // stage B and C run beside stage A on a pool of --sim-workers threads: candidates go
+            // down a channel
+            let sim_workers: usize = arg(&args, "--sim-workers", 12);
+            let (tx, rx) = std::sync::mpsc::channel::<(i64, Vec<(i32, i32)>, u32)>();
+            let rx = std::sync::Arc::new(Mutex::new(rx));
+            let (out_s, out_r) = (format!("{out}.sim"), format!("{out}.real"));
+            let bests = std::sync::Arc::new(Mutex::new(((0u32, String::new()), (0u32, String::new()))));
+            let pool: Vec<_> = (0..sim_workers)
+                .map(|_| {
+                    let (out_s, out_r, real_dir, rx, bests) = (out_s.clone(), out_r.clone(), real_dir.clone(), rx.clone(), bests.clone());
+                    std::thread::spawn(move || {
+                        let mut wgs: std::collections::HashMap<i64, worldgen26::WorldGen> = std::collections::HashMap::new();
+                        loop {
+                            let Ok((seed, chunks, pot)) = rx.lock().unwrap().recv() else { break };
+                            let w = seedfind::lake::World::new(seed as u64);
+                            let lakes = seedfind::surface::cluster_lakes(&w, &chunks);
+                            if wgs.len() > 4 {
+                                wgs.clear();
+                            }
+                            let wg = wgs.entry(seed).or_insert_with(|| worldgen26::WorldGen::new(seed).unwrap());
+                            let s = seedfind::surface::simulate(wg, &lakes, sim_threads);
+                            let (x, z) = (s.at[0], s.at[2]);
+                            let hs: Vec<String> = s.heights.iter().map(|h| h.to_string()).collect();
+                            let line = format!("{seed}\t{x}\t{z}\t{pot}\t{}\t{}\t{}\t{}\t{}\t/tp {} {} {}\n", s.volume, s.lakes, s.placed, s.tried, hs.join(","), s.at[0], s.at[1] + 1, s.at[2]);
+                            append(&out_s, &line);
+                            {
+                                let mut b = bests.lock().unwrap();
+                                if s.volume > b.0.0 {
+                                    b.0 = (s.volume, line.trim_end().to_string());
+                                }
+                            }
+                            if s.volume < real_min {
+                                continue;
+                            }
+                            let half = 48 + chunks.iter().map(|c| (c.0 * 16 + 8 - x).abs().max((c.1 * 16 + 8 - z).abs())).max().unwrap_or(0);
+                            let (y0, y1) = (s.heights.iter().min().unwrap() - 12, s.heights.iter().max().unwrap() + 12);
+                            let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{x}_{z}"));
+                            let t = Instant::now();
+                            let r = seedfind::surface::official_surface(seed, x, z, half, y0.max(-10), y1.min(319), &keep, 16);
+                            let line = match r {
+                                Ok(Some(b)) => format!("{seed}\t{x}\t{z}\t{pot}\t{}\t{}\t{}\t{}\t/tp {} {} {}\t{:.0}\n", s.volume, b.sources, b.flowing, b.exposed, b.at[0], b.at[1] + 1, b.at[2], t.elapsed().as_secs_f64()),
+                                Ok(None) => format!("{seed}\t{x}\t{z}\t{pot}\t{}\t0\t0\t0\t-\t{:.0}\n", s.volume, t.elapsed().as_secs_f64()),
+                                Err(e) => format!("{seed}\t{x}\t{z}\t{pot}\t{}\terror\t{e:#}\n", s.volume),
+                            };
+                            append(&out_r, &line);
+                            let n: u32 = line.split('\t').nth(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            {
+                                let mut b = bests.lock().unwrap();
+                                if n > b.1.0 {
+                                    b.1 = (n, line.trim_end().to_string());
+                                }
+                            }
+                            if n < 2000 {
+                                let _ = std::fs::remove_dir_all(&keep);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for i in 0..worlds {
+                let seed = base + machine + i * machines;
+                if done.contains(&seed) {
+                    continue;
+                }
+                let t0 = Instant::now();
+                let w = seedfind::lake::World::new(seed as u64);
+                let starts: Vec<i32> = (seedfind::surface::CHUNK_MIN..=seedfind::surface::CHUNK_MAX).step_by(band as usize).take(bands_limit).collect();
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let found: std::sync::Mutex<Vec<(u32, usize, i32, i32, Vec<(i32, i32)>)>> = std::sync::Mutex::new(Vec::new());
+                let sizes: Vec<std::sync::atomic::AtomicU64> = (0..16).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+                std::thread::scope(|sc| {
+                    for _ in 0..threads {
+                        sc.spawn(|| loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&z0) = starts.get(k) else { break };
+                            let z1 = (z0 + band).min(seedfind::surface::CHUNK_MAX + 1);
+                            let cl = seedfind::surface::band_clusters(&w, seedfind::surface::CHUNK_MIN, seedfind::surface::CHUNK_MAX + 1, z0, z1, k_min);
+                            let mut mine = Vec::new();
+                            for c in cl {
+                                sizes[c.len().min(15)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let lakes = seedfind::surface::cluster_lakes(&w, &c);
+                                let (v, n, x, z) = seedfind::surface::potential(&lakes);
+                                if v >= min {
+                                    mine.push((v, n, x, z, c));
+                                }
+                            }
+                            found.lock().unwrap().extend(mine);
+                        });
+                    }
+                });
+                let mut found = found.into_inner().unwrap();
+                found.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut s = String::new();
+                for (v, n, x, z, c) in &found {
+                    let cs: Vec<String> = c.iter().map(|(a, b)| format!("{a},{b}")).collect();
+                    s.push_str(&format!("{seed}\t{x}\t{z}\t{v}\t{n}\t{}\n", cs.join(" ")));
+                    if *v >= sim_min {
+                        tx.send((seed, c.clone(), *v)).unwrap();
+                    }
+                }
+                append(&out, &s);
+                let sz: Vec<String> = sizes.iter().enumerate().skip(k_min).map(|(k, n)| format!("{k}:{}", n.load(std::sync::atomic::Ordering::Relaxed))).collect();
+                let secs = t0.elapsed().as_secs_f64();
+                append(&progress, &format!("{seed}\t{}\t{}\t{secs:.0}\t{}\n", found.len(), found.first().map_or(0, |f| f.0), sz.join(" ")));
+                eprintln!(
+                    "world {seed}: {} bands in {secs:.1} s ({:.2} ns per chunk per thread); clusters by size {}; {} with potential >= {min}, best {}",
+                    starts.len(),
+                    secs * 1e9 * threads as f64 / (starts.len() as f64 * band as f64 * 3_750_000.0),
+                    sz.join(" "),
+                    found.len(),
+                    found.first().map_or(0, |f| f.0)
+                );
+            }
+            drop(tx);
+            for h in pool {
+                h.join().unwrap();
+            }
+            let b = bests.lock().unwrap();
+            println!("best stage B: {}", b.0.1);
+            println!("best official: {}", b.1.1);
+        }
+        "surface-sim" => {
+            // surface-sim --seed S --chunks "cx,cz cx,cz ..." [--threads T]: stage B on those
+            // lake chunks (heights, placed, the largest body), timed
+            let seed: i64 = arg(&args, "--seed", 0);
+            let threads: usize = arg(&args, "--threads", 8);
+            let chunks: Vec<(i32, i32)> = arg(&args, "--chunks", String::new())
+                .split_whitespace()
+                .filter_map(|p| {
+                    let (a, b) = p.split_once(',')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .collect();
+            let w = seedfind::lake::World::new(seed as u64);
+            let lakes = seedfind::surface::cluster_lakes(&w, &chunks);
+            let t = Instant::now();
+            let wg = worldgen26::WorldGen::new(seed).unwrap();
+            let t1 = t.elapsed().as_secs_f64();
+            let s = seedfind::surface::simulate(&wg, &lakes, threads);
+            let (v, n, x, z) = seedfind::surface::potential(&lakes);
+            println!("{} lakes (potential {v} in {n} lakes around {x} {z}); worldgen setup {t1:.2} s, stage B {:.3} s", lakes.len(), t.elapsed().as_secs_f64() - t1);
+            println!("heights {:?}; placed {}/{}; largest body {} lava blocks in {} lakes at {:?}", s.heights, s.placed, s.tried, s.volume, s.lakes, s.at);
+            for r in &s.refusals {
+                println!("  lake {} (chunk {} {}) refused: {} at {:?}", r.0, lakes[r.0].cx, lakes[r.0].cz, r.1, r.2);
+            }
+        }
+        "surface-verify" => {
+            // surface-verify --seed S --x X --z Z [--half 96] [--y0 40 --y1 200] [--keep DIR]:
+            // stage C alone: the official server generates the area; its lava bodies open to the sky
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: i32 = arg(&args, "--x", 0);
+            let z: i32 = arg(&args, "--z", 0);
+            let half: i32 = arg(&args, "--half", 96);
+            let (y0, y1): (i32, i32) = (arg(&args, "--y0", 40), arg(&args, "--y1", 200));
+            let keep = std::path::PathBuf::from(arg(&args, "--keep", format!("/tmp/sf/verify-surface/{seed}_{x}_{z}")));
+            let t = Instant::now();
+            let dim = seedfind::verify::generate_area("26.3", seed, x, z, half, &keep, arg(&args, "--processors", 16)).unwrap();
+            let bodies = seedfind::surface::surface_bodies(&dim, x - half, x + half, y0, y1, z - half, z + half).unwrap();
+            println!("seed {seed} around x {x} z {z} (+-{half}, y {y0}..{y1}), official 26.3 server, {:.0} s:", t.elapsed().as_secs_f64());
+            for b in bodies.iter().filter(|b| b.exposed > 0).take(10) {
+                println!("  {} sources ({} flowing, {} open to the sky), x {}..{} y {}..{} z {}..{}, /tp {} {} {}", b.sources, b.flowing, b.exposed, b.min[0], b.max[0], b.min[1], b.max[1], b.min[2], b.max[2], b.at[0], b.at[1] + 1, b.at[2]);
+            }
+        }
+        "surface-check" => {
+            // surface-check (--world DIR --seed S --x X --z Z | --worlds-dir D) [--half H]
+            // [--verbose]: every predicted surface lake of the box (stage A's draws; only chunks
+            // whose 3 x 3 neighborhood the server finished) against a world the official server
+            // generated: found (its lava at one height above y -10), stage B's prediction (placed
+            // or refused, height), and the sky-open lava columns no predicted lake explains. With
+            // --worlds-dir, every world folder named seed_x_z in it.
+            let half: i32 = arg(&args, "--half", 400);
+            let verbose = args.iter().any(|a| a == "--verbose");
+            let mut worlds: Vec<(std::path::PathBuf, i64, i32, i32)> = Vec::new();
+            let wd: String = arg(&args, "--worlds-dir", String::new());
+            if wd.is_empty() {
+                worlds.push((std::path::PathBuf::from(arg(&args, "--world", String::new())), arg(&args, "--seed", 0), arg(&args, "--x", 0), arg(&args, "--z", 0)));
+            } else {
+                let mut names: Vec<_> = std::fs::read_dir(&wd).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                names.sort();
+                for p in names {
+                    let n = p.file_name().unwrap().to_string_lossy().to_string();
+                    let f: Vec<&str> = n.split('_').collect();
+                    if let [s, x, z] = f[..] {
+                        if let (Ok(s), Ok(x), Ok(z)) = (s.parse(), x.parse(), z.parse()) {
+                            worlds.push((p.clone(), s, x, z));
+                        }
+                    }
+                }
+                worlds.truncate(arg(&args, "--limit", usize::MAX));
+            }
+            // totals: considered, in the world, B placed, both, B height right
+            let (mut tn, mut tw, mut tb, mut tboth, mut th, mut topen, mut tun) = (0, 0, 0, 0, 0, 0, 0);
+            for (world, seed, x, z) in &worlds {
+                let modern = world.join("dimensions").join("minecraft").join("overworld");
+                let dim = if modern.exists() { modern } else { world.clone() };
+                let w = seedfind::lake::World::new(*seed as u64);
+                let wg = worldgen26::WorldGen::new(*seed).unwrap();
+                let mut sw = seedfind::surface::SavedWorld::new(&dim);
+                let (c0, c1) = ((x - half).div_euclid(16) + 1, (x + half).div_euclid(16) - 1);
+                let (d0, d1) = ((z - half).div_euclid(16) + 1, (z + half).div_euclid(16) - 1);
+                let (mut n, mut found, mut bp, mut both, mut hok) = (0, 0, 0, 0, 0);
+                let mut placed_lakes = Vec::new();
+                for cz in d0..=d1 {
+                    for cx in c0..=c1 {
+                        let lakes = seedfind::surface::cluster_lakes(&w, &[(cx, cz)]);
+                        let Some(l) = lakes.first() else { continue };
+                        if (-1..=1).any(|dz| (-1..=1).any(|dx| sw.status(cx + dx, cz + dz) != "minecraft:full")) {
+                            continue;
+                        }
+                        n += 1;
+                        let f = seedfind::surface::find_in_world(&mut sw, l);
+                        let s = seedfind::surface::simulate(&wg, &lakes, 4);
+                        let in_world = f.is_some_and(|(_, m, t)| m * 10 >= t * 9);
+                        let b = s.placed == 1;
+                        if in_world {
+                            found += 1;
+                            placed_lakes.push((*l, f.unwrap().0));
+                        }
+                        bp += b as usize;
+                        both += (in_world && b) as usize;
+                        hok += (in_world && s.heights[0] == f.unwrap().0) as usize;
+                        if verbose || in_world != b {
+                            println!(
+                                "  {seed} chunk {cx} {cz} lake at x {} z {}: {} lava; world {}; stage B {} at h {}{}",
+                                l.x0(),
+                                l.z0(),
+                                l.shape.lava_volume(),
+                                match f {
+                                    Some((h, m, t)) => format!("{m}/{t} at h {h}"),
+                                    None => "none".into(),
+                                },
+                                if b { "placed" } else { "refused" },
+                                s.heights[0],
+                                s.refusals.first().map(|r| format!(" ({} at {:?})", r.1, r.2)).unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                // sky-open lava the predicted lakes do not explain
+                let (mut open, mut unexplained) = (0, Vec::new());
+                for bx in c0 * 16..=c1 * 16 + 15 {
+                    for bz in d0 * 16..=d1 * 16 + 15 {
+                        let mut y = 319;
+                        while y > -10 && sw.class(bx, y, bz) == 0 {
+                            y -= 1;
+                        }
+                        if y <= -10 || sw.class(bx, y, bz) != 3 {
+                            continue;
+                        }
+                        open += 1;
+                        let explained = placed_lakes.iter().any(|(l, h)| {
+                            let (gx, gz) = (bx - (l.x0() - 8), bz - (l.z0() - 8));
+                            (0..16).contains(&gx) && (0..16).contains(&gz) && (1..4).any(|gy| l.shape.get(gx as usize, gy, gz as usize) && h - 4 + gy as i32 == y)
+                        });
+                        if !explained {
+                            unexplained.push((bx, y, bz));
+                        }
+                    }
+                }
+                println!(
+                    "{seed} {x} {z}: {n} lakes predicted; in the world {found}; stage B placed {bp} ({both} of them in the world), height right for {hok}/{found}; {open} sky-open lava columns, {} unexplained{}",
+                    unexplained.len(),
+                    if unexplained.is_empty() { String::new() } else { format!(" e.g. {:?}", &unexplained[..unexplained.len().min(4)]) }
+                );
+                (tn, tw, tb, tboth, th, topen, tun) = (tn + n, tw + found, tb + bp, tboth + both, th + hok, topen + open, tun + unexplained.len());
+            }
+            println!(
+                "total over {} worlds: {tn} lakes predicted, {tw} in the worlds; stage B placed {tb}: {tboth} right, {} wrong, {} missed; height right for {th}/{tw}; {topen} sky-open lava columns, {tun} unexplained",
+                worlds.len(),
+                tb - tboth,
+                tw - tboth
+            );
+        }
         "verify-list" => {
             // verify-list --in A.tsv,B.tsv --min 400000 --out real.tsv [--parallel 3]: every
             // candidate (a sea-scan line's best) at or above --min not yet in --out goes through

@@ -13,6 +13,7 @@ pub mod md5;
 pub mod noise;
 pub mod rng;
 pub mod sea;
+pub mod surface;
 pub mod torus;
 pub mod verify;
 pub mod aqlake;
