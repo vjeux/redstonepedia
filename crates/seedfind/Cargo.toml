@@ -13,5 +13,6 @@ libc = "0.2"
 serde_json.workspace = true
 zip.workspace = true
 mctas = { path = "../mctas" }
+mushroom = { path = "../mushroom" }
 terrain = { path = "../terrain" }
 worldgen26 = { path = "../worldgen26" }

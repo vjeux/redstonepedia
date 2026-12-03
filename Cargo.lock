@@ -1372,6 +1372,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mushroom"
+version = "0.1.0"
+
+[[package]]
 name = "naga"
 version = "30.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1810,6 +1814,7 @@ dependencies = [
  "flate2",
  "libc",
  "mctas",
+ "mushroom",
  "serde_json",
  "terrain",
  "worldgen26",

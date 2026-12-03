@@ -1069,6 +1069,9 @@ seas and aquifer lava lakes): how it works, the records and how to run a search 
 | `seedfind peak-scan --seed S [--cells gx0,gx1,gz0,gz1] [--min-shape 0.5] [--threads N] [--out F]` | the pillager outposts on the highest terrain of a world (placement, frequency, village exclusion, centre; the terrain shape at y 248, then the exact top): a world in ~78 s per box |
 | `seedfind peak-near --seed S --x X --z Z [--radius 2000]` / `peak-check --seed S --x X --z Z [--half 32]` | the outposts the placement predicts near a point (to compare with `/locate`); the official server's highest blocks and structures around a point |
 | `seedfind template --name pillager_outpost/watchtower [--layers 3]` / `server-cmd --seed S --cmd C` | a structure template of the server jar (size, jigsaws, its top layers); commands on a fresh default world of a seed (e.g. `locate`) |
+| `mushroom scan --base B --worlds W [--threads T] --out F [--min-area 2000000]` | the largest mushroom islands of many worlds (crates/mushroom: no dependencies; two-tori basin pairs, then the exact biome cells), resumable through F.progress |
+| `mushroom world --seed S1,S2,...` / `mushroom island --seed S --x X --z Z` | single worlds (time, pairs, places, largest islands); the exact island holding a block (biome cells x 16 = its size, chunks, box) |
+| `seedfind mushroom-check --seed S --x X --z Z [--samples 300]` | an island's cells against the official server (`execute if biome` on force-loaded samples) |
 
 ## Videos and showcase (coordinator only: the X displays are shared)
 

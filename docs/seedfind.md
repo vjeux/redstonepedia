@@ -109,6 +109,55 @@ area (`terrain::worldgen::generate`, as `mctas terrain gen`, `--processors` worl
 the saved chunks' lava is flood-filled (sources and flowing apart). Carvers add 1-4% to a sea
 and up to 3% to a lake; structures can cut a sea.
 
+## The biggest mushroom island (`crates/mushroom`)
+
+The fourth search (vjeux 2026-12-02): the largest mushroom fields island of a default world (the
+"Small Biomes" world type). Its size is its biome area: biome cells (4 x 4 blocks, the noise
+biome's resolution) times 16. That is how the published records count it: the 0.19m island of
+seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroom island`).
+
+- **The biome.** `OverworldBiomeBuilder` gives mushroom fields the continentalness span
+  [-1.2, -1.05] with every other parameter full range and depth 0 and 1, like every surface
+  biome; the deep ocean starts at -1.05. So a surface biome cell is mushroom fields exactly where
+  `overworld/continents` (the `continentalness` noise at x/4 with the game's `offset` shift,
+  quantized as `Climate.quantizeCoord`) is below -1.05, and an island is a 4-connected set of
+  such cells.
+- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~1,100 lines, a 560 KB
+  stripped binary that builds in 2 s): the game's Xoroshiro, MD5 name seeds and 26.3 noise
+  (bit-exact against worldgen26's density function: `seedfind/tests/mushroom_exact.rs`), and the
+  method in its `lib.rs` header: the continentalness as two tori (t1(x mod P) + t2(k x mod P),
+  P = 524,288), their basins on a 128-block grid, basin pairs realized where each world puts
+  them, places scored on a 512-block grid, the best flooded on the 128-block grid and the largest
+  measured exactly. No allocation per world once a thread's buffers have grown (a test counts
+  them). Earlier versions lived in seedfind (a 75 MB binary on mctas and worldgen26) and were
+  removed.
+- **Speed** per 172-thread box: the first basin-pairs scan 36k worlds an hour; without
+  allocations 310k; the tori streamed strip by strip (octaves 1-3 tiled from their own periods,
+  basins from runs of below-bound bits), pairs from a realization table, every grid a power of
+  two: 2.4M. About 0.09 s a world on an idle core (tori 0.04, pairs 0.03, scoring and floods
+  0.02).
+- **What it keeps.** Of 24 worlds with a 5m+ island, 23 keep their largest (pairs below -1.7
+  keep all 24 at about twice the pair cost; a 256-block basin grid loses 7 of 20; probes below
+  -1.45 lose 5; 8-bit decimations lose 1 for 5% speed).
+
+`mushroom scan --base B --worlds W --threads 172 --out F --min-area 2000000` (worlds B, B + 1,
+...; F.progress: seed, largest island, islands measured, seconds; F: every island of at least
+--min-area: seed area cells chunks x0 x1 z0 z1 lowest x z), `mushroom world --seed S1,S2`
+(single worlds), `mushroom island --seed S --x X --z Z` (the exact island at a block), then
+`seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
+sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
+
+The largest islands after ~17M worlds (seeds 1.., 100000001.., ..., 500000001.., Dec 2):
+
+| seed | island (blocks) | biome cells | centre (lowest cell) |
+|---|---|---|---|
+| 300122200 | **7,132,384** (300 of 300 cells agree with the server) | 445,774 | /tp 14646586 ~ 1051406 |
+| 103500606 | 6,678,480 | 417,405 | /tp -10219022 ~ 17009910 |
+| 500289480 | 6,628,400 | 414,275 | /tp -3960670 ~ -23997970 |
+| 400967925 | 6,372,768 | 398,298 | /tp 19582450 ~ -28498330 |
+| 102433778 | 6,328,784 | 395,549 | /tp -26904030 ~ -15528314 |
+| 300906419 | 6,328,752 | 395,547 | /tp 6830430 ~ 20483062 |
+
 ## Running a search
 
 On each box, with `MCTAS_HOME` holding the 26.3 server and JDK and `MCTAS_VANILLA_DIR` on disk

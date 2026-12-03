@@ -1,0 +1,9 @@
+[package]
+name = "mushroom"
+description = "The biggest mushroom island of Minecraft 26.3 worlds, with nothing but std (docs/seedfind.md#the-biggest-mushroom-island): the continentalness' two tori, their basin pairs realized where each world puts them, and the exact biome cells of the best"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

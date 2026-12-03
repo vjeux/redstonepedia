@@ -1061,6 +1061,65 @@ fn main() {
                 println!("chunk {} {}  rotation {}  centre {} {}  ({d:.0} blocks)", o.cx, o.cz, o.rot, o.x, o.z);
             }
         }
+        "mushroom-check" => {
+            // mushroom-check --seed S --x X --z Z [--samples 300]: the island holding (x, z)
+            // (crates/mushroom) against the official 26.3 server: `execute if biome` at random
+            // biome cells of its box (force-loaded) whose 3 x 3 cells agree, so the block-level
+            // zoom cannot change them
+            let seed: i64 = arg(&args, "--seed", 0);
+            let samples: usize = arg(&args, "--samples", 300);
+            let mut w = mushroom::World::default();
+            w.seed(seed);
+            let mut flood = mushroom::Flood::default();
+            let isl = mushroom::island(&w, arg(&args, "--x", 0), arg(&args, "--z", 0), 64, u64::MAX, &mut flood).expect("no island there");
+            println!("seed {seed}: island of {} cells ({:.3}m), x {}..{} z {}..{}", isl.cells, isl.area() as f64 / 1e6, isl.bbox[0], isl.bbox[2], isl.bbox[1], isl.bbox[3]);
+            let mut r = seedfind::peak::JavaRandom::new(seed ^ 0x5eed);
+            let (qx0, qz0, qx1, qz1) = (isl.bbox[0] / 4 - 16, isl.bbox[1] / 4 - 16, isl.bbox[2] / 4 + 16, isl.bbox[3] / 4 + 16);
+            let mut cells = Vec::new();
+            while cells.len() < samples {
+                let (qx, qz) = (qx0 + r.next_int_bound(qx1 - qx0 + 1), qz0 + r.next_int_bound(qz1 - qz0 + 1));
+                let m: Vec<bool> = (-1..=1).flat_map(|dz| (-1..=1).map(move |dx| (dx, dz))).map(|(dx, dz)| mushroom::is_mushroom(w.cell(qx + dx, qz + dz))).collect();
+                if m.iter().all(|&b| b == m[0]) {
+                    cells.push((qx, qz, m[0], flood.holds(qx, qz)));
+                }
+            }
+            let mut s = mctas::vanilla::VanillaServer::start(&mctas::vanilla::VanillaOptions {
+                version: "26.3".into(),
+                heap_mb: 4096,
+                default_world: true,
+                seed,
+                frozen: false,
+                with_bot: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            let (mut agree, mut inside, mut wrong) = (0, 0, Vec::new());
+            for batch in cells.chunks(50) {
+                for &(qx, qz, _, _) in batch {
+                    let _ = s.cmd(&format!("forceload add {} {}", qx * 4 + 2, qz * 4 + 2));
+                }
+                let t = Instant::now();
+                while batch.iter().any(|&(qx, qz, _, _)| !s.cmd(&format!("execute if loaded {} 64 {}", qx * 4 + 2, qz * 4 + 2)).unwrap_or_default().contains("passed")) && t.elapsed().as_secs() < 300 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                for &(qx, qz, pred, in_island) in batch {
+                    let out = s.cmd(&format!("execute if biome {} 64 {} minecraft:mushroom_fields", qx * 4 + 2, qz * 4 + 2)).unwrap_or_default();
+                    if out.contains("passed") == pred {
+                        agree += 1;
+                    } else if wrong.len() < 10 {
+                        wrong.push(format!("cell {qx} {qz}: predicted {pred}, server `{}`", out.trim()));
+                    }
+                    inside += in_island as usize;
+                }
+                let _ = s.cmd("forceload remove all");
+            }
+            println!("{agree} of {} cells agree with the server ({inside} of them in the island)", cells.len());
+            for w in wrong {
+                println!("  {w}");
+            }
+        }
         "peak-scan" => {
             // peak-scan --seed S [--cells gx0,gx1,gz0,gz1 (default: the whole world)]
             // [--min-shape 0.8] [--top-from 200] [--threads N] [--out F] [--show 20]: the
