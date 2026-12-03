@@ -384,7 +384,7 @@ struct Cls {
     q: Vec<u8>,
     /// the x classes' carries: class k's samples m j + k sit in cell j + carry_k
     carry: [usize; 4],
-    /// per (z class, x class, corner dx + 2 dy + 4 dz) the corner's weighted term by gradient
+    /// octaves 2 and 3 (one class): per corner dx + 2 dy + 4 dz its weighted term by gradient
     tab: Vec<[f32; 16]>,
     /// the lattice row `h` holds, and its corner hashes per cell (u32: `vpermps` reads the low 4
     /// bits); stride 320
@@ -442,25 +442,24 @@ impl Cls {
         }
         self.tab.clear();
         let sy = smooth(fy);
-        for &fz in &fz[..m] {
-            let sz = smooth(fz);
-            for &fx in &fx[..m] {
-                let sx = smooth(fx);
-                for corner in 0..8 {
-                    let (dx, dy, dz) = ((corner & 1) as f32, ((corner >> 1) & 1) as f32, (corner >> 2) as f32);
-                    let wt = w * (if dx == 0.0 { 1.0 - sx } else { sx }) * (if dy == 0.0 { 1.0 - sy } else { sy }) * (if dz == 0.0 { 1.0 - sz } else { sz });
-                    self.tab.push(std::array::from_fn(|g| wt * (GRAD[g][0] * (fx - dx) + GRAD[g][1] * (fy - dy) + GRAD[g][2] * (fz - dz))));
-                }
+        // octaves 2 and 3 (`row`, one class): each corner's whole weighted term
+        if m == 1 {
+            let (sz, sx) = (smooth(fz[0]), smooth(fx[0]));
+            for corner in 0..8 {
+                let (dx, dy, dz) = ((corner & 1) as f32, ((corner >> 1) & 1) as f32, (corner >> 2) as f32);
+                let wt = w * (if dx == 0.0 { 1.0 - sx } else { sx }) * (if dy == 0.0 { 1.0 - sy } else { sy }) * (if dz == 0.0 { 1.0 - sz } else { sz });
+                self.tab.push(std::array::from_fn(|g| wt * (GRAD[g][0] * (fx[0] - dx) + GRAD[g][1] * (fy - dy) + GRAD[g][2] * (fz[0] - dz))));
             }
         }
         // octave 0's factored tables: a sample is the sum over dz of wz (A_dz + B_dz fz), A_dz
         // and B_dz the corners' constant and fz terms weighted in x and y; only the dz = 0
-        // corners' tables (`band0` reads dz = 1 as the next lattice row's dz = 0: A1 = A0' -
-        // B0', B1 = B0', so the coefficients of A0', B0' are sz and sz fz - sz)
-        if m == 4 {
+        // corners' tables (`band0` and `row_ab` read dz = 1 as the next lattice row's dz = 0:
+        // A1 = A0' - B0', B1 = B0', so the coefficients of A0', B0' are sz and sz fz - sz);
+        // octaves 0 and 1 (m = 4, 2)
+        if m >= 2 {
             self.ktab.clear();
             self.gtab.clear();
-            for &fx in &fx[..4] {
+            for &fx in &fx[..m] {
                 let sx = smooth(fx);
                 for corner in 0..4 {
                     let (dx, dy) = ((corner & 1) as f32, ((corner >> 1) & 1) as f32);
@@ -469,7 +468,7 @@ impl Cls {
                     self.gtab.push(std::array::from_fn(|g| wt * GRAD[g][2]));
                 }
             }
-            for (k, &fz) in fz.iter().enumerate() {
+            for (k, &fz) in fz[..m].iter().enumerate() {
                 let sz = smooth(fz);
                 self.coef[k] = [1.0 - sz, (1.0 - sz) * fz, sz, sz * fz - sz];
             }
@@ -522,7 +521,7 @@ impl Cls {
         }
     }
 
-    /// The period row of grid row `z` into `buf` (sample m j + k: class k at cell j).
+    /// The period row of grid row `z` into `buf` (octaves 2 and 3: one class, a sample a cell).
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
     fn row(&mut self, z: usize) {
         let v = z as f64 * self.zm + self.zo;
@@ -530,32 +529,13 @@ impl Cls {
         if iz != self.iz {
             self.hash_row(iz);
         }
-        let (m, kz) = (self.m, z % self.m);
-        // SAFETY: tab holds m m 8 tables; buf m cells floats, written 16 m at a time
+        debug_assert_eq!(self.m, 1);
+        // SAFETY: tab holds 8 tables; buf cells floats, written 16 at a time
         unsafe {
-            let tabs: [[__m512; 8]; 4] = std::array::from_fn(|kx| std::array::from_fn(|c| if kx < m { _mm512_loadu_ps(self.tab[(kz * m + kx) * 8 + c].as_ptr()) } else { _mm512_setzero_ps() }));
+            let tabs: [__m512; 8] = std::array::from_fn(|c| _mm512_loadu_ps(self.tab[c].as_ptr()));
             let out = self.buf.as_mut_ptr();
-            let i2 = (_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
-            let i4 = (_mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11), _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15));
             for t in (0..self.cells).step_by(16) {
-                match m {
-                    1 => _mm512_storeu_ps(out.add(t), self.cells16(&tabs[0], 0, t)),
-                    2 => {
-                        let (a, b) = (self.cells16(&tabs[0], 0, t), self.cells16(&tabs[1], 1, t));
-                        _mm512_storeu_ps(out.add(2 * t), _mm512_permutex2var_ps(a, i2.0, b));
-                        _mm512_storeu_ps(out.add(2 * t + 16), _mm512_permutex2var_ps(a, i2.1, b));
-                    }
-                    _ => {
-                        let [a, b, c, d] = [0, 1, 2, 3].map(|k| self.cells16(&tabs[k], k, t));
-                        // pairs (a b) and (c d), then the pairs interleaved as 64-bit lanes
-                        let (ab0, ab1) = (_mm512_castps_pd(_mm512_permutex2var_ps(a, i2.0, b)), _mm512_castps_pd(_mm512_permutex2var_ps(a, i2.1, b)));
-                        let (cd0, cd1) = (_mm512_castps_pd(_mm512_permutex2var_ps(c, i2.0, d)), _mm512_castps_pd(_mm512_permutex2var_ps(c, i2.1, d)));
-                        _mm512_storeu_ps(out.add(4 * t), _mm512_castpd_ps(_mm512_permutex2var_pd(ab0, i4.0, cd0)));
-                        _mm512_storeu_ps(out.add(4 * t + 16), _mm512_castpd_ps(_mm512_permutex2var_pd(ab0, i4.1, cd0)));
-                        _mm512_storeu_ps(out.add(4 * t + 32), _mm512_castpd_ps(_mm512_permutex2var_pd(ab1, i4.0, cd1)));
-                        _mm512_storeu_ps(out.add(4 * t + 48), _mm512_castpd_ps(_mm512_permutex2var_pd(ab1, i4.1, cd1)));
-                    }
-                }
+                _mm512_storeu_ps(out.add(t), self.cells16(&tabs, 0, t));
             }
         }
     }
@@ -653,6 +633,61 @@ impl Cls {
             }
         }
         self.ab_iz[half] = next;
+    }
+
+    /// Octave 1's (m = 2) period row of grid row `z` into `buf` (sample 2 j + k: class k at cell
+    /// j) as `band0` makes octave 0's: c0 A0 + c1 B0 + c2 A0' + c3 B0' from the sums of the row's
+    /// lattice row and the next, kept in two slots of `ab` (rows `ab_iz`) as z steps.
+    fn row_ab(&mut self, z: usize) {
+        let iz = ((z as f64 * self.zm + self.zo).floor() as i64 & 255) as i32;
+        let next = (iz + 1) & 255;
+        let fill = |s: &mut Self, slot: usize, row: i32| {
+            s.hash4(row);
+            for kx in 0..2 {
+                // SAFETY: ktab, gtab hold 4 tables a class; ab holds 2 slots of 4 classes of
+                // (A, B) by 256 cells
+                unsafe {
+                    let kt: [__m512; 4] = std::array::from_fn(|c| _mm512_loadu_ps(s.ktab[kx * 4 + c].as_ptr()));
+                    let gt: [__m512; 4] = std::array::from_fn(|c| _mm512_loadu_ps(s.gtab[kx * 4 + c].as_ptr()));
+                    for t in (0..256).step_by(16) {
+                        let (a, b) = s.ab16(&kt, &gt, kx, t);
+                        _mm512_storeu_ps(s.ab.as_mut_ptr().add(slot * 2048 + kx * 512 + t), a);
+                        _mm512_storeu_ps(s.ab.as_mut_ptr().add(slot * 2048 + kx * 512 + 256 + t), b);
+                    }
+                }
+            }
+            s.ab_iz[slot] = row;
+        };
+        let cur = match self.ab_iz {
+            [r, _] if r == iz => 0,
+            [_, r] if r == iz => 1,
+            _ => {
+                fill(self, 0, iz);
+                0
+            }
+        };
+        if self.ab_iz[1 - cur] != next {
+            fill(self, 1 - cur, next);
+        }
+        let c = self.coef[z % 2];
+        // SAFETY: ab as above; buf holds 2 cells floats (256 cells), written 32 at a time
+        unsafe {
+            let i2 = (_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
+            let (p0, p1) = (self.ab.as_ptr().add(cur * 2048), self.ab.as_ptr().add((1 - cur) * 2048));
+            let cv = c.map(|x| _mm512_set1_ps(x));
+            let class = |kx: usize, t: usize| {
+                let v = _mm512_mul_ps(cv[0], _mm512_loadu_ps(p0.add(kx * 512 + t)));
+                let v = _mm512_fmadd_ps(cv[1], _mm512_loadu_ps(p0.add(kx * 512 + 256 + t)), v);
+                let v = _mm512_fmadd_ps(cv[2], _mm512_loadu_ps(p1.add(kx * 512 + t)), v);
+                _mm512_fmadd_ps(cv[3], _mm512_loadu_ps(p1.add(kx * 512 + 256 + t)), v)
+            };
+            let out = self.buf.as_mut_ptr();
+            for t in (0..256).step_by(16) {
+                let (a, b) = (class(0, t), class(1, t));
+                _mm512_storeu_ps(out.add(2 * t), _mm512_permutex2var_ps(a, i2.0, b));
+                _mm512_storeu_ps(out.add(2 * t + 16), _mm512_permutex2var_ps(a, i2.1, b));
+            }
+        }
     }
 }
 
@@ -1090,7 +1125,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                 let za = r0 + 4 * b;
                 for r in 0..4 {
                     let z = (za + r) & (n - 1);
-                    cls[1].row(z);
+                    cls[1].row_ab(z);
                     // half B's row z + 512 has the same octave 1, 2 and 3 rows
                     rest_row(&cls[1].buf, &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut o1b[r * 512..][..512]);
                 }

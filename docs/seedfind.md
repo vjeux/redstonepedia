@@ -122,7 +122,7 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   `overworld/continents` (the `continentalness` noise at x/4 with the game's `offset` shift,
   quantized as `Climate.quantizeCoord`) is below -1.05, and an island is a 4-connected set of
   such cells.
-- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~2,500 lines with its
+- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~2,750 lines with its
   calibration tools, a 780 KB stripped binary that builds in 3 s): the game's Xoroshiro, MD5
   name seeds and 26.3 noise
   (bit-exact against worldgen26's density function: `seedfind/tests/mushroom_exact.rs`), and the
@@ -250,7 +250,10 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   8 and 16), keeps them for the half's next band and weights them sz and sz fz - sz: octave 0
   21% cheaper, 140,800 random worlds on 176 threads 3.67-3.68 s against 3.93-3.96 (1.07x); the
   largest island is the same in all 20,000 random worlds compared and in the 486 banked ones
-  (pair counts move by one where f32 rounding moves a basin). On this Zen 4 the noise
+  (pair counts move by one where f32 rounding moves a basin). Octave 1 (2 classes, a lattice
+  row every 2 grid rows) is made the same way (`row_ab`: each lattice row's A0, B0 once, two
+  slots as z steps, then a grid row is 4 multiply-adds a sample): 140,800 random worlds 3.51-3.54
+  s against 3.66-3.71 (1.04x), the same largest islands. On this Zen 4 the noise
   runs at ~80% of the vector units (`vpermps` and `vfmadd` zmm one a cycle each, competing; the
   cores at 2.38 GHz), so it is near what its operation count allows. `vpermw` and `vpermb` run
   one a cycle too and `vpaddw` two: a 16-bit noise would read 32 samples a lookup, but the
