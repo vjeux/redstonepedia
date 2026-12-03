@@ -208,7 +208,12 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   the time): the 53 7m+ worlds of seeds 1-2B reach -0.981 at most and the record -1.005 (the
   level at 30 cells hardly follows the island's size: 7.354m reaches -0.982), so -0.98 would cut
   ~40% of the pairs' work with no margin and a safe -0.97 cuts 6% (`mushroom lcurve --areas
-  23,30 --show 60`).
+  23,30 --show 60`); the two-torus test's cap applied to the first torus alone (a world whose
+  first torus has no 23-cell region below -0.47 fails the test whatever its second torus):
+  exact, but it drops only 8% more worlds before the second torus (72.3% with the 10-cell
+  basins against 64.2%), and labeling the first torus at -0.47 too costs more than it saves.
+  With 81 banked 7m+ islands the 10-cell basin cutoff has no margin left (one sits at 10, the
+  next at 11): 9 would cost ~5% for a tail of about one in a hundred.
 - **Tried and dropped (code):** sorting places by position before the window counts (slower:
   the sort costs more than the cache lines it saves); prefetching cut pairs 3% and window counts
   15% but the totals stayed within noise (kept); run masks for the basin pass (`bits & !(bits <<
@@ -238,9 +243,19 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   corner hashes as its own dz = 0 (`Cls::hz` flips which half of the hash buffer is which), so
   octave 1's rows and octave 2's tile hash half the corners: tiles 0.355 ms a world against 0.425
   with every core busy, 1.5-2% in all (octave 0's halves, given a hash buffer each, gained
-  nothing measurable: its hashes already serve 4 x classes and 4 rows). On this Zen 4 the noise
+  nothing measurable: its hashes already serve 4 x classes and 4 rows). Octave 0's sums go
+  further: its dz = 1 corners' tables are the dz = 0 ones' (the constant terms less the fz
+  terms), so a lattice row's A1 and B1 are the next row's A0 - B0 and B0. Each band makes only
+  the next row's A0', B0' (4 corners' hashes and 8 `vpermps` per 16 cells and class instead of
+  8 and 16), keeps them for the half's next band and weights them sz and sz fz - sz: octave 0
+  21% cheaper, 140,800 random worlds on 176 threads 3.67-3.68 s against 3.93-3.96 (1.07x); the
+  largest island is the same in all 20,000 random worlds compared and in the 486 banked ones
+  (pair counts move by one where f32 rounding moves a basin). On this Zen 4 the noise
   runs at ~80% of the vector units (`vpermps` and `vfmadd` zmm one a cycle each, competing; the
-  cores at 2.38 GHz), so it is near what its operation count allows.
+  cores at 2.38 GHz), so it is near what its operation count allows. `vpermw` and `vpermb` run
+  one a cycle too and `vpaddw` two: a 16-bit noise would read 32 samples a lookup, but the
+  lookups are ~40% of its time and its rounding (~3e-4 a sample) is as large as the two-torus
+  test's margin, so it was not done.
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
   smaller island; 6+ cells keep 16 of 22), or only basins in a 10+ cell region below -0.45 (15%
   faster, one 6.5m+ world of 43 lost: a big island's basin can be a lone dip of one torus where
