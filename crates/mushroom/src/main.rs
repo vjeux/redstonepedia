@@ -233,6 +233,8 @@ fn main() {
             let octaves: usize = arg(&args, "--octaves", 0);
             // --torus 2: the second torus instead
             let second = arg(&args, "--torus", 1u8) == 2;
+            // --ls 11: the 2,048-block grid instead
+            let ls: u32 = arg(&args, "--ls", 10);
             let seeds: Vec<(i64, bool)> = pos.iter().map(|&s| (s, true)).chain((rb..rb + rn).map(|s| (s, false))).collect();
             let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(seeds.len());
             let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![Vec::new(); seeds.len()]));
@@ -244,7 +246,7 @@ fn main() {
                         while let Some(&(seed, _)) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let k = seeds.iter().position(|&(t, _)| t == seed).unwrap();
                             let pick = |t: (u32, u32)| if second { t.1 } else { t.0 };
-                            let mut v: Vec<u32> = levels.iter().map(|&l| pick(sc.coarse_basins(seed, l))).collect();
+                            let mut v: Vec<u32> = levels.iter().map(|&l| pick(sc.coarse_basins(seed, l, ls))).collect();
                             // and the full torus's largest -0.6 basin (512-block cells)
                             v.push(pick(sc.area_passes(seed, -0.6)));
                             out.lock().unwrap()[k] = v;
@@ -261,7 +263,7 @@ fn main() {
                 p.sort_unstable();
                 let least = p.first().copied().unwrap_or(0);
                 let stopped = |c: u32| r.iter().filter(|&&a| a < c).count() as f64 / r.len().max(1) as f64 * 100.0;
-                println!("level {l:.2}: {} positives' largest 1,024-block basin from {least} (then {:?}); a cutoff of {least} stops {:.1}% of {} random worlds ({}: {:.1}%, {}: {:.1}%)", p.len(), &p[1..p.len().min(6)], stopped(least), r.len(), least + 1, stopped(least + 1), least + 2, stopped(least + 2));
+                println!("level {l:.2}: {} positives' largest {}-block basin from {least} (then {:?}); a cutoff of {least} stops {:.1}% of {} random worlds ({}: {:.1}%, {}: {:.1}%)", p.len(), 1u32 << ls, &p[1..p.len().min(6)], stopped(least), r.len(), least + 1, stopped(least + 1), least + 2, stopped(least + 2));
                 // with the full first torus's 11 cells below -0.6: how many either test stops
                 let full = levels.len();
                 for c in [least.saturating_sub(1), least] {

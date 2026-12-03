@@ -1579,6 +1579,8 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
     d.alloc();
     parent.clear();
     lmin.clear();
+    // the torus's sum's first 4 octaves (`World::seed_lazy`)
+    world.need(0x55 << second as u32);
     let fast = LS == 9 && !*slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
     if basins || !fast {
         out.clear();
@@ -1805,6 +1807,8 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
     parent.clear();
     lmin.clear();
     cls.resize_with(4, Cls::default);
+    // its sum's octaves 0 and 1 (`World::seed_lazy`)
+    world.need(0b101 << second as u32);
     for (i, c) in cls.iter_mut().enumerate().take(2) {
         let (a, b, f, w) = world.cont.octave(i);
         c.prepare(if second { b } else { a }, f, w);
@@ -2028,7 +2032,8 @@ fn two_tori(o: &Opts, a1: u32, a2: u32, stored2: bool, sc: &mut Scratch) -> bool
 /// a world skipped for its basins' areas (`Opts::region_min`).
 pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     let t = tick();
-    sc.world.seed(seed);
+    // each pass seeds the noise's layers it reads (`World::need`): 2 of 24 for most worlds
+    sc.world.seed_lazy(seed);
     sc.islands.clear();
     sc.prof[6] += tick() - t;
     // the basin area each torus needs, in cells of its grid
@@ -2082,6 +2087,8 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     }
     sc.stage = 4;
     let t = tick();
+    // every layer from here on (`World::cell`)
+    sc.world.need(u64::MAX);
     sc.b1.sort_unstable_by(|a, b| a.m.total_cmp(&b.m));
     sc.b2.sort_unstable_by(|a, b| a.m.total_cmp(&b.m));
     sc.prof[5] += tick() - t;
@@ -2529,10 +2536,13 @@ impl Scratch {
         (torus::<9>(self, false, below, false, true, false, u32::MAX), torus::<9>(self, true, below, false, true, false, u32::MAX))
     }
 
-    /// World `seed`'s two tori on the 1,024-block grid (strip by strip): each one's largest basin
-    /// below `below`, in 1,024-block cells (`mushroom coarse`).
-    pub fn coarse_basins(&mut self, seed: i64, below: f32) -> (u32, u32) {
+    /// World `seed`'s two tori on the 2^ls-block grid (10 or 11; strip by strip): each one's
+    /// largest basin below `below`, in cells of that grid (`mushroom coarse`).
+    pub fn coarse_basins(&mut self, seed: i64, below: f32, ls: u32) -> (u32, u32) {
         self.world.seed(seed);
+        if ls == 11 {
+            return (torus::<11>(self, false, below, true, true, true, u32::MAX), torus::<11>(self, true, below, true, true, true, u32::MAX));
+        }
         (torus::<10>(self, false, below, true, true, true, u32::MAX), torus::<10>(self, true, below, true, true, true, u32::MAX))
     }
 }

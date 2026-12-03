@@ -230,11 +230,21 @@ impl Noise {
 
     /// The world's noise: `create(world.fromHashOf(name))`, into these layers.
     pub fn seed(&mut self, world: (u64, u64)) {
+        self.seed_layers(world, u64::MAX);
+    }
+
+    /// `seed`, only the layers in `mask` (bit 2 i + s: octave i's sum s; each layer has its own
+    /// random, so any of them can be seeded alone).
+    pub fn seed_layers(&mut self, world: (u64, u64), mask: u64) {
         let mut r = Xoro::at(world, self.name);
         let (first, second) = (r.fork(), r.fork());
         for (i, o) in self.octaves.iter().enumerate() {
-            self.layers[2 * i].seed(&mut Xoro::at(first, o.0));
-            self.layers[2 * i + 1].seed(&mut Xoro::at(second, o.0));
+            if (mask >> (2 * i)) & 1 != 0 {
+                self.layers[2 * i].seed(&mut Xoro::at(first, o.0));
+            }
+            if (mask >> (2 * i + 1)) & 1 != 0 {
+                self.layers[2 * i + 1].seed(&mut Xoro::at(second, o.0));
+            }
         }
     }
 
@@ -261,6 +271,9 @@ impl Noise {
 pub struct World {
     pub cont: Noise,
     pub offset: Noise,
+    /// `seed_lazy`'s world random, and the layers seeded since (`need`)
+    world: (u64, u64),
+    seeded: u64,
 }
 
 impl Default for World {
@@ -268,15 +281,37 @@ impl Default for World {
         World {
             cont: Noise::new("minecraft:continentalness", 0.8880832896205223, -9, &[1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]),
             offset: Noise::new("minecraft:offset", 0.9381732587751005, -3, &[1.0, 1.0, 1.0, 0.0]),
+            world: (0, 0),
+            seeded: u64::MAX,
         }
     }
 }
 
 impl World {
     pub fn seed(&mut self, seed: i64) {
-        let world = Xoro::from_seed(seed).fork();
-        self.cont.seed(world);
-        self.offset.seed(world);
+        self.seed_lazy(seed);
+        self.need(u64::MAX);
+    }
+
+    /// The world `seed`, its noise's layers seeded only as `need` asks for them (`scan`: most
+    /// worlds stop on 2 of `cont`'s 18 layers; seeding all 24 cost 0.014 ms a world).
+    pub fn seed_lazy(&mut self, seed: i64) {
+        self.world = Xoro::from_seed(seed).fork();
+        self.seeded = 0;
+    }
+
+    /// Seeds the layers in `mask` not seeded yet: bit 2 i + s, `cont`'s octave i's sum s; bit 63,
+    /// `offset`'s (`cell` needs them all: `u64::MAX`).
+    pub fn need(&mut self, mask: u64) {
+        let todo = mask & !self.seeded;
+        if todo == 0 {
+            return;
+        }
+        self.cont.seed_layers(self.world, todo);
+        if todo >> 63 != 0 {
+            self.offset.seed_layers(self.world, u64::MAX);
+        }
+        self.seeded |= todo;
     }
 
     /// The continentalness of biome cell (qx, qz): block (4 qx, 0, 4 qz).
