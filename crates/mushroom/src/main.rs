@@ -320,7 +320,9 @@ fn main() {
             let (rb, rn): (i64, i64) = (arg(&args, "--random-base", 9_100_001), arg(&args, "--random", 3000));
             seeds.extend((0..rn).map(|i| (rb + i, true)));
             let areas: Vec<u32> = arg(&args, "--areas", String::from("1,4,9,16,23,27,36")).split(',').map(|a| a.parse().unwrap()).collect();
-            let levels: Vec<f32> = arg(&args, "--levels", String::from("-0.7,-0.65,-0.6,-0.55,-0.5")).split(',').map(|a| a.parse().unwrap()).collect();
+            // (ascending: `lcurve` reads each level's area as its sweep passes it)
+            let mut levels: Vec<f32> = arg(&args, "--levels", String::from("-0.7,-0.65,-0.6,-0.55,-0.5")).split(',').map(|a| a.parse().unwrap()).collect();
+            levels.sort_by(f32::total_cmp);
             let top: f32 = arg(&args, "--top", -0.2);
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);

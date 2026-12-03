@@ -971,10 +971,10 @@ pub struct Scratch {
 }
 
 /// One grid row's runs of cells below the bound (read off the row's `bits`, each run with its
-/// lowest cell) joined to the previous row's (`runs` = [previous, current, first row's]). A run
-/// touching the previous row joins its component, its area and minimum merged into the root at
-/// once; only a run that starts a component takes a label.
-fn ccl_row(row: &[f32], bits: &[u64], z: usize, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, lmin: &mut Vec<(f32, u32, u32)>) {
+/// lowest cell, `MIN`; else its first) joined to the previous row's (`runs` = [previous,
+/// current, first row's]). A run touching the previous row joins its component, its area and
+/// minimum merged into the root at once; only a run that starts a component takes a label.
+fn ccl_row<const MIN: bool>(row: &[f32], bits: &[u64], z: usize, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, lmin: &mut Vec<(f32, u32, u32)>) {
     let n = row.len();
     let [prev, cur, first] = runs;
     let words = n / 64;
@@ -1000,9 +1000,11 @@ fn ccl_row(row: &[f32], bits: &[u64], z: usize, first_row: bool, runs: &mut [Vec
         }
         c = if zr == 0 { n } else { (w2 << 6) | zr.trailing_zeros() as usize };
         let mut mi = s0;
-        for i in s0 + 1..c {
-            if row[i] < row[mi] {
-                mi = i;
+        if MIN {
+            for i in s0 + 1..c {
+                if row[i] < row[mi] {
+                    mi = i;
+                }
             }
         }
         let (mv, at, len) = (row[mi], (z * n + mi) as u32, (c - s0) as u32);
@@ -1077,10 +1079,11 @@ fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32)
 
 /// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
 /// grid: its 512-block decimation into `d` (`store`), its basins below `below` into `out`
-/// (`basins`); returns the largest basin's area (cells of the grid; 0 without `basins`). On the
-/// 512-block grid the octaves come by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise
-/// strip by strip (which always stores and labels).
-fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool, basins: bool) -> u32 {
+/// (`basins`; their lowest cells only with `minima`, else their areas alone are right); returns
+/// the largest basin's area (cells of the grid; 0 without `basins`). On the 512-block grid the
+/// octaves come by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise strip by strip (which
+/// always stores and labels, with minima).
+fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool, basins: bool, minima: bool) -> u32 {
     let Scratch { world, octs, cls, abef, strip, tiles, d1, d2, runs, runs2, o1b, parent, lmin, b1, b2, prof, slow, .. } = sc;
     let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
@@ -1152,7 +1155,12 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                         let t5 = tick();
                         prof[2] += t5 - t4;
                         if basins {
-                            ccl_row(&strip[..n], &rb, zs[r], b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
+                            let (row, runs) = (&strip[..n], if h == 0 { &mut *runs } else { &mut *runs2 });
+                            if minima {
+                                ccl_row::<true>(row, &rb, zs[r], b == 0 && r == 0, runs, parent, lmin);
+                            } else {
+                                ccl_row::<false>(row, &rb, zs[r], b == 0 && r == 0, runs, parent, lmin);
+                            }
                             prof[4] += tick() - t5;
                         }
                     }
@@ -1209,7 +1217,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                 for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
                     bits[w] = below_bits(chunk, below);
                 }
-                ccl_row(row, &bits[..n / 64], z, b + r == 0, runs, parent, lmin);
+                ccl_row::<true>(row, &bits[..n / 64], z, b + r == 0, runs, parent, lmin);
                 prof[4] += tick() - t5;
             }
         }
@@ -1400,20 +1408,21 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     sc.stage = 1;
     let need = if o.coarse { o.region_min } else { o.region_min << (2 * (LDS - LS)) };
     // on the fast path the first torus is stored only once both tori's basins let the world
-    // through (12.7% of worlds): with every core busy, streaming its 2 MB to memory cost 17% of
-    // the torus, and storing it again costs only its noise
+    // through: with every core busy, streaming its 2 MB to memory cost 17% of the torus, and
+    // storing it again costs only its noise. Its basins' lowest cells are found only for the
+    // worlds that reach their pairs (0.24%), labeling it again
     let defer = o.coarse && !sc.slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
-    let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below, !defer, true) } else { torus::<7>(sc, false, o.basin_below, true, true) };
+    let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below, !defer, true, !defer) } else { torus::<7>(sc, false, o.basin_below, true, true, true) };
     if a1 < need {
         return (0, 0);
     }
     sc.stage = 2;
-    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below, true, true) } else { torus::<7>(sc, true, o.basin_below, true, true) };
+    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below, true, true, true) } else { torus::<7>(sc, true, o.basin_below, true, true, true) };
     if a2 < need {
         return (0, 0);
     }
     if defer {
-        torus::<9>(sc, false, o.basin_below, true, false);
+        torus::<9>(sc, false, o.basin_below, true, false, false);
     }
     // the two-torus test: the first torus's level is cut where even the second's lowest possible
     // level for the area could not bring the sum to `phi_max` (at least -0.6 when its -0.6 basins
@@ -1426,6 +1435,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         if !pass {
             return (0, 0);
         }
+    }
+    if defer {
+        // the first torus's basins again, with their lowest cells
+        torus::<9>(sc, false, o.basin_below, false, true, true);
     }
     sc.stage = 4;
     let t = tick();
@@ -1922,7 +1935,7 @@ mod tests {
             fast.world.seed(seed);
             slow.world.seed(seed);
             for second in [false, true] {
-                let (a, b) = (torus::<9>(&mut fast, second, -0.6, true, true), torus::<9>(&mut slow, second, -0.6, true, true));
+                let (a, b) = (torus::<9>(&mut fast, second, -0.6, true, true, true), torus::<9>(&mut slow, second, -0.6, true, true, true));
                 let (df, ds) = if second { (&fast.d2, &slow.d2) } else { (&fast.d1, &slow.d1) };
                 // the stores differ by at most a step where a value sits on a rounding boundary
                 let worst = df.iter().zip(ds.iter()).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();

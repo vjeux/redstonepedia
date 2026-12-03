@@ -225,15 +225,24 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   the sort costs more than the cache lines it saves); prefetching cut pairs 3% and window counts
   15% but the totals stayed within noise (kept); run masks for the basin pass (`bits & !(bits <<
   1)` with carries: 20% slower than the two scanning loops); a branch-free run minimum (no
-  change).
+  change); octave 0's sums put in sample order once a lattice row so a row is 4 multiply-adds
+  with no shuffles (the noise 15% slower: each row then reads its 4 sums, 16 KB, where the 4 rows
+  of a band share them in registers); labeling the tori just above the cap (-0.499, 23 cells,
+  which the two-torus test implies: 85% of worlds stop at the first torus against 74%, but the
+  basin pass at -0.5 has twice the runs and labels, 10% slower in all).
+- **The first torus without its runs' lowest cells**: only the 0.24% of worlds that reach their
+  pairs need the first torus's basin minima, so its main pass skips them (`ccl_row::<false>`) and
+  those worlds label it again: the basin pass 8% faster, 2% in all.
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
-  Dec 3, 4,000 random worlds on an idle core / 140,800 on 176 threads): the noise with its store
-  and the basin bits 1.13 / 2.7, runs 0.35 / 0.8, the two-torus test 0.27 / 0.7, octave tiles
-  0.11 / 0.36, pairs 0.10 / 0.47, window counts 0.07 / 0.3, rough floods 0.03 / 0.16, basins
-  0.04 / 0.13: 2.1 / 5.6 in all. With every core busy each part slows by about the same factor
-  (1 thread to 88: x1.2, the all-core clock; 88 to 176: x1.8, two threads to a core), the parts
-  reading the tori from memory (pairs, window counts) a little more. The scan boxes are shared
-  hosts (load 170-350 on 176 threads).
+  Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
+  noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17
+  / 0.43, a row's interleave, compares and store 0.145 / 0.47, octave tiles 0.08 / 0.23), runs
+  0.25 / 0.58, the two-torus test 0.07 / 0.17, pairs 0.04 / 0.16, window counts 0.03 / 0.09,
+  basins 0.03 / 0.09, rough floods 0.01 / 0.04: 1.06 / 2.94 in all (Dec 3 morning, `region_min`
+  10: 2.1 / 5.6). With every core busy each part slows by about the same factor (1 thread to 88:
+  x1.2, the all-core clock; 88 to 176: x1.8, two threads to a core), the parts reading the tori
+  from memory (pairs, window counts) a little more. The scan boxes are shared hosts (load 170-350
+  on 176 threads).
 - **The noise by lattice-cell classes** (`Cls`). On the 512-block grid octave i has 2^(i-2)
   lattice units a sample, so every sample of octave 0 sits at one of 4 x 4 spots of its cell
   (octave 1: 2 x 2, octaves 2 and 3: 1), the same in every cell. A sample is then the sum of 8
