@@ -89,28 +89,29 @@ pub struct Opts {
     pub phi_cap: f32,
     /// The coarse pre-test (0: off): a world is skipped unless its first torus, on the
     /// 1,024-block grid from octaves 0 and 1 alone, has a basin of `pre_area` cells below
-    /// `pre_below` (`pretest`). Calibrated on the islands a record could be, which follow the
-    /// record (8.37m since Dec 3 9:40: the 7.5m+ ones, about as far below it as the 7.3m+ ones
-    /// were below 8.07m): the 35 known 7.5m+ worlds have 6 or more cells below -0.5 there, and 6
-    /// stops 77.5% of random worlds (`mushroom coarse --octaves 2`, which measures the same field
-    /// in f32). (The 7m+ calibration it replaces: 7 cells below -0.45, 64%.)
+    /// `pre_below` (`pretest`). Calibrated on the islands a record could be: the 80 known 7.3m+
+    /// worlds (seeds 1 to 10.2B) have 8 or more cells below -0.45 there (the 38 7.5m+ ones too),
+    /// and 8 stops 75% of random worlds (`mushroom coarse --octaves 2`, which measures the same
+    /// field in f32; 7, the 7m+ ones' minimum, 64%). Bounds set by the first 35 7.5m+ worlds
+    /// alone (6 cells below -0.5) lost the first new one: 10081419073, 7.563m, has 5 there.
     pub pre_area: u32,
     pub pre_below: f32,
     /// The second torus's coarse pre-test (0: off), right after the first's and before either
     /// torus's 512-block pass (the tori are independent noise: it stops as many of the worlds the
-    /// first lets through). The 35 known 7.5m+ worlds have a second-torus basin of 8 or more
-    /// cells below -0.45 there (the 155 7m+ ones too), and 8 stops 75% of random worlds
-    /// (`mushroom coarse --octaves 2 --torus 2`); its 8 cells below -0.45 are also where the
-    /// coarse two-torus test looks for this torus's level.
+    /// first lets through). The 80 known 7.3m+ worlds have a second-torus basin of 8 or more
+    /// cells below -0.45 there, and 8 stops 75% of random worlds (`mushroom coarse --octaves 2
+    /// --torus 2`); its 8 cells below -0.45 are also where the coarse two-torus test looks for
+    /// this torus's level.
     pub pre_area2: u32,
     /// The second torus's pre-test bound (`pre_below` is the first's).
     pub pre_below2: f32,
     /// The coarse two-torus test after the pre-tests (`coarse_two_tori`; 0: none): the levels at
     /// which the two tori's fields on the 1,024-block grid from octaves 0 and 1 first hold a
-    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 8 cells the 35 known 7.5m+
-    /// islands' worst sum is -0.973 (3257057270, 7.511m; the 7.3m+ ones' -0.955), the 8m+ ones'
-    /// -1.037 (the 8.37m record 9460184691): -0.968 stops about 85% of the worlds past both
-    /// pre-tests (`mushroom coarse-phi`).
+    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 8 cells the 80 known 7.3m+
+    /// islands' worst sum is -0.955 (4406741433, 7.466m; then 10081419073, 7.563m, -0.957), the
+    /// 8m+ ones' -1.037 (the 8.37m record 9460184691): -0.95 stops about 69% of the worlds past
+    /// both pre-tests (`mushroom coarse-phi`; -0.968, the first 35 7.5m+ ones' worst, lost
+    /// 10081419073).
     pub cphi_area: u32,
     pub cphi_max: f32,
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
@@ -141,12 +142,12 @@ impl Default for Opts {
             phi_area: 23,
             phi_max: -1.065,
             phi_cap: -0.50,
-            pre_area: 6,
-            pre_below: -0.5,
+            pre_area: 8,
+            pre_below: -0.45,
             pre_area2: 8,
             pre_below2: -0.45,
             cphi_area: 8,
-            cphi_max: -0.968,
+            cphi_max: -0.95,
             flood8: true,
         }
     }

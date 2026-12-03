@@ -144,8 +144,8 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   filters set by the 7.3m+ islands, both tori's main passes by x classes in fixed point with
   early stops, both tori's coarse pre-tests and lazy seeding: 0.000375 s a world on an idle core,
   139,200 random worlds on a 174-thread box 0.88-0.90 s. By 9:30, with the coarse two-torus
-  test: 0.000342 s, 0.75-0.80 s. By 9:45, with the filters set by the 7.5m+ islands (the record
-  8.37m): 0.000240 s, 0.59-0.65 s.
+  test: 0.000342 s, 0.75-0.80 s. By 9:50, the first torus's pre-test at the 7.3m+ islands'
+  minimum: 0.000327 s, 0.72-0.78 s.
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -328,15 +328,18 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   the f32 levels). 139,200 random worlds on 174 threads 0.75-0.80 s against 0.87-0.88, an idle
   core 0.342 ms against 0.373; the 7.3m+ worlds the same, 3 of the 220 7m+ ones lost (7.0-7.2m:
   14 against 11) and 43 more of the 6.5-7m ones.
-- **The filters follow the record** (Dec 3 9:45). An island a record could be is one within
-  ~0.8m of it: with the record at 8.07m the filters kept every known 7.3m+ island (the pre-tests
-  every 7m+ one); at 8.37m (9460184691) they keep every known 7.5m+ one (35 worlds; the five 8m+
-  ones sit well inside every bound). The first torus's pre-test is now 6 cells below -0.5 (77.5%
-  stopped, against 64% for 7 below -0.45, and a deeper bound labels fewer cells); the second's
-  stays 8 below -0.45 (the 7.5m+ minimum there too, and the cut the coarse test's second level is
-  sought under); the coarse two-torus test is -0.968 (the 7.5m+ worst -0.973). 139,200 random
-  worlds on 174 threads 0.59-0.65 s against 0.77-0.84, an idle core 0.240 ms against 0.342; every
-  7.5m+ world the same, 5 of the 74 7.3m+ ones lost (3 more than before) and 25 of the 241 7m+.
+- **The filters' islands, tried at 7.5m+ and set back to 7.3m+** (Dec 3 9:45-9:50). With the
+  record at 8.37m the bounds were first set by the 35 known 7.5m+ islands (the first torus's
+  pre-test 6 cells below -0.5, the coarse two-torus test -0.968): 1.42 times faster (an idle
+  core 0.240 ms a world against 0.342). But of the first three 7.5m+ worlds found after (seeds
+  10.0-10.2B), one fails both: 10081419073 (7.563m) has 5 cells below -0.5 and a coarse sum of
+  -0.957. A bound at a small sample's edge loses about one new world in n + 1, and 35 is small.
+  The bounds are set by the 80 known 7.3m+ worlds again, with the first torus's pre-test raised
+  to their minimum: 8 cells below -0.45 (every 7.3m+ and 7.5m+ world has 8 or more there; 75%
+  stopped against 64% for 7, the 7m+ minimum). 139,200 random worlds on 174 threads 0.72-0.78 s
+  against 0.73-0.82, an idle core 0.327 ms against 0.342; every 7.3m+ world the same, one more of
+  the 251 7m+ ones lost. The ~25M worlds a box the 7.5m+ bounds scanned (09:47-09:53) were
+  scanned again.
 - **Tried and dropped (Dec 3 9:00-9:30):** the isolated-cell drop in the 512-block passes (their
   labeling 18% cheaper, but filtering rows of 16 words costs as much) and in `level_at` (25,744
   runs a torus down to 17,915, the labeling 7% cheaper: the runs left are the ones doing the
@@ -459,9 +462,9 @@ of 300 sampled cells (`seedfind mushroom-check`):
 | 3063967993 | 7,747,552 | 484,222 | /tp -5078718 ~ -7568850 |
 | 2689126295 | 7,684,176 | 480,261 | /tp -25614306 ~ 21300542 |
 
-5 islands of 8m+, 35 of 7.5m+, 241 of 7m+ and 1,000+ of 6.5m+. 80 islands have been checked on
+5 islands of 8m+, 38 of 7.5m+, 251 of 7m+ and 1,000+ of 6.5m+ (seeds 1 to 10.2B). 80 islands have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
-designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 32 of the 35 7.5m+ ones: every one
+designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 32 of the 38 7.5m+ ones: every one
 agrees in every sampled cell.
 
 ## Running a search
