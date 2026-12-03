@@ -1792,6 +1792,18 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
     largest
 }
 
+/// The cells of a 512-cell row (8 words, wrapping) with a set 8-neighbor in it or in the rows
+/// `p` above and `q` below: the others are components of one cell, part of no larger one.
+fn unisolated(p: &[u64; 8], r: &[u64; 8], q: &[u64; 8]) -> [u64; 8] {
+    let v: [u64; 8] = std::array::from_fn(|i| p[i] | q[i]);
+    std::array::from_fn(|i| {
+        let (lo, hi) = ((i + 7) & 7, (i + 1) & 7);
+        // a row's cells one either way (cell c - 1 to bit c, c + 1 to bit c)
+        let side = |x: &[u64; 8]| (x[i] << 1) | (x[lo] >> 63) | (x[i] >> 1) | (x[hi] << 63);
+        r[i] & (v[i] | side(&v) | side(r))
+    })
+}
+
 /// The coarse pre-test of a torus (`Opts::pre_area`): its largest basin below `below` on the
 /// 1,024-block grid, from octaves 0 and 1 alone, in cells of that grid; u32::MAX once one reaches
 /// `stop` (the pass then ends). The grid's samples are the 512-block grid's even rows and
@@ -1823,6 +1835,11 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
     strip.resize(n, 0.0);
     o1bw.resize(2 * 256, 0);
     let mut wb = [[0u64; 8]; 2];
+    // each half's rows go to the labeling one row late, so a row's next is known: its cells with
+    // no below-bound 8-neighbor (components of one cell, most of the 10 a row) are dropped
+    // (`unisolated`; a half's first and last rows go in whole). `seen` rows of the half so far,
+    // `prev` the row before the pending one (whole)
+    let (mut seen, mut prev, mut pend) = ([0usize; 2], [[0u64; 8]; 2], [[0u64; 8]; 2]);
     for b in 0..n / 8 {
         let za = r0 + 4 * b;
         let zs = [(za + e) & (n - 1), (za + e + 2) & (n - 1)];
@@ -1835,12 +1852,37 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
             let iz = (zz((za + h * 512) & (n - 1)).floor() as i64 & 255) as i32;
             cls[0].band0c(iz, zh, h, o1bw, below16, &mut wb);
             let runs = if h == 0 { &mut *runs } else { &mut *runs2 };
-            for (r, rb) in wb.iter().enumerate() {
-                if ccl_row::<false>(&strip[..NC], rb, zh[r] / 2, b == 0 && r == 0, runs, parent, lmin) >= stop {
+            for rb in wb.iter() {
+                let row = match seen[h] {
+                    0 => {
+                        prev[h] = *rb;
+                        Some(*rb)
+                    }
+                    1 => {
+                        pend[h] = *rb;
+                        None
+                    }
+                    _ => {
+                        let f = unisolated(&prev[h], &pend[h], rb);
+                        (prev[h], pend[h]) = (pend[h], *rb);
+                        Some(f)
+                    }
+                };
+                seen[h] += 1;
+                if let Some(row) = row
+                    && ccl_row::<false>(&strip[..NC], &row, 0, seen[h] == 1, runs, parent, lmin) >= stop
+                {
                     prof[12] += tick() - t0;
                     return u32::MAX;
                 }
             }
+        }
+    }
+    // each half's last row, whole
+    for (h, runs) in [&mut *runs, &mut *runs2].into_iter().enumerate() {
+        if ccl_row::<false>(&strip[..NC], &pend[h], 0, false, runs, parent, lmin) >= stop {
+            prof[12] += tick() - t0;
+            return u32::MAX;
         }
     }
     // the halves meet (as in `torus`)

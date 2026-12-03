@@ -140,10 +140,10 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
   After the filters, the class noise and the store below (Dec 3): 0.0021 s a world on an idle
   core; a shared 176-thread Zen 4 box scans ~105M worlds an hour, a 160-thread Zen 5 one ~170M
-  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 8:30, with the
+  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 9:00, with the
   filters set by the 7.3m+ islands, both tori's main passes by x classes in fixed point with
-  early stops and both tori's coarse pre-tests: 0.00044 s a world on an idle core, 139,200 random
-  worlds on a 174-thread box 0.93-0.98 s.
+  early stops, both tori's coarse pre-tests and lazy seeding: 0.000375 s a world on an idle core,
+  139,200 random worlds on a 174-thread box 0.88-0.90 s.
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -298,6 +298,18 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   1.29x in all: 139,200 random worlds on 174 threads 0.93-0.98 s against 1.22-1.26, an idle core
   0.437 ms a world against 0.585 (the pre-tests 0.194, the 512-block passes 0.11 from 0.29); the
   known 7m+ worlds the same, 3 of the 1,121 known 6.5m+ ones (all under 7m) now skipped.
+- **Each world's noise layers seeded as the passes read them** (`World::seed_lazy`, `need`): all
+  24 Perlin layers cost 0.014 ms a world, but the first pre-test reads 2 of them and stops 64% of
+  worlds; each layer has its own random, so the pre-tests seed their sum's octaves 0 and 1,
+  `torus` its first 4, the stages from the pairs on all. 2.5%, the same islands.
+- **The pre-tests drop isolated cells before labeling** (`unisolated`): on the 1,024-block grid
+  octave 1 varies from one cell to the next, so the ~10 cells a row below the bound come in 9.3
+  runs, mostly single cells with no below-bound 8-neighbor: components of one cell that connect
+  nothing. Each half's rows reach the labeling one row late so a row's next row is known, and
+  those cells are dropped (a half's first and last rows go in whole): the same basins of 2+
+  cells. The pre-tests 0.143 ms a world against 0.200; 139,200 random worlds on 174 threads
+  0.88-0.90 s against 0.97-0.98, an idle core 0.375 ms against 0.436; every known world and
+  20,000 random ones the same.
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
   Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
   noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17
@@ -340,6 +352,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   one a cycle too and `vpaddw` two: a 16-bit noise reads 32 samples a lookup. Its rounding is
   too large for the two-torus test, so only the passes for the basins' areas alone are fixed
   point, guarded so they never stop a world f32 would let through (below, Dec 3 7:55).
+- **A second two-torus test, dropped because the record fails it first**: at a larger area the
+  level sums separate too (`lcurve --joint 23`: of the random worlds area 23's test lets through,
+  area 30's at the 7.3m+ worlds' worst stops 57%, area 34's 55%, and the pairs and floods those
+  worlds cost are 19% of the scan). But the worst of the 55 known 7.3m+ worlds at area 30 is the
+  record itself (seed 2653270166, 8.07m: -0.980; at 34 it is -0.954, the 4th worst), so a bound
+  there sits on the very kind of world the search is for: big islands also come from shallow
+  tori that line up. The record passes area 23's test (-1.090 against -1.065).
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
   smaller island; 6+ cells keep 16 of 22), or only basins in a 10+ cell region below -0.45 (15%
   faster, one 6.5m+ world of 43 lost: a big island's basin can be a lone dip of one torus where
