@@ -135,6 +135,39 @@ fn main() {
                 );
             }
         }
+        Some("top") => {
+            // top --files F1,D2,... [--n 200] [--min 6000000]: the largest islands of scan files
+            // (a directory: its .tsv files), the best of each seed, largest first, as the files'
+            // own lines (seed area cells chunks x0 x1 z0 z1 lowest x z)
+            let (n, min): (usize, u64) = (arg(&args, "--n", 200), arg(&args, "--min", 6_000_000));
+            let mut best = std::collections::HashMap::<i64, (u64, String)>::new();
+            for f in scan_files(&arg(&args, "--files", String::new())) {
+                for l in std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).lines() {
+                    let mut c = l.split('\t');
+                    if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
+                        && a >= min
+                        && best.get(&s).is_none_or(|b| b.0 < a)
+                    {
+                        best.insert(s, (a, l.to_string()));
+                    }
+                }
+            }
+            let mut top: Vec<(u64, String)> = best.into_values().collect();
+            top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            // --ranked 1: a rank, the files' columns named, and the lowest cell as a /tp
+            let ranked = arg(&args, "--ranked", 0u8) != 0;
+            if ranked {
+                println!("rank\tseed\tblocks\tbiome_cells\tchunks\tx0\tx1\tz0\tz1\tlowest\ttp");
+            }
+            for (k, (_, l)) in top.iter().take(n).enumerate() {
+                if ranked {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    println!("{}\t{}\t/tp {} ~ {}", k + 1, c[..9].join("\t"), c[9], c[10]);
+                } else {
+                    println!("{l}");
+                }
+            }
+        }
         Some("island") => {
             let mut w = World::default();
             w.seed(arg(&args, "--seed", 0i64));
@@ -330,12 +363,28 @@ struct WorldRow {
     top_est: u64,
 }
 
+/// The scan files named in `files` (comma-separated; a directory: its .tsv files, sorted).
+fn scan_files(files: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for f in files.split(',').filter(|f| !f.is_empty()) {
+        let p = std::path::PathBuf::from(f);
+        if p.is_dir() {
+            let mut d: Vec<_> = std::fs::read_dir(&p).unwrap_or_else(|e| panic!("{f}: {e}")).filter_map(|e| e.ok().map(|e| e.path())).filter(|e| e.extension().is_some_and(|x| x == "tsv")).collect();
+            d.sort();
+            out.extend(d);
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// The seeds (deduplicated, in file order) of the scan files `files` (comma-separated) with an
 /// island of at least `min` blocks.
 fn file_seeds(files: &str, min: u64) -> Vec<i64> {
     let (mut seeds, mut seen) = (Vec::new(), std::collections::HashSet::new());
-    for f in files.split(',').filter(|f| !f.is_empty()) {
-        for l in std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}")).lines() {
+    for f in scan_files(files) {
+        for l in std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).lines() {
             let mut c = l.split('\t');
             if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
                 && a >= min

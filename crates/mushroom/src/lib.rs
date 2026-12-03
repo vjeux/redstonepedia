@@ -813,6 +813,7 @@ pub struct Scratch {
     b1: Vec<Basin>,
     b2: Vec<Basin>,
     b2s: Vec<(f32, f32, f64, f64)>,
+    probes: Vec<Probe>,
     tab: Option<Box<RealTab>>,
     keys: Set<(i64, i64)>,
     pre: Vec<(u32, f32, i64, i64, i64, i64)>,
@@ -1099,6 +1100,41 @@ fn at(d1: &[i16], d2: &[i16], x: i64, z: i64) -> f32 {
 
 /// The 2^L-block grid cells (L = 9: the decimation's; 10: every other one) of a window below the
 /// mushroom bound, and its deepest one.
+/// A realized place of a pair: its midpoint, offsets, the second basin's value there and its
+/// probes' cells (second torus at the first basin, first at the second, both at the midpoint).
+#[derive(Clone, Copy)]
+struct Probe {
+    cx: i64,
+    cz: i64,
+    ex: f64,
+    ez: f64,
+    d2b: f32,
+    i: [usize; 4],
+}
+
+/// Asks for the cache line holding cell `i`.
+#[inline(always)]
+fn prefetch(d: &[i16], i: usize) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+    // SAFETY: a prefetch reads nothing; `get` keeps the address within the torus
+    unsafe {
+        if let Some(p) = d.get(i) {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i16 as *const i8);
+        }
+    }
+}
+
+/// Asks for the cache lines `window` will read (the start of each of its rows in both tori).
+fn prefetch_window<const L: u32>(d1: &[i16], d2: &[i16], cx: i64, cz: i64, wx: i64, wz: i64) {
+    let x0 = ((cx - wx) >> L) << L;
+    let mut gz = ((cz - wz) >> L) << L;
+    while gz <= cz + wz {
+        prefetch(d1, cell1(x0, gz));
+        prefetch(d2, cell2(x0, gz));
+        gz += 1 << L;
+    }
+}
+
 fn window<const L: u32>(d1: &[i16], d2: &[i16], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (f32, i64, i64)) {
     let (mut n, mut best) = (0u32, (f32::MAX, 0i64, 0i64));
     let mut gz = ((cz - wz) >> L) << L;
@@ -1234,7 +1270,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
-    let Scratch { d1, d2, b1, b2, b2s, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
+    let Scratch { d1, d2, b1, b2, b2s, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
     let t8 = tick();
     b2s.clear();
@@ -1250,6 +1286,8 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         }
         pairs += cnt as u64;
         let (kux, kuz, d1a) = (K * a.x as f64, K * a.z as f64, dq(d1[cell1(a.x, a.z)]));
+        // the realized places first, their probes' cells asked for, then the probes read
+        probes.clear();
         for &(_, d2b, vx, vz) in &b2s[..cnt] {
             let nx = tab.realize(a.x, offset(vx, kux), &mut rx);
             if nx == 0 {
@@ -1260,14 +1298,22 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
                 for &(x, ex) in &rx[..nx] {
                     // probes: the first basin's place, the second's, their midpoint
                     let (cx, cz) = (x + (ex * HALF_INV_K) as i64, z + (ez * HALF_INV_K) as i64);
-                    let mut c0 = (d1a + dq(d2[cell2(x, z)])).min(dq(d1[cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64)]) + d2b);
-                    if c0 >= o.center_below {
-                        c0 = at(d1, d2, cx, cz);
-                    }
-                    if c0 < o.center_below && keys.insert((cx >> LW, cz >> LW)) {
-                        pre.push((0, c0, cx, cz, W + (ex.abs() * 0.5) as i64, W + (ez.abs() * 0.5) as i64));
-                    }
+                    let i = [cell2(x, z), cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64), cell1(cx, cz), cell2(cx, cz)];
+                    prefetch(d2, i[0]);
+                    prefetch(d1, i[1]);
+                    prefetch(d1, i[2]);
+                    prefetch(d2, i[3]);
+                    probes.push(Probe { cx, cz, ex, ez, d2b, i });
                 }
+            }
+        }
+        for p in probes.iter() {
+            let mut c0 = (d1a + dq(d2[p.i[0]])).min(dq(d1[p.i[1]]) + p.d2b);
+            if c0 >= o.center_below {
+                c0 = dq(d1[p.i[2]]) + dq(d2[p.i[3]]);
+            }
+            if c0 < o.center_below && keys.insert((p.cx >> LW, p.cz >> LW)) {
+                pre.push((0, c0, p.cx, p.cz, W + (p.ex.abs() * 0.5) as i64, W + (p.ez.abs() * 0.5) as i64));
             }
         }
     }
@@ -1277,13 +1323,21 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // the window counts, on the 1,024-block grid first (a quarter of the cells) when there are
     // more places than `prescore`, then on the 512-block grid for the best `prescore`
     if o.prescore > 0 && pre.len() > o.prescore {
-        for p in pre.iter_mut() {
+        for i in 0..pre.len() {
+            if let Some(q) = pre.get(i + 4) {
+                prefetch_window::<10>(d1, d2, q.2, q.3, q.4, q.5);
+            }
+            let p = &mut pre[i];
             p.0 = window::<10>(d1, d2, p.2, p.3, p.4, p.5).0;
         }
         pre.select_nth_unstable_by(o.prescore, |a, b| b.0.cmp(&a.0));
         pre.truncate(o.prescore);
     }
-    for p in pre.iter_mut() {
+    for i in 0..pre.len() {
+        if let Some(q) = pre.get(i + 4) {
+            prefetch_window::<9>(d1, d2, q.2, q.3, q.4, q.5);
+        }
+        let p = &mut pre[i];
         p.0 = window::<9>(d1, d2, p.2, p.3, p.4, p.5).0;
     }
     pre.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
