@@ -561,31 +561,30 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~20B worlds (seeds 1 to 18,200,000,000 and 19.2B to 20.2B, parts of
-the rest to 24.2B; Dec 2-3; every island of 6m+ found, one per seed, in
-`designs/seedfind/mushroom-top1000.tsv`: `mushroom top --files <scan files or directories>
---ranked 1`). Every one of these agrees with the official server in 300 of 300 sampled cells
-(`seedfind mushroom-check`):
+The largest islands after ~27B worlds (seeds 1 to 26,200,000,000, parts of the rest to 29.7B;
+Dec 2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
+`mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
+the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
 | 19751426931 | **8,735,344** | 545,959 | /tp -24386614 ~ -24882210 |
 | 9460184691 | 8,369,360 | 523,085 | /tp -2090450 ~ 27014878 |
+| 26192018135 | 8,357,296 | 522,331 | /tp 28939330 ~ -5752754 |
 | 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
+| 25541460002 | 8,189,824 | 511,864 | /tp 17653434 ~ 28020402 |
 | 15979543063 | 8,091,632 | 505,727 | /tp 19661074 ~ 17607058 |
+| 22141613728 | 8,089,280 | 505,580 | /tp 21236566 ~ 29349558 |
 | 10707331616 | 8,078,720 | 504,920 | /tp 15263138 ~ 28770458 |
 | 2653270166 | 8,072,416 | 504,526 | /tp -3654070 ~ 19299090 |
 | 17032266663 | 8,050,928 | 503,183 | /tp 4956466 ~ 15894286 |
 | 14494097947 | 8,040,496 | 502,531 | /tp 21363758 ~ -22828326 |
 | 7863225061 | 8,038,896 | 502,431 | /tp -5146362 ~ 3742418 |
 | 7271024274 | 8,022,880 | 501,430 | /tp 19537318 ~ 5924930 |
-| 17446065996 | 7,982,816 | 498,926 | /tp 10813098 ~ -15861462 |
-| 5191938938 | 7,982,240 | 498,890 | /tp -3792010 ~ -29855306 |
-| 13160741577 | 7,971,808 | 498,238 | /tp 29167758 ~ -17241026 |
-| 2292276127 | 7,925,456 | 495,341 | /tp 15276254 ~ -19385474 |
+| 21859981885 | 7,983,984 | 498,999 | /tp 6295554 ~ -12494810 |
 
-11 islands of 8m+, 66 of 7.5m+, 463 of 7m+ and 3,299 of 6.5m+. 111 islands have been checked on
+14 islands of 8m+, 83 of 7.5m+, 612 of 7m+ and 4,494 of 6.5m+. 125 islands have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
 designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees in
 every sampled cell. The record sits well inside every filter: 12 and 13 cells below -0.45 in the
