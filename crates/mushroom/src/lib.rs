@@ -57,13 +57,17 @@ pub struct Opts {
     /// The basins from the 512-block grid (the tori computed only there: 16 times fewer samples)
     /// instead of the 128-block one.
     pub coarse: bool,
+    /// Window counts on the 512-block grid only for the best this many places by their
+    /// 1,024-block count (0: all).
+    pub prescore: usize,
 }
 
 impl Default for Opts {
-    /// What the scan runs: of 15 worlds with a 6m+ island, 14 keep it, 0.027 s a world on an idle
-    /// core (the fine grid with pairs below -1.9: the same 14, 0.064 s).
+    /// What the scan runs: of 20 worlds with a 6m+ island, 19 keep it, 0.025 s a world on an idle
+    /// core (all window counts on the 512-block grid: 0.029 s, the same 19; a 2,000 prescore:
+    /// 0.0246 s but 18; the fine grid with pairs below -1.9: 14 of the first 15, 0.064 s).
     fn default() -> Self {
-        Opts { basin_below: -0.6, pair_below: -1.7, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000, coarse: true }
+        Opts { basin_below: -0.6, pair_below: -1.7, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000, coarse: true, prescore: 4000 }
     }
 }
 
@@ -522,12 +526,13 @@ fn at(d1: &[f32], d2: &[f32], x: i64, z: i64) -> f32 {
     d1[cell1(x, z)] + d2[cell2(x, z)]
 }
 
-/// The 512-grid cells of a window below the mushroom bound, and its deepest one.
-fn window(d1: &[f32], d2: &[f32], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (f32, i64, i64)) {
+/// The 2^L-block grid cells (L = 9: the decimation's; 10: every other one) of a window below the
+/// mushroom bound, and its deepest one.
+fn window<const L: u32>(d1: &[f32], d2: &[f32], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (f32, i64, i64)) {
     let (mut n, mut best) = (0u32, (f32::MAX, 0i64, 0i64));
-    let mut gz = ((cz - wz) >> LDS) << LDS;
+    let mut gz = ((cz - wz) >> L) << L;
     while gz <= cz + wz {
-        let mut gx = ((cx - wx) >> LDS) << LDS;
+        let mut gx = ((cx - wx) >> L) << L;
         while gx <= cx + wx {
             if gx.abs() <= BORDER && gz.abs() <= BORDER {
                 let v = at(d1, d2, gx, gz);
@@ -536,9 +541,9 @@ fn window(d1: &[f32], d2: &[f32], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (
                     best = (v, gx, gz);
                 }
             }
-            gx += DS;
+            gx += 1 << L;
         }
-        gz += DS;
+        gz += 1 << L;
     }
     (n, best)
 }
@@ -572,7 +577,8 @@ impl RealTab {
         t
     }
 
-    /// The realizations (X, error) of coordinate u at offset a in [0, P).
+    /// The realizations (X, error) of coordinate u at offset a in [0, P). (A branchless version,
+    /// all six slots tested and kept by value, ran 6% slower a world: bins hold one or two.)
     fn realize(&self, u: i64, a: f64, out: &mut [(i64, f64); 8]) -> usize {
         let mut n = 0;
         for &i in self.bins[(a as usize >> 9) & 1023].iter().take_while(|&&i| i != u8::MAX) {
@@ -640,8 +646,8 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             for &(z, ez) in &rz[..nz] {
                 for &(x, ex) in &rx[..nx] {
                     // probes: the first basin's place, the second's, their midpoint
-                    let mut c0 = (d1a + d2[cell2(x, z)]).min(d1[cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64)] + d2b);
                     let (cx, cz) = (x + (ex * HALF_INV_K) as i64, z + (ez * HALF_INV_K) as i64);
+                    let mut c0 = (d1a + d2[cell2(x, z)]).min(d1[cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64)] + d2b);
                     if c0 >= o.center_below {
                         c0 = at(d1, d2, cx, cz);
                     }
@@ -653,8 +659,17 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         }
     }
     let places = pre.len();
+    // the window counts, on the 1,024-block grid first (a quarter of the cells) when there are
+    // more places than `prescore`, then on the 512-block grid for the best `prescore`
+    if o.prescore > 0 && pre.len() > o.prescore {
+        for p in pre.iter_mut() {
+            p.0 = window::<10>(d1, d2, p.2, p.3, p.4, p.5).0;
+        }
+        pre.select_nth_unstable_by(o.prescore, |a, b| b.0.cmp(&a.0));
+        pre.truncate(o.prescore);
+    }
     for p in pre.iter_mut() {
-        p.0 = window(d1, d2, p.2, p.3, p.4, p.5).0;
+        p.0 = window::<9>(d1, d2, p.2, p.3, p.4, p.5).0;
     }
     pre.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
     // the best places' coarse islands, each once
@@ -664,7 +679,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         if cand.len() >= o.keep {
             break;
         }
-        let (v, bx, bz) = window(d1, d2, cx, cz, wx, wz).1;
+        let (v, bx, bz) = window::<9>(d1, d2, cx, cz, wx, wz).1;
         let g = (bx >> LS, bz >> LS);
         if v >= MUSHROOM_MAX || claimed.contains(&g) {
             continue;
