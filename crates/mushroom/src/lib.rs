@@ -585,13 +585,18 @@ impl Cls {
         }
     }
 
-    /// Octave 0's 4 grid rows `zs` of lattice row `iz` into `cbuf` (row r, x class k: 256 cells
-    /// at (4 r + k) 256), for the torus half `half`. A sample is c0 A0 + c1 B0 + c2 A1 + c3 B1,
+    /// Octave 0's 4 grid rows `zs` of lattice row `iz`, for the torus half `half`: into `cbuf`
+    /// (row r, x class k: 256 cells at (4 r + k) 256), or with `BITS` plus `rest` (the 4 rows'
+    /// other octaves by x class, `restc_row`) as below-`below` bits alone (`bits`: a row's 16
+    /// words, sample 4 j + k at bit 4 j + k of word j / 16): the sums and compares of
+    /// `band_row` in the same order, with no interleave and no row kept (the first torus's main
+    /// pass, `ccl_row::<false>`). A sample is c0 A0 + c1 B0 + c2 A1 + c3 B1,
     /// the sums of the dz = 0 and dz = 1 corners' constant and fz terms; a lattice row's dz = 1
     /// corners are the next one's dz = 0 corners with the same tables, the constant ones less
     /// the fz ones (A1 = A0' - B0', B1 = B0'), so a band makes only the next row's A0', B0'
     /// (`ab`, kept for the half's next band) and reads them with c2 and c3 - c2.
-    fn band0(&mut self, iz: i32, zs: [usize; 4], half: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn band0<const BITS: bool>(&mut self, iz: i32, zs: [usize; 4], half: usize, rest: &[f32], below: f32, bits: &mut [[u64; 16]; 4]) {
         let base = half * 2048;
         let tabs = |s: &Self, kx: usize| -> ([__m512; 4], [__m512; 4]) {
             // SAFETY: ktab, gtab hold 4 tables a class
@@ -614,11 +619,18 @@ impl Cls {
         }
         let next = (iz + 1) & 255;
         self.hash4(next);
-        // SAFETY: ab as above; cbuf holds 16 rows of 256
+        if BITS {
+            assert!(rest.len() == 4 * 512);
+            *bits = [[0; 16]; 4];
+        }
+        // SAFETY: ab as above; cbuf holds 16 rows of 256; rest (BITS) 4 rows of 4 classes by 128
+        // cells (period 128: octave 0's cell j + 128 is 512 samples on)
         unsafe {
+            let lim = _mm512_set1_ps(below);
             for kx in 0..4 {
                 let (kt, gt) = tabs(self, kx);
                 let co = zs.map(|z| self.coef[z % 4]);
+                let dep = 0x1111_1111_1111_1111u64 << kx;
                 for t in (0..256).step_by(16) {
                     let (pa, pb) = (self.ab.as_mut_ptr().add(base + kx * 512 + t), self.ab.as_mut_ptr().add(base + kx * 512 + 256 + t));
                     let (a0, b0) = (_mm512_loadu_ps(pa), _mm512_loadu_ps(pb));
@@ -628,7 +640,12 @@ impl Cls {
                         let v = _mm512_fmadd_ps(_mm512_set1_ps(c[1]), b0, v);
                         let v = _mm512_fmadd_ps(_mm512_set1_ps(c[2]), a1, v);
                         let v = _mm512_fmadd_ps(_mm512_set1_ps(c[3]), b1, v);
-                        _mm512_storeu_ps(self.cbuf.as_mut_ptr().add((r * 4 + kx) * 256 + t), v);
+                        if BITS {
+                            let s = _mm512_add_ps(v, _mm512_loadu_ps(rest.as_ptr().add(r * 512 + kx * 128 + (t & 127))));
+                            bits[r][t / 16] |= _pdep_u64(_mm512_cmp_ps_mask::<_CMP_LT_OQ>(s, lim) as u64, dep);
+                        } else {
+                            _mm512_storeu_ps(self.cbuf.as_mut_ptr().add((r * 4 + kx) * 256 + t), v);
+                        }
                     }
                     _mm512_storeu_ps(pa, a1);
                     _mm512_storeu_ps(pb, b1);
@@ -639,9 +656,11 @@ impl Cls {
     }
 
     /// Octave 1's (m = 2) period row of grid row `z` into `buf` (sample 2 j + k: class k at cell
-    /// j) as `band0` makes octave 0's: c0 A0 + c1 B0 + c2 A0' + c3 B0' from the sums of the row's
-    /// lattice row and the next, kept in two slots of `ab` (rows `ab_iz`) as z steps.
-    fn row_ab(&mut self, z: usize) {
+    /// j; with `CLS` by octave 0's x classes, sample 4 j + k at k 128 + j: octave 1's class k & 1
+    /// at cell 2 j + (k >> 1), its even and odd cells) as `band0` makes octave 0's: the sum of
+    /// c0 A0, c1 B0, c2 A0' and c3 B0' from the sums of the row's lattice row and the next, kept
+    /// in two slots of `ab` (rows `ab_iz`) as z steps.
+    fn row_ab<const CLS: bool>(&mut self, z: usize) {
         let iz = ((z as f64 * self.zm + self.zo).floor() as i64 & 255) as i32;
         let next = (iz + 1) & 255;
         let fill = |s: &mut Self, slot: usize, row: i32| {
@@ -685,10 +704,59 @@ impl Cls {
                 _mm512_fmadd_ps(cv[3], _mm512_loadu_ps(p1.add(kx * 512 + 256 + t)), v)
             };
             let out = self.buf.as_mut_ptr();
+            if CLS {
+                let (ev, od) = (_mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+                for kx in 0..2 {
+                    for t in (0..256).step_by(32) {
+                        let (a, b) = (class(kx, t), class(kx, t + 16));
+                        _mm512_storeu_ps(out.add(kx * 128 + t / 2), _mm512_permutex2var_ps(a, ev, b));
+                        _mm512_storeu_ps(out.add((kx + 2) * 128 + t / 2), _mm512_permutex2var_ps(a, od, b));
+                    }
+                }
+                return;
+            }
             for t in (0..256).step_by(16) {
                 let (a, b) = (class(0, t), class(1, t));
                 _mm512_storeu_ps(out.add(2 * t), _mm512_permutex2var_ps(a, i2.0, b));
                 _mm512_storeu_ps(out.add(2 * t + 16), _mm512_permutex2var_ps(a, i2.1, b));
+            }
+        }
+    }
+}
+
+/// `src` (whole steps of 64 samples) by octave 0's x classes into `dst`: sample 4 j + k to
+/// `dst[k n / 4 + j]` (the octave tiles of the first torus's main pass, `restc_row`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn deint4(src: &[f32], dst: &mut [f32]) {
+    let n = src.len();
+    assert!(n.is_multiple_of(64) && dst.len() == n);
+    // SAFETY: the lengths above
+    unsafe {
+        let (ev, od) = (_mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+        for c in (0..n).step_by(64) {
+            let [v0, v1, v2, v3] = [0, 1, 2, 3].map(|i| _mm512_loadu_ps(src.as_ptr().add(c + 16 * i)));
+            let (e01, o01, e23, o23) = (_mm512_permutex2var_ps(v0, ev, v1), _mm512_permutex2var_ps(v0, od, v1), _mm512_permutex2var_ps(v2, ev, v3), _mm512_permutex2var_ps(v2, od, v3));
+            let (q, j, p) = (n / 4, c / 4, dst.as_mut_ptr());
+            _mm512_storeu_ps(p.add(j), _mm512_permutex2var_ps(e01, ev, e23));
+            _mm512_storeu_ps(p.add(q + j), _mm512_permutex2var_ps(o01, ev, o23));
+            _mm512_storeu_ps(p.add(2 * q + j), _mm512_permutex2var_ps(e01, od, e23));
+            _mm512_storeu_ps(p.add(3 * q + j), _mm512_permutex2var_ps(o01, od, o23));
+        }
+    }
+}
+
+/// `rest_row` by octave 0's x classes: octave 1's row (`row_ab::<true>`) plus octaves 2 and 3's
+/// tile rows (`deint4`: 4 classes of 64 and 32 cells) into `rest` (4 classes of 128 cells, the
+/// samples' period 512), the same sums in the same order.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn restc_row(o1: &[f32], t2: &[f32], t3: &[f32], rest: &mut [f32]) {
+    assert!(o1.len() == 512 && t2.len() == 256 && t3.len() == 128 && rest.len() == 512);
+    // SAFETY: the lengths above; every index below is masked into its class
+    unsafe {
+        for k in 0..4 {
+            for j in (0..128).step_by(16) {
+                let v = _mm512_add_ps(_mm512_loadu_ps(o1.as_ptr().add(k * 128 + j)), _mm512_add_ps(_mm512_loadu_ps(t2.as_ptr().add(k * 64 + (j & 63))), _mm512_loadu_ps(t3.as_ptr().add(k * 32 + (j & 31)))));
+                _mm512_storeu_ps(rest.as_mut_ptr().add(k * 128 + j), v);
             }
         }
     }
@@ -1106,14 +1174,20 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
         }
         let t1 = tick();
         prof[0] += t1 - t0;
-        // octaves 2 and 3 repeat every 256 and 128 rows: their period tiles
+        // octaves 2 and 3 repeat every 256 and 128 rows: their period tiles (by octave 0's x
+        // classes for a pass that keeps only the basins' areas: `restc_row`)
+        let bits_only = basins && !store && !minima;
         tiles[1].resize(256 * 256, 0.0);
         tiles[2].resize(128 * 128, 0.0);
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
         for (k, rows) in [(2, 256), (3, 128)] {
             for z in 0..rows {
                 cls[k].row(z);
-                tiles[k - 1][z * rows..][..rows].copy_from_slice(&cls[k].buf);
+                if bits_only {
+                    deint4(&cls[k].buf, &mut tiles[k - 1][z * rows..][..rows]);
+                } else {
+                    tiles[k - 1][z * rows..][..rows].copy_from_slice(&cls[k].buf);
+                }
             }
         }
         prof[1] += tick() - t1;
@@ -1126,22 +1200,42 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
             let r0 = (0..4).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
             strip.resize(8 * n, 0.0);
             o1b.resize(4 * 512, 0.0);
+            let mut wb = [[0u64; 16]; 4];
             for b in 0..n / 8 {
                 let t2 = tick();
                 let za = r0 + 4 * b;
                 for r in 0..4 {
                     let z = (za + r) & (n - 1);
-                    cls[1].row_ab(z);
                     // half B's row z + 512 has the same octave 1, 2 and 3 rows
-                    rest_row(&cls[1].buf, &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut o1b[r * 512..][..512]);
+                    let (t2r, t3r) = (&tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128]);
+                    if bits_only {
+                        cls[1].row_ab::<true>(z);
+                        restc_row(&cls[1].buf, t2r, t3r, &mut o1b[r * 512..][..512]);
+                    } else {
+                        cls[1].row_ab::<false>(z);
+                        rest_row(&cls[1].buf, t2r, t3r, &mut o1b[r * 512..][..512]);
+                    }
                 }
                 prof[2] += tick() - t2;
                 // each row's basin pass right after the row is made: one row's buffer, in L1
                 for h in 0..2 {
                     let z0 = (za + h * 512) & (n - 1);
                     let zs = [0, 1, 2, 3].map(|r| (z0 + r) & (n - 1));
+                    let iz = (zz(z0).floor() as i64 & 255) as i32;
                     let t3 = tick();
-                    cls[0].band0((zz(z0).floor() as i64 & 255) as i32, zs, h);
+                    if bits_only {
+                        // the band's 4 rows as bits alone, then their runs
+                        cls[0].band0::<true>(iz, zs, h, o1b, below, &mut wb);
+                        let t5 = tick();
+                        prof[2] += t5 - t3;
+                        let runs = if h == 0 { &mut *runs } else { &mut *runs2 };
+                        for (r, rb) in wb.iter().enumerate() {
+                            ccl_row::<false>(&strip[..n], rb, zs[r], b == 0 && r == 0, runs, parent, lmin);
+                        }
+                        prof[4] += tick() - t5;
+                        continue;
+                    }
+                    cls[0].band0::<false>(iz, zs, h, &[], below, &mut wb);
                     prof[2] += tick() - t3;
                     for r in 0..4 {
                         let t4 = tick();
@@ -1941,6 +2035,16 @@ mod tests {
                 let worst = df.iter().zip(ds.iter()).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
                 assert!(worst <= 1, "seed {seed}, torus {}: stored values differ by {worst} steps", second as u8 + 1);
                 assert_eq!(a, b, "seed {seed}, torus {}: the largest basin", second as u8 + 1);
+                // a pass for the basins' areas alone (by x classes, `band0::<true>`) labels the
+                // same basins
+                let areas = |sc: &Scratch| {
+                    let mut v: Vec<u32> = if second { &sc.b2 } else { &sc.b1 }.iter().map(|b| b.area).collect();
+                    v.sort_unstable();
+                    v
+                };
+                let full = areas(&fast);
+                assert_eq!(torus::<9>(&mut fast, second, -0.6, false, true, false), a, "seed {seed}, torus {}: the areas pass's largest basin", second as u8 + 1);
+                assert_eq!(areas(&fast), full, "seed {seed}, torus {}: the areas pass's basins", second as u8 + 1);
             }
         }
     }

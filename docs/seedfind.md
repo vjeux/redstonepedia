@@ -140,7 +140,9 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
   After the filters, the class noise and the store below (Dec 3): 0.0021 s a world on an idle
   core; a shared 176-thread Zen 4 box scans ~105M worlds an hour, a 160-thread Zen 5 one ~170M
-  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s).
+  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 7:00, with the
+  filters set by the 7.3m+ islands and the first torus's main pass by x classes: 0.00097 s a
+  world on an idle core, 139,200 random worlds on a 174-thread box 2.18-2.25 s.
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -233,6 +235,14 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 - **The first torus without its runs' lowest cells**: only the 0.24% of worlds that reach their
   pairs need the first torus's basin minima, so its main pass skips them (`ccl_row::<false>`) and
   those worlds label it again: the basin pass 8% faster, 2% in all.
+- **The first torus's main pass by x classes** (`band0::<true>`, `row_ab::<true>`, `restc_row`,
+  `deint4`): a pass that keeps only the basins' areas needs no row values and no store, only the
+  below-bound bits, so octave 0's band sums get the other octaves' sum by x class (octave 1's
+  rows split into even and odd cells, the tiles taken apart once a torus) and are compared there,
+  each class's 16-bit masks put in sample order with `pdep`: no interleave, no row stores, no
+  band buffer. The same sums in the same order, so the same bits (a test labels both ways): the
+  noise 17% cheaper, 1.10x in all (139,200 random worlds on 174 threads 2.18-2.25 s against
+  2.42-2.47; an idle core 0.97 ms a world against 1.08).
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
   Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
   noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17
