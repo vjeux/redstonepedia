@@ -352,7 +352,7 @@ fn main() {
                 let l: Vec<String> = r.l1.iter().chain(&r.l2).map(|v| format!("{v:.3}")).chain(r.s1.iter().chain(&r.s2).map(|s| s.to_string())).collect();
                 writeln!(f, "{}\t{}\t{}\t{}\t{}", r.seed, r.random as u8, r.best, r.pairs, l.join("\t")).unwrap();
             }
-            lcurve_report(&rows, &areas, &levels, min_island);
+            lcurve_report(&rows, &areas, &levels, min_island, arg(&args, "--show", 8));
         }
         _ => eprintln!("usage: mushroom scan|world|island|lcurve (see the source's header)"),
     }
@@ -449,7 +449,7 @@ fn pct(v: &[f32], q: f64) -> f32 {
 /// would drop (none of the positives lost), by phi, by L1 alone (known before the second torus
 /// is computed) and by either. Per level, the same for the largest region's area below it
 /// (S1, S2: the positives' smallest as the cutoff), alone and with phi at the area nearest 6m.
-fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64) {
+fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64, show: usize) {
     let pos: Vec<&Row> = rows.iter().filter(|r| r.best >= min_island).collect();
     let rnd: Vec<&Row> = rows.iter().filter(|r| r.random).collect();
     let missed = rows.iter().filter(|r| !r.random && r.best < min_island).count();
@@ -514,7 +514,9 @@ fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64) {
     }
     let mut top: Vec<&&Row> = pos.iter().collect();
     top.sort_by_key(|r| std::cmp::Reverse(r.best));
-    for r in top.iter().take(8) {
-        println!("  {:.3}m seed {}: S1 {:?} S2 {:?} phi({}) {:.3}", r.best as f64 / 1e6, r.seed, r.s1, r.s2, areas[k6], phi6(r));
+    // the largest positives (--show N), each area's level sum
+    for r in top.iter().take(show) {
+        let phis: Vec<String> = areas.iter().enumerate().map(|(k, a)| format!("phi({a}) {:.3}", r.l1[k] + r.l2[k])).collect();
+        println!("  {:.3}m seed {}: S1 {:?} S2 {:?} {}", r.best as f64 / 1e6, r.seed, r.s1, r.s2, phis.join(" "));
     }
 }

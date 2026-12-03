@@ -195,7 +195,12 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   torus alone drops 90.6% of random worlds, it skips the second torus for 45% more worlds but
   still only breaks even, and storing the first torus through the caches makes it 9% slower);
   the test at 30 cells (7.9m blocks: -0.98 keeps all 7m+ worlds and passes 0.38% of random
-  ones, but its cap of -0.45 labels more cells: 2% faster, 12 fewer 6.5m+ worlds).
+  ones, but its cap of -0.45 labels more cells: 2% faster, 12 fewer 6.5m+ worlds); a second
+  sum at 30 cells after the 23-cell test (for the 0.7% of worlds it passes, its pairs ~17% of
+  the time): the 53 7m+ worlds of seeds 1-2B reach -0.981 at most and the record -1.005 (the
+  level at 30 cells hardly follows the island's size: 7.354m reaches -0.982), so -0.98 would cut
+  ~40% of the pairs' work with no margin and a safe -0.97 cuts 6% (`mushroom lcurve --areas
+  23,30 --show 60`).
 - **Tried and dropped (code):** sorting places by position before the window counts (slower:
   the sort costs more than the cache lines it saves); prefetching cut pairs 3% and window counts
   15% but the totals stayed within noise (kept); run masks for the basin pass (`bits & !(bits <<
