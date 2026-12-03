@@ -376,17 +376,33 @@ struct WorldRow {
 fn best_by_seed(files: &str, min: u64) -> std::collections::HashMap<i64, (u64, String)> {
     let mut best = std::collections::HashMap::<i64, (u64, String)>::new();
     for f in scan_files(files) {
-        for l in std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).lines() {
-            let mut c = l.split('\t');
-            if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let ranked = text.starts_with("rank\t");
+        for l in text.lines() {
+            if let Some((s, a, line)) = scan_line(l, ranked)
                 && a >= min
                 && best.get(&s).is_none_or(|b| b.0 < a)
             {
-                best.insert(s, (a, l.to_string()));
+                best.insert(s, (a, line));
             }
         }
     }
     best
+}
+
+/// A scan file line's seed, largest-island area and the line in the scan files' format (seed
+/// area cells chunks x0 x1 z0 z1 lowest x z); `ranked`: a line of a ranked top list (`top
+/// --ranked 1`: rank, those columns to the lowest, "/tp x ~ z"), converted.
+fn scan_line(l: &str, ranked: bool) -> Option<(i64, u64, String)> {
+    let c: Vec<&str> = l.split('\t').collect();
+    let (seed, area) = if ranked { (c.get(1)?, c.get(2)?) } else { (c.first()?, c.get(1)?) };
+    let (s, a) = (seed.parse().ok()?, area.parse().ok()?);
+    if !ranked {
+        return Some((s, a, l.to_string()));
+    }
+    let tp: Vec<&str> = c.get(10)?.split(' ').collect();
+    let (x, z) = (tp.get(1)?, tp.get(3)?);
+    Some((s, a, format!("{}\t{x}\t{z}", c.get(1..10)?.join("\t"))))
 }
 
 /// The scan files named in `files` (comma-separated; a directory: its .tsv files, sorted).
@@ -410,9 +426,10 @@ fn scan_files(files: &str) -> Vec<std::path::PathBuf> {
 fn file_seeds(files: &str, min: u64) -> Vec<i64> {
     let (mut seeds, mut seen) = (Vec::new(), std::collections::HashSet::new());
     for f in scan_files(files) {
-        for l in std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).lines() {
-            let mut c = l.split('\t');
-            if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let ranked = text.starts_with("rank\t");
+        for l in text.lines() {
+            if let Some((s, a, _)) = scan_line(l, ranked)
                 && a >= min
                 && seen.insert(s)
             {

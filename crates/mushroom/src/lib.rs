@@ -72,15 +72,18 @@ pub struct Opts {
     /// 1,024-block count (0: all).
     pub prescore: usize,
     /// A world is skipped unless each torus has a basin of at least this many 512-block cells
-    /// (the first torus is tested before the second is computed).
+    /// (the first torus is tested before the second is computed). 11 since the record reached
+    /// 8.07m: every one of the 16 known worlds with a 7.5m+ island has 11 or more in both tori
+    /// (one 7.3m+ island of 32 has 10), and the first torus alone then drops 73.7% of random
+    /// worlds against 64.2%.
     pub region_min: u32,
     /// The two-torus test (0: off): a world is skipped unless the levels at which each torus's
     /// largest low region first reaches `phi_area` 512-block cells sum to at most `phi_max`, each
     /// at most `phi_cap` (`level_at`). Calibrated on the islands a record could be: with the
-    /// record at 7.89m, the 22 worlds of ~1.1B with a 7m+ island reach -1.052 at most (and each
-    /// torus -0.489; the 8 largest, 7.2m+, -1.069), so -1.05 and -0.47 keep all 22 and pass 0.7%
-    /// of random worlds against 1.6% at -1.03 (147 of the 160 worlds with a 6.5m+ island are
-    /// kept, 157 at -1.03; `mushroom lcurve --min-island`).
+    /// record at 8.07m, the worlds with a 7.3m+ island reach -1.069 at most and each torus
+    /// -0.506 (7.5m+: -1.090, -0.520), so -1.065 and -0.50 keep all 32 known 7.3m+ worlds and
+    /// pass 0.24% of random worlds against 0.67% at -1.05/-0.47 (`mushroom lcurve --min-island`;
+    /// at 7.89m the 7m+ worlds reached -1.052 and -0.489).
     pub phi_area: u32,
     pub phi_max: f32,
     pub phi_cap: f32,
@@ -108,10 +111,10 @@ impl Default for Opts {
             cap: 50_000_000,
             coarse: true,
             prescore: 4000,
-            region_min: 10,
+            region_min: 11,
             phi_area: 23,
-            phi_max: -1.05,
-            phi_cap: -0.47,
+            phi_max: -1.065,
+            phi_cap: -0.50,
             flood8: true,
         }
     }

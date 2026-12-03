@@ -173,6 +173,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   5.32; -1.06 loses a 7m+ world). It keeps 147 of the 160 worlds with a 6.5m+ island (157 at
   -1.03). The cap -0.47 labels fewer runs (the test 10% faster) and keeps the same worlds; -0.48
   loses a 6.5m+ one.
+- **Then by the 7.3m+ islands** (`region_min` = 11, `phi_max` = -1.065, `phi_cap` = -0.50),
+  once the record was 8.07m: the 32 known worlds with a 7.3m+ island (the top-1000 list and the
+  scan files of seeds 1 to 4.0B) reach -1.069 at most and each torus -0.506 (the 16 with a
+  7.5m+ island: -1.090, -0.520), and the 16 have basins of 11+ cells in both tori (one 7.3m+
+  world has 10). These keep all 16 7.5m+ worlds and 31 of the 32 7.3m+: 139,200 random worlds
+  on 174 threads 2.53-2.59 s against 3.16-3.37 (1.25x; -1.065 and -0.50 alone 1.09x, -1.08
+  1.13x but it loses a 7.3m+ world).
 - **The stored tori in fixed point** (i16, 8,192 steps a unit, 1.2e-4 apart): with every core
   busy the 4 MB f32 store of every torus slowed 12 times (memory bandwidth: 5 MB a world, most
   never read), and halving it sped up the parts reading memory too. 70,400 random worlds on 176
