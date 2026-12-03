@@ -99,6 +99,13 @@ pub struct Opts {
     pub phi_area2: u32,
     pub phi_max2: f32,
     pub phi_cap2: f32,
+    /// A pair needs one basin of at least this many cells below `basin_below` (0: every pair):
+    /// a pair of two small basins seldom lands a probe on a big island. Of the 122 known 7.3m+
+    /// worlds, the island of 18290789837 (7.689m) is found through no pair whose larger basin has
+    /// more than 5 cells, 940152864 (7.822m) 6, 14494097947 (8.040m) and 3257057270 (7.511m) 7:
+    /// 5 keeps them all, the 8m+ ones with 2 cells to spare, and pairs a third as much (an idle
+    /// core 0.284 ms a world against 0.303).
+    pub basin_min: u32,
     /// The coarse pre-test (0: off): a world is skipped unless its first torus, on the
     /// 1,024-block grid from octaves 0 and 1 alone, has a basin of `pre_area` cells below
     /// `pre_below` (`pretest`). Calibrated on the islands a record could be: the 80 known 7.3m+
@@ -158,6 +165,7 @@ impl Default for Opts {
             phi_area2: 36,
             phi_max2: -0.895,
             phi_cap2: -0.38,
+            basin_min: 5,
             pre_area: 8,
             pre_below: -0.45,
             pre_area2: 8,
@@ -1539,6 +1547,11 @@ pub struct Scratch {
     /// The second basins' places by axis (`realize8`)
     bvx: Vec<f64>,
     bvz: Vec<f64>,
+    /// The second basins of `Opts::basin_min` cells or more, and their places (for the first
+    /// basins smaller than that)
+    b2s_big: Vec<(f32, f32, f64, f64)>,
+    bvx_big: Vec<f64>,
+    bvz_big: Vec<f64>,
     /// The rough floods' field (`Coarse8`)
     coarse8: Coarse8,
     parent: Vec<u32>,
@@ -2553,7 +2566,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
-    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, coarse8, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
+    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, b2s_big, bvx_big, bvz_big, coarse8, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
     let t8 = tick();
     b2s.clear();
@@ -2563,14 +2576,29 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     bvx.extend(b2s.iter().map(|b| b.2));
     bvz.clear();
     bvz.extend(b2s.iter().map(|b| b.3));
+    // the second basins a small first one pairs with (`basin_min`: two small basins make no pair)
+    b2s_big.clear();
+    bvx_big.clear();
+    bvz_big.clear();
+    for (b, t) in b2.iter().zip(b2s.iter()) {
+        if b.area >= o.basin_min {
+            b2s_big.push(*t);
+            bvx_big.push(t.2);
+            bvz_big.push(t.3);
+        }
+    }
     keys.clear();
     pre.clear();
     let (mut pairs, mut rx, mut rz) = (0u64, [(0i64, 0f64); 8], [(0i64, 0f64); 8]);
     for a in b1.iter() {
         // the second basins deep enough for this one: a prefix
+        if b2s.partition_point(|b| b.0 < o.pair_below - a.m) == 0 {
+            break;
+        }
+        let (b2s, bvx, bvz) = if a.area >= o.basin_min { (&b2s[..], &bvx[..], &bvz[..]) } else { (&b2s_big[..], &bvx_big[..], &bvz_big[..]) };
         let cnt = b2s.partition_point(|b| b.0 < o.pair_below - a.m);
         if cnt == 0 {
-            break;
+            continue;
         }
         pairs += cnt as u64;
         let (kux, kuz, d1a) = (K * a.x as f64, K * a.z as f64, dq(d1[cell1(a.x, a.z)]));

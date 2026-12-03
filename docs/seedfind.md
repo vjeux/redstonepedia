@@ -429,6 +429,25 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   an idle core takes 0.307 ms a world against 0.318: every known 7.3m+ and 8m+ world the same; 1
   more of the 399 7m+ ones lost (18296776275, 7.087m) and 39 more of the 2,858 6.5m+ ones.
   `mushroom lcurve` now reports each torus's maximum (L1, L2).
+- **A third two-torus test, measured and not built** (Dec 3 11:32): of the 416 of 200,000 random
+  worlds past the tests at 23 and 36 cells, 11 cells at the 7.3m+ worst (-1.251; the 8m+ ones
+  -1.281 or below) would stop 18.8% (`lcurve --joint 23 --also 36:-0.895`), but in the scan, past
+  `region_min`, -1.246 stops 10.5% (437 of 278,400 random worlds past the filters against 488):
+  0.300 ms a world against 0.306, within the noise. 9 cells stops 7% for nothing; 30 cells stops
+  35.6% but leaves the 8.072m 2653270166 0.005 from the bound, 16 cells 0.011.
+- **Pairing only the larger basins, tried and dropped** (Dec 3 11:40): of the worlds past every
+  test, the pairs, window counts and floods take ~33 ms each. Pairing only basins of 2 or more
+  cells below -0.6 halves the pairs (0.015 ms a world against 0.026), but 6 of the 120 known
+  7.3m+ worlds lose their island (3 cells: 13, 4: 19): the pair that lands a probe on the island
+  often anchors on a basin of one cell.
+- **A pair needs one basin of 5 cells** (`basin_min`, Dec 3 11:46): a small basin still pairs
+  with the larger ones, so the island's pair keeps its one-cell anchor. Of the 122 known 7.3m+
+  worlds, 18290789837 (7.689m) needs pairs with a 5-cell basin, 940152864 (7.822m) 6,
+  14494097947 (8.040m) and 3257057270 (7.511m) 7: at 5 every 7.3m+ and 8m+ world keeps its
+  island (the 8m+ ones 2 cells from losing it, as in the pre-tests), 2 more of the 406 7m+ ones are
+  lost and 9 more of the 2,920 6.5m+ ones. The pairs drop to a third (0.009 ms a world against
+  0.025 at 6 cells); an idle core takes 0.284 ms a world against 0.303, 278,400 worlds on 174
+  threads 1.21 s against 1.29-1.35.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors
@@ -538,33 +557,33 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~12B worlds (seeds 1 to 10,200,000,000 and parts of 10.2B-17.2B, Dec
-2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
-`mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
-the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
+The largest islands after 17.2B worlds (seeds 1 to 17,200,000,000, Dec 2-3; every island of 6m+
+found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`: `mushroom top --files <scan
+files or directories> --ranked 1`). Every one of these agrees with the official server in 300
+of 300 sampled cells (`seedfind mushroom-check`):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
 | 9460184691 | **8,369,360** | 523,085 | /tp -2090450 ~ 27014878 |
 | 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
+| 15979543063 | 8,091,632 | 505,727 | /tp 19661074 ~ 17607058 |
+| 10707331616 | 8,078,720 | 504,920 | /tp 15263138 ~ 28770458 |
 | 2653270166 | 8,072,416 | 504,526 | /tp -3654070 ~ 19299090 |
+| 17032266663 | 8,050,928 | 503,183 | /tp 4956466 ~ 15894286 |
 | 14494097947 | 8,040,496 | 502,531 | /tp 21363758 ~ -22828326 |
 | 7863225061 | 8,038,896 | 502,431 | /tp -5146362 ~ 3742418 |
 | 7271024274 | 8,022,880 | 501,430 | /tp 19537318 ~ 5924930 |
+| 17446065996 | 7,982,816 | 498,926 | /tp 10813098 ~ -15861462 |
 | 5191938938 | 7,982,240 | 498,890 | /tp -3792010 ~ -29855306 |
+| 13160741577 | 7,971,808 | 498,238 | /tp 29167758 ~ -17241026 |
 | 2292276127 | 7,925,456 | 495,341 | /tp 15276254 ~ -19385474 |
-| 1172605063 | 7,902,240 | 493,890 | /tp 20436974 ~ 22116018 |
-| 5310255838 | 7,892,720 | 493,295 | /tp 12124994 ~ 13725046 |
-| 567365056 | 7,891,840 | 493,240 | /tp 20962042 ~ 20772722 |
-| 3238413384 | 7,874,384 | 492,149 | /tp -24251050 ~ 6388914 |
-| 1855667196 | 7,873,712 | 492,107 | /tp -21523202 ~ -27788462 |
-| 940152864 | 7,821,824 | 488,864 | /tp -28305994 ~ -1631858 |
+| 17081763090 | 7,906,016 | 494,126 | /tp -8783866 ~ -27139866 |
 
-7 islands of 8m+, 43 of 7.5m+, 289 of 7m+ and 1,000+ of 6.5m+. 88 islands have been checked on
+10 islands of 8m+, 57 of 7.5m+, 406 of 7m+ and 2,920 of 6.5m+. 105 islands have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
-designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 40 of the 43 7.5m+ ones (every 8m+
-one): every one agrees in every sampled cell.
+designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees in
+every sampled cell.
 
 ## Running a search
 

@@ -44,6 +44,7 @@ fn main() {
         phi_area2: arg(&args, "--phi-area2", d.phi_area2),
         phi_max2: arg(&args, "--phi-max2", d.phi_max2),
         phi_cap2: arg(&args, "--phi-cap2", d.phi_cap2),
+        basin_min: arg(&args, "--basin-min", d.basin_min),
         pre_area: arg(&args, "--pre-area", d.pre_area),
         pre_below: arg(&args, "--pre-below", d.pre_below),
         pre_area2: arg(&args, "--pre-area2", d.pre_area2),
@@ -576,7 +577,12 @@ fn main() {
                 let l: Vec<String> = r.l1.iter().chain(&r.l2).map(|v| format!("{v:.3}")).chain(r.s1.iter().chain(&r.s2).map(|s| s.to_string())).collect();
                 writeln!(f, "{}\t{}\t{}\t{}\t{}", r.seed, r.random as u8, r.best, r.pairs, l.join("\t")).unwrap();
             }
-            lcurve_report(&rows, &areas, &levels, min_island, arg(&args, "--show", 8), arg(&args, "--joint", 23));
+            // --also A:B,...: (area, bound) tests the joint report's worlds pass besides
+            let also: Vec<(u32, f32)> = arg(&args, "--also", String::new())
+                .split(',')
+                .filter_map(|s| s.split_once(':').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))))
+                .collect();
+            lcurve_report(&rows, &areas, &levels, min_island, arg(&args, "--show", 8), arg(&args, "--joint", 23), &also);
         }
         _ => eprintln!("usage: mushroom scan|world|island|lcurve (see the source's header)"),
     }
@@ -690,7 +696,7 @@ fn pct(v: &[f32], q: f64) -> f32 {
 /// would drop (none of the positives lost), by phi, by L1 alone (known before the second torus
 /// is computed) and by either. Per level, the same for the largest region's area below it
 /// (S1, S2: the positives' smallest as the cutoff), alone and with phi at the area nearest 6m.
-fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64, show: usize, joint: u32) {
+fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64, show: usize, joint: u32, also: &[(u32, f32)]) {
     let pos: Vec<&Row> = rows.iter().filter(|r| r.best >= min_island).collect();
     let rnd: Vec<&Row> = rows.iter().filter(|r| r.random).collect();
     let missed = rows.iter().filter(|r| !r.random && r.best < min_island).count();
@@ -733,15 +739,18 @@ fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64, s
     }
     let min_pairs = pos.iter().map(|r| r.pairs).min().unwrap();
     println!("basin pairs: positives from {min_pairs}; random worlds below that: {:.1}%", share(&|r| r.pairs < min_pairs));
-    // with the `joint` area's test at its positives' worst (as `Opts::phi_max`), each other area's:
-    // how many of the random worlds the first lets through the second stops too
+    // with the `joint` area's test at its positives' worst (as `Opts::phi_max`), and each `also`
+    // (area, bound) test (`--also 36:-0.895`: the tests the scan runs besides), each other
+    // area's: how many of the random worlds those let through it stops too
     let worst = |k: usize| pct(&pos.iter().map(|r| r.l1[k] + r.l2[k]).collect::<Vec<_>>(), 1.0);
     let k0 = areas.iter().position(|&a| a == joint).unwrap_or(0);
-    let pass0: Vec<&&Row> = rnd.iter().filter(|r| r.l1[k0] + r.l2[k0] <= worst(k0)).collect();
-    for (k, &a) in areas.iter().enumerate().filter(|&(k, _)| k != k0) {
+    let also_k: Vec<(usize, f32)> = also.iter().filter_map(|&(a, b)| areas.iter().position(|&x| x == a).map(|k| (k, b))).collect();
+    let pass0: Vec<&&Row> = rnd.iter().filter(|r| r.l1[k0] + r.l2[k0] <= worst(k0) && also_k.iter().all(|&(k, b)| r.l1[k] + r.l2[k] <= b)).collect();
+    let with: String = also.iter().map(|&(a, b)| format!(" and {a}'s <= {b:.3}")).collect();
+    for (k, &a) in areas.iter().enumerate().filter(|&(k, _)| k != k0 && !also_k.iter().any(|&(j, _)| j == k)) {
         let m = worst(k);
         let both = pass0.iter().filter(|r| r.l1[k] + r.l2[k] <= m).count();
-        println!("  area {} then {a}: {} random worlds pass area {}'s test (phi <= {:.3}), {both} pass both (area {a}'s phi <= {m:.3}): {:.1}% stopped by the second", areas[k0], pass0.len(), areas[k0], worst(k0), 100.0 * (1.0 - both as f64 / pass0.len().max(1) as f64));
+        println!("  area {} then {a}: {} random worlds pass area {}'s test (phi <= {:.3}{with}), {both} pass both (area {a}'s phi <= {m:.3}): {:.1}% stopped by the second", areas[k0], pass0.len(), areas[k0], worst(k0), 100.0 * (1.0 - both as f64 / pass0.len().max(1) as f64));
         // the second test's bound with a margin above the positives' worst
         let looser: Vec<String> = [0.01f32, 0.02, 0.03, 0.05]
             .iter()
