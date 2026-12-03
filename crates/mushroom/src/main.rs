@@ -324,6 +324,12 @@ fn main() {
             });
             let out = out.into_inner().unwrap();
             println!("{} positives (a {:.1}m+ island), {} of {rn} random worlds pass both pre-tests", best.len(), min_island as f64 / 1e6, kept.len());
+            // --joint: each area's bound (at its positives' worst) also among the random worlds the
+            // first area's bound lets through
+            let joint = arg(&args, "--joint", 0u8) == 1;
+            let worst_of = |j: usize| (0..seeds.len()).filter(|&k| seeds[k].1).map(|k| out[k][j].0 + out[k][j].1).fold(f32::MIN, f32::max);
+            let first_bound = worst_of(0) + arg(&args, "--margin", 0.005f32);
+            let through: Vec<usize> = (0..seeds.len()).filter(|&k| !seeds[k].1 && out[k][0].0 + out[k][0].1 <= first_bound).collect();
             for (j, &a) in areas.iter().enumerate() {
                 let sum = |k: usize| out[k][j].0 + out[k][j].1;
                 let pk: Vec<usize> = (0..seeds.len()).filter(|&k| seeds[k].1).collect();
@@ -331,6 +337,11 @@ fn main() {
                 let rk: Vec<usize> = (0..seeds.len()).filter(|&k| !seeds[k].1).collect();
                 let stopped = |m: f32| 100.0 * rk.iter().filter(|&&k| sum(k) > m).count() as f64 / rk.len().max(1) as f64;
                 println!("area {a:2}: positives' worst sum {worst:.3}; of the random worlds past the pre-tests a bound there stops {:.1}% (+0.01: {:.1}%, +0.02: {:.1}%, +0.05: {:.1}%)", stopped(worst), stopped(worst + 0.01), stopped(worst + 0.02), stopped(worst + 0.05));
+                if joint && j > 0 {
+                    let m = worst + arg(&args, "--margin", 0.005f32);
+                    let s = through.iter().filter(|&&k| sum(k) > m).count();
+                    println!("  of the {} random worlds area {}'s bound ({first_bound:.3}) lets through, this one's ({m:.3}) stops {s} ({:.1}%)", through.len(), areas[0], 100.0 * s as f64 / through.len().max(1) as f64);
+                }
                 let mut by_size = pk.clone();
                 by_size.sort_unstable_by_key(|&k| std::cmp::Reverse(best[&seeds[k].0].0));
                 let top: Vec<String> = by_size.iter().take(show).map(|&k| format!("{:.3}m {:.3}", best[&seeds[k].0].0 as f64 / 1e6, sum(k))).collect();

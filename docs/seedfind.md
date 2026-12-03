@@ -354,6 +354,17 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   0.034; the pairs' offsets and errors cast to integers unchecked (they are in range by
   construction): pairs 0.045 against 0.048. ~4% in all; every known world and 20,000 random ones
   the same.
+- **The pairs realize eight second basins at a time** (`RealTab::realize8`, AVX-512): each
+  basin's two bin slots (a bin holds at most two candidates in 98.2% of lanes; the others go to
+  `realize` itself) are tested in vectors exactly as `realize` tests them (a test, lane by lane),
+  the lanes taken in order so the probes come in the same order. The two `realize` calls were
+  58% of the pairs' time: pairs 0.032 ms a world against 0.045, ~3.5% in all; every known world
+  and 20,000 random ones the same.
+- **A second coarse two-torus test, measured and not built:** at 12 cells the 7.3m+ worlds'
+  worst sum is -0.822, and a bound there stops 29% of the worlds area 8's bound lets through
+  (area 16: 27%, 10: 20%, 4: 12%, 6: 3%; `mushroom coarse-phi --joint 1`). But no bound the
+  pre-tests give caps either torus's 12-cell level, so its exact cut labels most of the field,
+  and the 8.258m record sits at -0.863: ~5% for one more calibrated bound.
 - **Tried and dropped (Dec 3 9:55-10:00):** a deeper `pair_below` (-1.8 loses 29 of the 80
   7.3m+ worlds) or `center_below` (-1.45 loses 13); octave 0 alone as a pre-test before the
   pre-tests (at its 7.3m+ worlds' minimum, 8 cells below -0.40, it stops 68% but costs 0.076 ms a

@@ -1520,6 +1520,9 @@ pub struct Scratch {
     cd: Vec<i16>,
     /// The pre-tests' labels' areas (`ccl_area_row`)
     parea: Vec<u32>,
+    /// The second basins' places by axis (`realize8`)
+    bvx: Vec<f64>,
+    bvz: Vec<f64>,
     parent: Vec<u32>,
     lmin: Vec<(f32, u32, u32)>,
     lc: LCurve,
@@ -2235,12 +2238,12 @@ fn window<const L: u32>(d1: &[i16], d2: &[i16], cx: i64, cz: i64, wx: i64, wz: i
 pub struct RealTab {
     tol: f64,
     dm: [f64; 117],
-    bins: [[u8; 6]; 1024],
+    bins: [[u8; 8]; 1024],
 }
 
 impl RealTab {
     pub fn new(tol: f64) -> RealTab {
-        let mut t = RealTab { tol, dm: [0.0; 117], bins: [[u8::MAX; 6]; 1024] };
+        let mut t = RealTab { tol, dm: [0.0; 117], bins: [[u8::MAX; 8]; 1024] };
         for i in 0..117 {
             t.dm[i] = ((K - 1.0) * PF * (i as i64 - 58) as f64).rem_euclid(PF);
         }
@@ -2279,6 +2282,35 @@ impl RealTab {
             }
         }
         n
+    }
+
+    /// `realize` for 8 offsets at once (AVX-512): each lane's first two bin slots tested as
+    /// `realize` tests them, in slot order (X, error and whether it realizes, per slot); `more`:
+    /// the lanes whose bin holds a third candidate, for `realize` itself.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    fn realize8(&self, u: i64, a: __m512d) -> ([__m512i; 2], [__m512d; 2], [__mmask8; 2], __mmask8) {
+        // SAFETY: AVX-512 F and DQ are enabled; the bin gather reads bins[bin] (bin < 1024, 8
+        // bytes a bin), the dm gathers dm[i] only in the lanes whose slot holds one (i < 117)
+        unsafe {
+            let ff = _mm512_set1_epi64(0xFF);
+            let bin = _mm512_and_si512(_mm512_srli_epi64::<9>(_mm512_cvttpd_epi64(a)), _mm512_set1_epi64(1023));
+            let c = _mm512_i64gather_epi64::<8>(bin, self.bins.as_ptr() as *const i64);
+            let (pf, tol, border) = (_mm512_set1_pd(PF), _mm512_set1_pd(self.tol), _mm512_set1_epi64(BORDER));
+            let (mut xs, mut es, mut oks) = ([_mm512_setzero_si512(); 2], [_mm512_setzero_pd(); 2], [0; 2]);
+            for s in 0..2 {
+                let i = _mm512_and_si512(if s == 0 { c } else { _mm512_srli_epi64::<8>(c) }, ff);
+                let valid = _mm512_cmpneq_epi64_mask(i, ff);
+                let e = _mm512_sub_pd(a, _mm512_mask_i64gather_pd::<8>(_mm512_setzero_pd(), valid, i, self.dm.as_ptr()));
+                let (gt, le) = (_mm512_cmp_pd_mask::<_CMP_GT_OQ>(e, _mm512_set1_pd(PF / 2.0)), _mm512_cmp_pd_mask::<_CMP_LE_OQ>(e, _mm512_set1_pd(-PF / 2.0)));
+                let e = _mm512_mask_add_pd(_mm512_mask_sub_pd(e, gt, e, pf), le, e, pf);
+                // X = u + (i - 58) P, P = 2^19
+                let x = _mm512_add_epi64(_mm512_set1_epi64(u), _mm512_slli_epi64::<19>(_mm512_sub_epi64(i, _mm512_set1_epi64(58))));
+                let near = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(_mm512_abs_pd(e), tol);
+                (xs[s], es[s], oks[s]) = (x, e, valid & near & _mm512_cmple_epi64_mask(_mm512_abs_epi64(x), border));
+            }
+            let more = _mm512_cmpneq_epi64_mask(_mm512_and_si512(_mm512_srli_epi64::<16>(c), ff), ff);
+            (xs, es, oks, more)
+        }
     }
 }
 
@@ -2407,11 +2439,16 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
-    let Scratch { d1, d2, b1, b2, b2s, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
+    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
     let t8 = tick();
     b2s.clear();
     b2s.extend(b2.iter().map(|b| (b.m, dq(d2[(((b.z + DS / 2) >> LDS) as usize & (DN - 1)) << LDN | (((b.x + DS / 2) >> LDS) as usize & (DN - 1))]), b.x as f64, b.z as f64)));
+    // their places by axis too, for `realize8`
+    bvx.clear();
+    bvx.extend(b2s.iter().map(|b| b.2));
+    bvz.clear();
+    bvz.extend(b2s.iter().map(|b| b.3));
     keys.clear();
     pre.clear();
     let (mut pairs, mut rx, mut rz) = (0u64, [(0i64, 0f64); 8], [(0i64, 0f64); 8]);
@@ -2425,15 +2462,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         let (kux, kuz, d1a) = (K * a.x as f64, K * a.z as f64, dq(d1[cell1(a.x, a.z)]));
         // the realized places first, their probes' cells asked for, then the probes read
         probes.clear();
-        for &(_, d2b, vx, vz) in &b2s[..cnt] {
-            let nx = tab.realize(a.x, offset(vx, kux), &mut rx);
-            if nx == 0 {
-                continue;
-            }
-            let nz = tab.realize(a.z, offset(vz, kuz), &mut rz);
-            for &(z, ez) in &rz[..nz] {
-                for &(x, ex) in &rx[..nx] {
-                    // probes: the first basin's place, the second's, their midpoint
+        // a pair's probes: the first basin's place, the second's, their midpoint
+        let emit = |rx: &[(i64, f64)], rz: &[(i64, f64)], d2b: f32, probes: &mut Vec<Probe>| {
+            for &(z, ez) in rz {
+                for &(x, ex) in rx {
                     // SAFETY: the errors are below `tol` (`realize`): finite and small
                     let t = |v: f64| unsafe { v.to_int_unchecked::<i64>() };
                     let (cx, cz) = (x + t(ex * HALF_INV_K), z + t(ez * HALF_INV_K));
@@ -2444,6 +2476,71 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
                     prefetch(d2, i[3]);
                     probes.push(Probe { cx, cz, ex, ez, d2b, i });
                 }
+            }
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")))]
+        for &(_, d2b, vx, vz) in &b2s[..cnt] {
+            let nx = tab.realize(a.x, offset(vx, kux), &mut rx);
+            if nx == 0 {
+                continue;
+            }
+            let nz = tab.realize(a.z, offset(vz, kuz), &mut rz);
+            emit(&rx[..nx], &rz[..nz], d2b, probes);
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+        {
+            // eight second basins at a time (`RealTab::realize8`), in order; a lane whose bin holds
+            // a third candidate goes to `realize` itself
+            // SAFETY (all three blocks): AVX-512 is enabled; the masked loads read bvx and bvz at
+            // k..cnt only, the stores fill the local arrays
+            let off8 = |v: __m512d, ku: f64| unsafe {
+                let a = _mm512_sub_pd(v, _mm512_set1_pd(ku));
+                _mm512_sub_pd(a, _mm512_mul_pd(_mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(_mm512_mul_pd(a, _mm512_set1_pd(1.0 / PF))), _mm512_set1_pd(PF)))
+            };
+            let mut k = 0;
+            while k < cnt {
+                let m: __mmask8 = if cnt - k >= 8 { 0xFF } else { (1u8 << (cnt - k)) - 1 };
+                let (xs, es, okx, morex) = tab.realize8(a.x, off8(unsafe { _mm512_maskz_loadu_pd(m, bvx.as_ptr().add(k)) }, kux));
+                let mx = (okx[0] | okx[1] | morex) & m;
+                if mx != 0 {
+                    let (zs, ezs, okz, morez) = tab.realize8(a.z, off8(unsafe { _mm512_maskz_loadu_pd(m, bvz.as_ptr().add(k)) }, kuz));
+                    let mut lanes = mx & (okz[0] | okz[1] | morez);
+                    if lanes != 0 {
+                        let (mut xa, mut ea, mut za, mut eza) = ([[0i64; 8]; 2], [[0f64; 8]; 2], [[0i64; 8]; 2], [[0f64; 8]; 2]);
+                        for s in 0..2 {
+                            unsafe {
+                                _mm512_storeu_si512(xa[s].as_mut_ptr() as *mut _, xs[s]);
+                                _mm512_storeu_pd(ea[s].as_mut_ptr(), es[s]);
+                                _mm512_storeu_si512(za[s].as_mut_ptr() as *mut _, zs[s]);
+                                _mm512_storeu_pd(eza[s].as_mut_ptr(), ezs[s]);
+                            }
+                        }
+                        while lanes != 0 {
+                            let l = lanes.trailing_zeros() as usize;
+                            lanes &= lanes - 1;
+                            let (_, d2b, vx, vz) = b2s[k + l];
+                            let (nx, nz) = if (morex | morez) >> l & 1 != 0 {
+                                let nx = tab.realize(a.x, offset(vx, kux), &mut rx);
+                                (nx, if nx > 0 { tab.realize(a.z, offset(vz, kuz), &mut rz) } else { 0 })
+                            } else {
+                                let (mut nx, mut nz) = (0, 0);
+                                for s in 0..2 {
+                                    if okx[s] >> l & 1 != 0 {
+                                        rx[nx] = (xa[s][l], ea[s][l]);
+                                        nx += 1;
+                                    }
+                                    if okz[s] >> l & 1 != 0 {
+                                        rz[nz] = (za[s][l], eza[s][l]);
+                                        nz += 1;
+                                    }
+                                }
+                                (nx, nz)
+                            };
+                            emit(&rx[..nx], &rz[..nz], d2b, probes);
+                        }
+                    }
+                }
+                k += 8;
             }
         }
         for p in probes.iter() {
@@ -3042,6 +3139,43 @@ mod tests {
                 sc.world.seed(seed);
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    fn realize8_holds_realize() {
+        // every lane's realizations as `realize` makes them (or the lane marked for it)
+        let tab = RealTab::new(2000.0);
+        let (mut state, mut more) = (12345u64, 0);
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        for _ in 0..20_000 {
+            let u = (next() % P as u64) as i64;
+            let a: [f64; 8] = std::array::from_fn(|_| (next() % (1 << 30)) as f64 / (1 << 30) as f64 * PF);
+            // SAFETY: AVX-512 is enabled; the stores fill local arrays
+            let (xs, es, oks, m) = tab.realize8(u, unsafe { _mm512_loadu_pd(a.as_ptr()) });
+            let (mut xa, mut ea) = ([[0i64; 8]; 2], [[0f64; 8]; 2]);
+            for s in 0..2 {
+                unsafe {
+                    _mm512_storeu_si512(xa[s].as_mut_ptr() as *mut _, xs[s]);
+                    _mm512_storeu_pd(ea[s].as_mut_ptr(), es[s]);
+                }
+            }
+            for (l, &al) in a.iter().enumerate() {
+                if m >> l & 1 != 0 {
+                    more += 1;
+                    continue;
+                }
+                let mut out = [(0i64, 0f64); 8];
+                let n = tab.realize(u, al, &mut out);
+                let lanes: Vec<(i64, f64)> = (0..2).filter(|&s| oks[s] >> l & 1 != 0).map(|s| (xa[s][l], ea[s][l])).collect();
+                assert_eq!(lanes, out[..n].to_vec(), "u {u}, a {al}");
+            }
+        }
+        // (1.8% of lanes: bins with three candidates sit where two copies' windows meet a third's)
+        assert!(more < 20_000 * 8 / 20, "{more} lanes with a third candidate");
     }
 
     #[test]
