@@ -145,7 +145,11 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   early stops, both tori's coarse pre-tests and lazy seeding: 0.000375 s a world on an idle core,
   139,200 random worlds on a 174-thread box 0.88-0.90 s. By 9:30, with the coarse two-torus
   test: 0.000342 s, 0.75-0.80 s. By 9:50, the first torus's pre-test at the 7.3m+ islands'
-  minimum: 0.000327 s, 0.72-0.78 s.
+  minimum: 0.000327 s, 0.72-0.78 s. By 10:30, with `level_at` and the pre-tests dropping isolated
+  cells, `realize8` and `Coarse8`: 0.000294 s, 0.65 s. Margins for the islands a record could be
+  (coarse test at 7 cells, `region_min` 10, `keep` 150; Dec 3 10:46-11:00) cost it back:
+  0.000320 s, 0.71 s. By 11:46, with the second two-torus test at 36 cells and `basin_min` 5:
+  0.000283 s, 0.65 s (~770M worlds an hour on a 174-thread box).
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -557,14 +561,16 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after 17.2B worlds (seeds 1 to 17,200,000,000, Dec 2-3; every island of 6m+
-found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`: `mushroom top --files <scan
-files or directories> --ranked 1`). Every one of these agrees with the official server in 300
-of 300 sampled cells (`seedfind mushroom-check`):
+The largest islands after ~20B worlds (seeds 1 to 18,200,000,000 and 19.2B to 20.2B, parts of
+the rest to 24.2B; Dec 2-3; every island of 6m+ found, one per seed, in
+`designs/seedfind/mushroom-top1000.tsv`: `mushroom top --files <scan files or directories>
+--ranked 1`). Every one of these agrees with the official server in 300 of 300 sampled cells
+(`seedfind mushroom-check`):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
-| 9460184691 | **8,369,360** | 523,085 | /tp -2090450 ~ 27014878 |
+| 19751426931 | **8,735,344** | 545,959 | /tp -24386614 ~ -24882210 |
+| 9460184691 | 8,369,360 | 523,085 | /tp -2090450 ~ 27014878 |
 | 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
 | 15979543063 | 8,091,632 | 505,727 | /tp 19661074 ~ 17607058 |
@@ -578,12 +584,14 @@ of 300 sampled cells (`seedfind mushroom-check`):
 | 5191938938 | 7,982,240 | 498,890 | /tp -3792010 ~ -29855306 |
 | 13160741577 | 7,971,808 | 498,238 | /tp 29167758 ~ -17241026 |
 | 2292276127 | 7,925,456 | 495,341 | /tp 15276254 ~ -19385474 |
-| 17081763090 | 7,906,016 | 494,126 | /tp -8783866 ~ -27139866 |
 
-10 islands of 8m+, 57 of 7.5m+, 406 of 7m+ and 2,920 of 6.5m+. 105 islands have been checked on
+11 islands of 8m+, 66 of 7.5m+, 463 of 7m+ and 3,299 of 6.5m+. 111 islands have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
 designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees in
-every sampled cell.
+every sampled cell. The record sits well inside every filter: 12 and 13 cells below -0.45 in the
+pre-tests (8), a coarse sum of -1.107 at 7 cells (-0.979), 13 and 26 cells below -0.6
+(`region_min` 10), -1.173 and -1.034 at 23 and 36 cells (-1.065, -0.895), found with pairs of a
+20-cell basin (`basin_min` 5).
 
 ## Running a search
 
