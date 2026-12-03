@@ -171,9 +171,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   corners' terms, each a 16-entry table (weights and offsets folded in) read by the corner's
   gradient hash: one `vpermps` reads it for 16 samples, and `vpermi2b` hashes 64 cells' corners
   at once. Octaves 2 and 3 repeat every 256 and 128 rows: their period tiles (320 KB) are
-  computed once a torus. The values match the strip pass to 1e-5 (a test): the noise 6.1 ms a
-  world against 2.5, 0.0067 s a world on an idle core against 0.0104, 1.36 times the worlds an
-  hour with every core busy.
+  computed once a torus. Octave 0's 4 rows of a lattice row share their hashes and table reads:
+  per x class and 16 cells the sums A0, B0, A1, B1 of the corners' constant and fz terms, then a
+  row is c0 A0 + c1 B0 + c2 A1 + c3 B1. Octave 1 repeats every 512 rows, so the torus is scanned
+  as its two halves side by side (each its own basin pass, joined at the end) and each octave 1
+  row serves both. The values match the strip pass to 1e-5 (a test): the noise 1.05 ms a world
+  against 6.1, 0.0053 s a world on an idle core against 0.0104, 1.5 times the worlds an hour
+  with every core busy.
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
   smaller island; 6+ cells keep 16 of 22); screening the first torus on a 1,024- or 2,048-block
   grid first (kept every positive only where it stopped 12-15% of worlds, against 64% for the

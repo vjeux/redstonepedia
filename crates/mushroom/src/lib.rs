@@ -378,11 +378,17 @@ struct Cls {
     h: Vec<u32>,
     /// the period row (m cells samples)
     buf: Vec<f32>,
+    /// octave 0 (m = 4), per x class and corner: the (constant, fz) terms' tables, per z class
+    /// the row's coefficients of A0, B0, A1, B1 (`band0`), and a band's 4 rows by x class
+    ktab: Vec<[f32; 16]>,
+    gtab: Vec<[f32; 16]>,
+    coef: [[f32; 4]; 4],
+    cbuf: Vec<f32>,
 }
 
 impl Default for Cls {
     fn default() -> Self {
-        Cls { m: 1, cells: 256, zm: 1.0, zo: 0.0, p: vec![0; 256], q: vec![0; 4 * 320], carry: [0; 4], tab: Vec::new(), iz: i32::MIN, h: vec![0; 8 * 320], buf: Vec::new() }
+        Cls { m: 1, cells: 256, zm: 1.0, zo: 0.0, p: vec![0; 256], q: vec![0; 4 * 320], carry: [0; 4], tab: Vec::new(), iz: i32::MIN, h: vec![0; 8 * 320], buf: Vec::new(), ktab: Vec::new(), gtab: Vec::new(), coef: [[0.0; 4]; 4], cbuf: vec![0.0; 16 * 256] }
     }
 }
 
@@ -423,6 +429,25 @@ impl Cls {
                     let wt = w * (if dx == 0.0 { 1.0 - sx } else { sx }) * (if dy == 0.0 { 1.0 - sy } else { sy }) * (if dz == 0.0 { 1.0 - sz } else { sz });
                     self.tab.push(std::array::from_fn(|g| wt * (GRAD[g][0] * (fx - dx) + GRAD[g][1] * (fy - dy) + GRAD[g][2] * (fz - dz))));
                 }
+            }
+        }
+        // octave 0's factored tables: a sample is the sum over dz of wz (A_dz + B_dz fz), A_dz
+        // and B_dz the corners' constant and fz terms weighted in x and y
+        if m == 4 {
+            self.ktab.clear();
+            self.gtab.clear();
+            for &fx in &fx[..4] {
+                let sx = smooth(fx);
+                for corner in 0..8 {
+                    let (dx, dy, dz) = ((corner & 1) as f32, ((corner >> 1) & 1) as f32, (corner >> 2) as f32);
+                    let wt = w * (if dx == 0.0 { 1.0 - sx } else { sx }) * (if dy == 0.0 { 1.0 - sy } else { sy });
+                    self.ktab.push(std::array::from_fn(|g| wt * (GRAD[g][0] * (fx - dx) + GRAD[g][1] * (fy - dy) - GRAD[g][2] * dz)));
+                    self.gtab.push(std::array::from_fn(|g| wt * GRAD[g][2]));
+                }
+            }
+            for (k, &fz) in fz.iter().enumerate() {
+                let sz = smooth(fz);
+                self.coef[k] = [1.0 - sz, (1.0 - sz) * fz, sz, sz * fz];
             }
         }
         self.buf.resize(m * self.cells, 0.0);
@@ -506,20 +531,67 @@ impl Cls {
     }
 }
 
-/// Grid row `z` of a 512-block torus (1,024 samples) from its octaves 0 and 1's classes and
-/// octaves 2 and 3's period tiles (`t2`: 256 rows of 256, `t3`: 128 of 128).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-fn cls_row(cls: &mut [Cls], t2: &[f32], t3: &[f32], z: usize, row: &mut [f32]) {
-    cls[0].row(z);
-    cls[1].row(z);
-    let (b0, b1, b2, b3) = (&cls[0].buf, &cls[1].buf, &t2[(z & 255) * 256..][..256], &t3[(z & 127) * 128..][..128]);
-    assert!(row.len() == 1024 && b0.len() == 1024 && b1.len() == 512);
+impl Cls {
+    /// Octave 0's 4 grid rows `zs` of lattice row `iz` into `cbuf` (row r, x class k: 256 cells
+    /// at (4 r + k) 256): per x class and 16 cells the sums A0, B0, A1, B1 of the corners'
+    /// constant and fz terms, read once for the 4 rows, then a row's c0 A0 + c1 B0 + c2 A1 + c3 B1.
+    fn band0(&mut self, iz: i32, zs: [usize; 4]) {
+        if iz != self.iz {
+            self.hash_row(iz);
+        }
+        // SAFETY: t + carry + 16 <= 257 <= 320 per corner; cbuf holds 16 rows of 256
+        unsafe {
+            for kx in 0..4 {
+                let kt: [__m512; 8] = std::array::from_fn(|c| _mm512_loadu_ps(self.ktab[kx * 8 + c].as_ptr()));
+                let gt: [__m512; 8] = std::array::from_fn(|c| _mm512_loadu_ps(self.gtab[kx * 8 + c].as_ptr()));
+                let co = zs.map(|z| self.coef[z % 4]);
+                for t in (0..256).step_by(16) {
+                    let h = self.h.as_ptr().add(t + self.carry[kx]);
+                    let hv: [__m512i; 8] = std::array::from_fn(|c| _mm512_loadu_si512(h.add(c * 320) as *const _));
+                    let sum = |tab: &[__m512; 8], lo: usize| {
+                        let p = |c: usize| _mm512_permutexvar_ps(hv[c], tab[c]);
+                        _mm512_add_ps(_mm512_add_ps(p(lo), p(lo + 1)), _mm512_add_ps(p(lo + 2), p(lo + 3)))
+                    };
+                    let (a0, b0, a1, b1) = (sum(&kt, 0), sum(&gt, 0), sum(&kt, 4), sum(&gt, 4));
+                    for (r, c) in co.iter().enumerate() {
+                        let v = _mm512_mul_ps(_mm512_set1_ps(c[0]), a0);
+                        let v = _mm512_fmadd_ps(_mm512_set1_ps(c[1]), b0, v);
+                        let v = _mm512_fmadd_ps(_mm512_set1_ps(c[2]), a1, v);
+                        let v = _mm512_fmadd_ps(_mm512_set1_ps(c[3]), b1, v);
+                        _mm512_storeu_ps(self.cbuf.as_mut_ptr().add((r * 4 + kx) * 256 + t), v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Row r of octave 0's band (`cbuf`, its x classes interleaved: sample 4 j + k is class k at
+/// cell j) plus octave 1's period row (512) and octaves 2 and 3's tile rows (256, 128).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn band_row(cbuf: &[f32], r: usize, o1: &[f32], t2: &[f32], t3: &[f32], row: &mut [f32]) {
+    assert!(cbuf.len() >= 16 * 256 && o1.len() == 512 && t2.len() == 256 && t3.len() == 128 && row.len() == 1024);
     // SAFETY: the lengths above; every index below is masked into its row
     unsafe {
-        for x in (0..1024).step_by(16) {
-            let v0 = _mm512_add_ps(_mm512_loadu_ps(b0.as_ptr().add(x)), _mm512_loadu_ps(b1.as_ptr().add(x & 511)));
-            let v1 = _mm512_add_ps(_mm512_loadu_ps(b2.as_ptr().add(x & 255)), _mm512_loadu_ps(b3.as_ptr().add(x & 127)));
-            _mm512_storeu_ps(row.as_mut_ptr().add(x), _mm512_add_ps(v0, v1));
+        let i2 = (_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
+        let i4 = (_mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11), _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15));
+        let c = cbuf.as_ptr().add(r * 4 * 256);
+        for t in (0..256).step_by(16) {
+            let [a, b, cc, d] = [0, 1, 2, 3].map(|k| _mm512_loadu_ps(c.add(k * 256 + t)));
+            let (ab0, ab1) = (_mm512_castps_pd(_mm512_permutex2var_ps(a, i2.0, b)), _mm512_castps_pd(_mm512_permutex2var_ps(a, i2.1, b)));
+            let (cd0, cd1) = (_mm512_castps_pd(_mm512_permutex2var_ps(cc, i2.0, d)), _mm512_castps_pd(_mm512_permutex2var_ps(cc, i2.1, d)));
+            let v = [
+                _mm512_permutex2var_pd(ab0, i4.0, cd0),
+                _mm512_permutex2var_pd(ab0, i4.1, cd0),
+                _mm512_permutex2var_pd(ab1, i4.0, cd1),
+                _mm512_permutex2var_pd(ab1, i4.1, cd1),
+            ];
+            for (j, v) in v.into_iter().enumerate() {
+                let x = 4 * t + 16 * j;
+                let rest = _mm512_add_ps(_mm512_loadu_ps(o1.as_ptr().add(x & 511)), _mm512_add_ps(_mm512_loadu_ps(t2.as_ptr().add(x & 255)), _mm512_loadu_ps(t3.as_ptr().add(x & 127))));
+                _mm512_storeu_ps(row.as_mut_ptr().add(x), _mm512_add_ps(_mm512_castpd_ps(v), rest));
+            }
         }
     }
 }
@@ -624,6 +696,8 @@ pub struct Scratch {
     d1: Vec<f32>,
     d2: Vec<f32>,
     runs: [Vec<Run>; 3],
+    runs2: [Vec<Run>; 3],
+    o1b: Vec<f32>,
     parent: Vec<u32>,
     lmin: Vec<(f32, u32, u32)>,
     lc: LCurve,
@@ -698,7 +772,7 @@ fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<R
 /// returns the largest basin's area (cells of the grid). On the 512-block grid the octaves come
 /// by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise strip by strip.
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
-    let Scratch { world, octs, cls, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, prof, slow, .. } = sc;
+    let Scratch { world, octs, cls, abef, strip, tiles, d1, d2, runs, runs2, o1b, parent, lmin, b1, b2, prof, slow, .. } = sc;
     let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
     let (s, n) = (1i64 << LS, (P >> LS) as usize);
@@ -728,17 +802,47 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
             }
         }
         prof[1] += tick() - t1;
-        for z in 0..n {
-            let t2 = tick();
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-            cls_row(cls, &tiles[1], &tiles[2], z, &mut strip[..n]);
-            let t3 = tick();
-            prof[2] += t3 - t2;
-            d[z << LDN..][..DN].copy_from_slice(&strip[..n]);
-            let t4 = tick();
-            prof[3] += t4 - t3;
-            ccl_row(&strip[..n], z, below, z == 0, runs, parent, lmin);
-            prof[4] += tick() - t4;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+        {
+            // bands of octave 0's lattice rows (4 grid rows from r0), the two halves of the torus
+            // side by side: octave 1 repeats every 512 rows, so one of its period rows serves both
+            let (zm, zo) = (cls[0].zm, cls[0].zo);
+            let zz = |z: usize| z as f64 * zm + zo;
+            let r0 = (0..4).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
+            strip.resize(8 * n, 0.0);
+            o1b.resize(4 * 512, 0.0);
+            for b in 0..n / 8 {
+                let t2 = tick();
+                let za = r0 + 4 * b;
+                for r in 0..4 {
+                    cls[1].row((za + r) & (n - 1));
+                    o1b[r * 512..][..512].copy_from_slice(&cls[1].buf);
+                }
+                for h in 0..2 {
+                    let z0 = (za + h * 512) & (n - 1);
+                    let zs = [0, 1, 2, 3].map(|r| (z0 + r) & (n - 1));
+                    cls[0].band0((zz(z0).floor() as i64 & 255) as i32, zs);
+                    for (r, &z) in zs.iter().enumerate() {
+                        band_row(&cls[0].cbuf, r, &o1b[r * 512..][..512], &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut strip[(4 * h + r) * n..][..n]);
+                    }
+                }
+                prof[2] += tick() - t2;
+                for h in 0..2 {
+                    for r in 0..4 {
+                        let z = (za + h * 512 + r) & (n - 1);
+                        let row = &strip[(4 * h + r) * n..][..n];
+                        let t3 = tick();
+                        d[z << LDN..][..DN].copy_from_slice(row);
+                        let t4 = tick();
+                        prof[3] += t4 - t3;
+                        ccl_row(row, z, below, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
+                        prof[4] += tick() - t4;
+                    }
+                }
+            }
+            // the halves meet: rows r0 + 511 | r0 + 512 and r0 + 1023 | r0
+            join_rows(&runs2[2], &runs[0], parent, n as u32);
+            join_rows(&runs[2], &runs2[0], parent, n as u32);
         }
     } else {
         octs.resize_with(4, Oct::default);
@@ -780,10 +884,10 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                 prof[4] += tick() - t5;
             }
         }
+        let [prev, _, first] = runs;
+        join_rows(prev, first, parent, n as u32);
     }
-    let [prev, _, first] = runs;
     let t6 = tick();
-    join_rows(prev, first, parent, n as u32);
     for l in 0..parent.len() as u32 {
         let r = find(parent, l);
         if r != l {
