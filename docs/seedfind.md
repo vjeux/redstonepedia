@@ -197,6 +197,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   2.69). Rough estimates run 0.67 to 1.04 of the exact area; the one 6.643m island in 300 whose
   128-block flood split at a neck (4.456m) is the 6.5m+ world it loses (42 of 43; 13 of 13 at
   6.8m+, all four 7m+).
+- **8-connected rough floods, then 6M+ estimates** (`Opts::flood8`, `est_min` 6M): a diagonal
+  step bridges a neck narrower than a 128-block cell, so that 6.643m island reads 6.668m, and
+  every 6.5m+ island's estimate is 0.986 to 1.052 of its area: all 44 worlds of the finished
+  ranges with one are found (and all seven 7m+), at the same speed as 4-connected floods with
+  5M+ (70,400 random worlds on 176 threads: 3.25 s against 3.23; 6M+ measures every island
+  past 6.1m).
+- **Pair places below -1.35** (`center_below`, -1.4 before): seed 404107302's 6.579m island
+  sits off its basins' line, so the probes at each basin and their midpoint read above -1.4;
+  -1.35 keeps it for 1% more time (-1.3: 5%, and its extra places crowd out a 6m+ island).
 - **What it keeps.** Of 15 worlds with a 6m+ island, the 512-block scan keeps 14 (seed 3090744's
   6.24m is the one missed), as does the 128-block scan with pairs below -1.9 at 2.3 times the
   cost (below -1.8: all 15 at 3.5 times). Looser pairs on the 512-block grid do not help: the

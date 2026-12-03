@@ -40,6 +40,7 @@ fn main() {
         phi_area: arg(&args, "--phi-area", d.phi_area),
         phi_max: arg(&args, "--phi-max", d.phi_max),
         phi_cap: arg(&args, "--phi-cap", d.phi_cap),
+        flood8: arg(&args, "--flood8", d.flood8 as u8) != 0,
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {

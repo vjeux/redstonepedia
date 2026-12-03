@@ -18,8 +18,8 @@
 //!    blocks of the second basin: a table of D m mod P).
 //! 3. A place is kept when the field is below -1.35 at one of the basins or their midpoint, once
 //!    per 1,024-block cell, and scored by its 512-grid cells below the bound.
-//! 4. The 100 best are flooded on the 128-block grid; the 3 largest estimated at 5M+ blocks are
-//!    measured exactly (the game's own continentalness, bit for bit).
+//! 4. The 100 best are flooded on the 128-block grid (8-connected); the 3 largest estimated at
+//!    6M+ blocks are measured exactly (the game's own continentalness, bit for bit).
 //!
 //! Nothing is allocated per world once a thread's buffers have grown.
 
@@ -60,9 +60,9 @@ pub struct Opts {
     pub measure: usize,
     /// Islands are measured exactly when their rough flood says this many blocks or more: with
     /// every core busy, measuring those of 4-5M took a quarter of the time (35,200 random
-    /// worlds: 3.60 s against 2.69). Rough estimates run 0.67 to 1.04 of the exact area (one
-    /// 6.643m island in 300 of 6m+ said 4.456m, the next lowest 0.74), so a record past 7.34m
-    /// would need the worst estimate seen to go unmeasured.
+    /// worlds: 3.60 s against 2.69). The 8-connected rough floods (`flood8`) say 0.986 to 1.052
+    /// of the exact area of every 6.5m+ island (4-connected ones 0.67 to 1.04: one 6.643m
+    /// island split at a neck said 4.456m), so 6M measures every island a record could be.
     pub est_min: u64,
     pub cap: u64,
     /// The basins from the 512-block grid (the tori computed only there: 16 times fewer samples)
@@ -83,6 +83,9 @@ pub struct Opts {
     pub phi_area: u32,
     pub phi_max: f32,
     pub phi_cap: f32,
+    /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
+    /// 4-connected flood).
+    pub flood8: bool,
 }
 
 impl Default for Opts {
@@ -100,7 +103,7 @@ impl Default for Opts {
             center_below: -1.35,
             keep: 100,
             measure: 3,
-            est_min: 5_000_000,
+            est_min: 6_000_000,
             cap: 50_000_000,
             coarse: true,
             prescore: 4000,
@@ -108,6 +111,7 @@ impl Default for Opts {
             phi_area: 23,
             phi_max: -1.03,
             phi_cap: -0.45,
+            flood8: true,
         }
     }
 }
@@ -577,10 +581,10 @@ impl Cls {
 }
 
 /// Row r of octave 0's band (`cbuf`, its x classes interleaved: sample 4 j + k is class k at
-/// cell j) plus octave 1's period row (512) and octaves 2 and 3's tile rows (256, 128).
+/// cell j) plus `rest`, the other octaves' sum (period 512).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-fn band_row(cbuf: &[f32], r: usize, o1: &[f32], t2: &[f32], t3: &[f32], row: &mut [f32]) {
-    assert!(cbuf.len() >= 16 * 256 && o1.len() == 512 && t2.len() == 256 && t3.len() == 128 && row.len() == 1024);
+fn band_row(cbuf: &[f32], r: usize, rest: &[f32], row: &mut [f32]) {
+    assert!(cbuf.len() >= 16 * 256 && rest.len() == 512 && row.len() == 1024);
     // SAFETY: the lengths above; every index below is masked into its row
     unsafe {
         let i2 = (_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
@@ -598,9 +602,21 @@ fn band_row(cbuf: &[f32], r: usize, o1: &[f32], t2: &[f32], t3: &[f32], row: &mu
             ];
             for (j, v) in v.into_iter().enumerate() {
                 let x = 4 * t + 16 * j;
-                let rest = _mm512_add_ps(_mm512_loadu_ps(o1.as_ptr().add(x & 511)), _mm512_add_ps(_mm512_loadu_ps(t2.as_ptr().add(x & 255)), _mm512_loadu_ps(t3.as_ptr().add(x & 127))));
-                _mm512_storeu_ps(row.as_mut_ptr().add(x), _mm512_add_ps(_mm512_castpd_ps(v), rest));
+                _mm512_storeu_ps(row.as_mut_ptr().add(x), _mm512_add_ps(_mm512_castpd_ps(v), _mm512_loadu_ps(rest.as_ptr().add(x & 511))));
             }
+        }
+    }
+}
+
+/// Octave 1's period row (512) plus octaves 2 and 3's tile rows (256, 128) into `rest`.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn rest_row(o1: &[f32], t2: &[f32], t3: &[f32], rest: &mut [f32]) {
+    assert!(o1.len() == 512 && t2.len() == 256 && t3.len() == 128 && rest.len() == 512);
+    // SAFETY: the lengths above; every index below is masked into its row
+    unsafe {
+        for x in (0..512).step_by(16) {
+            let v = _mm512_add_ps(_mm512_loadu_ps(o1.as_ptr().add(x)), _mm512_add_ps(_mm512_loadu_ps(t2.as_ptr().add(x & 255)), _mm512_loadu_ps(t3.as_ptr().add(x & 127))));
+            _mm512_storeu_ps(rest.as_mut_ptr().add(x), v);
         }
     }
 }
@@ -880,15 +896,17 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                 let t2 = tick();
                 let za = r0 + 4 * b;
                 for r in 0..4 {
-                    cls[1].row((za + r) & (n - 1));
-                    o1b[r * 512..][..512].copy_from_slice(&cls[1].buf);
+                    let z = (za + r) & (n - 1);
+                    cls[1].row(z);
+                    // half B's row z + 512 has the same octave 1, 2 and 3 rows
+                    rest_row(&cls[1].buf, &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut o1b[r * 512..][..512]);
                 }
                 for h in 0..2 {
                     let z0 = (za + h * 512) & (n - 1);
                     let zs = [0, 1, 2, 3].map(|r| (z0 + r) & (n - 1));
                     cls[0].band0((zz(z0).floor() as i64 & 255) as i32, zs);
-                    for (r, &z) in zs.iter().enumerate() {
-                        band_row(&cls[0].cbuf, r, &o1b[r * 512..][..512], &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut strip[(4 * h + r) * n..][..n]);
+                    for r in 0..4 {
+                        band_row(&cls[0].cbuf, r, &o1b[r * 512..][..512], &mut strip[(4 * h + r) * n..][..n]);
                     }
                 }
                 prof[2] += tick() - t2;
@@ -1218,7 +1236,8 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             if n > 200_000 {
                 break;
             }
-            for q in [(gx + 1, gz), (gx - 1, gz), (gx, gz + 1), (gx, gz - 1)] {
+            let diag = [(gx + 1, gz + 1), (gx - 1, gz + 1), (gx + 1, gz - 1), (gx - 1, gz - 1)];
+            for q in [(gx + 1, gz), (gx - 1, gz), (gx, gz + 1), (gx, gz - 1)].into_iter().chain(diag.into_iter().filter(|_| o.flood8)) {
                 if local.insert(q) {
                     stack.push(q);
                 }
