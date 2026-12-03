@@ -1027,29 +1027,28 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                     // half B's row z + 512 has the same octave 1, 2 and 3 rows
                     rest_row(&cls[1].buf, &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut o1b[r * 512..][..512]);
                 }
-                let mut rb = [[0u64; 16]; 8];
+                prof[2] += tick() - t2;
+                // each row's basin pass right after the row is made: one row's buffer, in L1
                 for h in 0..2 {
                     let z0 = (za + h * 512) & (n - 1);
                     let zs = [0, 1, 2, 3].map(|r| (z0 + r) & (n - 1));
+                    let t3 = tick();
                     cls[0].band0((zz(z0).floor() as i64 & 255) as i32, zs);
+                    prof[2] += tick() - t3;
                     for r in 0..4 {
-                        let (cb, rest, row, d) = (&cls[0].cbuf, &o1b[r * 512..][..512], &mut strip[(4 * h + r) * n..][..n], &mut d[zs[r] << LDN..][..DN]);
+                        let t4 = tick();
+                        let mut rb = [0u64; 16];
+                        let (cb, rest, row, d) = (&cls[0].cbuf, &o1b[r * 512..][..512], &mut strip[..n], &mut d[zs[r] << LDN..][..DN]);
                         if store {
-                            band_row::<true>(cb, r, rest, row, below, &mut rb[4 * h + r], d);
+                            band_row::<true>(cb, r, rest, row, below, &mut rb, d);
                         } else {
-                            band_row::<false>(cb, r, rest, row, below, &mut rb[4 * h + r], d);
+                            band_row::<false>(cb, r, rest, row, below, &mut rb, d);
                         }
-                    }
-                }
-                prof[2] += tick() - t2;
-                if basins {
-                    for h in 0..2 {
-                        for r in 0..4 {
-                            let z = (za + h * 512 + r) & (n - 1);
-                            let row = &strip[(4 * h + r) * n..][..n];
-                            let t4 = tick();
-                            ccl_row(row, &rb[4 * h + r], z, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
-                            prof[4] += tick() - t4;
+                        let t5 = tick();
+                        prof[2] += t5 - t4;
+                        if basins {
+                            ccl_row(&strip[..n], &rb, zs[r], b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
+                            prof[4] += tick() - t5;
                         }
                     }
                 }
