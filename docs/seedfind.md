@@ -140,10 +140,10 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
   After the filters, the class noise and the store below (Dec 3): 0.0021 s a world on an idle
   core; a shared 176-thread Zen 4 box scans ~105M worlds an hour, a 160-thread Zen 5 one ~170M
-  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 8:20, with the
+  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 8:30, with the
   filters set by the 7.3m+ islands, both tori's main passes by x classes in fixed point with
-  early stops and a coarse pre-test: 0.00058 s a world on an idle core, 139,200 random worlds on
-  a 174-thread box 1.21-1.28 s (the five scan boxes ~2.2B worlds an hour in all).
+  early stops and both tori's coarse pre-tests: 0.00044 s a world on an idle core, 139,200 random
+  worlds on a 174-thread box 0.93-0.98 s.
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -291,6 +291,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   component of 7 cells. 1.23x in all: 139,200 random worlds on 174 threads 1.21-1.28 s against
   1.52-1.57, an idle core 0.584 ms a world against 0.71 (the pre-test 0.135); the 1,121 known
   worlds with a 6.5m+ island (155 with 7m+) come out exactly as before.
+- **The second torus's pre-test** (`Opts::pre_area2`), right after the first's and before either
+  torus's 512-block pass: the tori are independent noise, so it stops about as many of the worlds
+  the first lets through. On its 1,024-block grid (octaves 0 and 1, below -0.45) the 155 known 7m+
+  worlds have a basin of 8 or more (the 46 with 7.3m+ too), and 8 stops 75% of random worlds.
+  1.29x in all: 139,200 random worlds on 174 threads 0.93-0.98 s against 1.22-1.26, an idle core
+  0.437 ms a world against 0.585 (the pre-tests 0.194, the 512-block passes 0.11 from 0.29); the
+  known 7m+ worlds the same, 3 of the 1,121 known 6.5m+ ones (all under 7m) now skipped.
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
   Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
   noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17

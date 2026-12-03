@@ -43,6 +43,7 @@ fn main() {
         phi_cap: arg(&args, "--phi-cap", d.phi_cap),
         pre_area: arg(&args, "--pre-area", d.pre_area),
         pre_below: arg(&args, "--pre-below", d.pre_below),
+        pre_area2: arg(&args, "--pre-area2", d.pre_area2),
         flood8: arg(&args, "--flood8", d.flood8 as u8) != 0,
     };
     match args.get(1).map(String::as_str) {
@@ -230,6 +231,8 @@ fn main() {
             let levels: Vec<f32> = arg(&args, "--levels", String::from("-0.7,-0.6,-0.5")).split(',').map(|a| a.parse().unwrap()).collect();
             // --octaves K: the first K octaves only (0: all four)
             let octaves: usize = arg(&args, "--octaves", 0);
+            // --torus 2: the second torus instead
+            let second = arg(&args, "--torus", 1u8) == 2;
             let seeds: Vec<(i64, bool)> = pos.iter().map(|&s| (s, true)).chain((rb..rb + rn).map(|s| (s, false))).collect();
             let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(seeds.len());
             let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![Vec::new(); seeds.len()]));
@@ -240,9 +243,10 @@ fn main() {
                         sc.coarse_octaves = octaves;
                         while let Some(&(seed, _)) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let k = seeds.iter().position(|&(t, _)| t == seed).unwrap();
-                            let mut v: Vec<u32> = levels.iter().map(|&l| sc.coarse_basins(seed, l).0).collect();
-                            // and the full first torus's largest -0.6 basin (512-block cells)
-                            v.push(sc.area_passes(seed, -0.6).0);
+                            let pick = |t: (u32, u32)| if second { t.1 } else { t.0 };
+                            let mut v: Vec<u32> = levels.iter().map(|&l| pick(sc.coarse_basins(seed, l))).collect();
+                            // and the full torus's largest -0.6 basin (512-block cells)
+                            v.push(pick(sc.area_passes(seed, -0.6)));
                             out.lock().unwrap()[k] = v;
                         }
                     });
@@ -365,7 +369,7 @@ fn main() {
             let (area, cut): (u32, f32) = (arg(&args, "--area", 23), arg(&args, "--cut", -0.45));
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
             // both tori of every world, nothing after them
-            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pair_below: -99.0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, pair_below: -99.0, ..o.clone() };
             // per world: level_at's seconds for both tori, tori where it differs from lcurve,
             // tori where both reached the area
             let (next, out, work) = (AtomicUsize::new(0), Mutex::new((0f64, 0usize, 0usize, 0f32)), Mutex::new([0u64; 7]));
@@ -448,7 +452,7 @@ fn main() {
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);
             // both tori of every world: no world skipped for its basins
-            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, ..o.clone() };
             let (rows, next) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
             let t0 = Instant::now();
             std::thread::scope(|s| {

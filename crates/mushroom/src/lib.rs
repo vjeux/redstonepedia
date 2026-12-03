@@ -95,6 +95,12 @@ pub struct Opts {
     /// against their 72%; `mushroom coarse --octaves 2`, which measures the same field in f32).
     pub pre_area: u32,
     pub pre_below: f32,
+    /// The second torus's coarse pre-test (0: off), right after the first's and before either
+    /// torus's 512-block pass (the tori are independent noise: it stops as many of the worlds the
+    /// first lets through). The 155 known 7m+ worlds have a second-torus basin of 8 or more there
+    /// (the 46 with 7.3m+ too), and 8 stops 75% of random worlds (`mushroom coarse --octaves 2
+    /// --torus 2`).
+    pub pre_area2: u32,
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
     /// 4-connected flood).
     pub flood8: bool,
@@ -125,6 +131,7 @@ impl Default for Opts {
             phi_cap: -0.50,
             pre_area: 7,
             pre_below: -0.45,
+            pre_area2: 8,
             flood8: true,
         }
     }
@@ -2035,10 +2042,19 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // cells (the area then unknown: u32::MAX)
     let defer = o.coarse && !sc.slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
     let stop = if defer && need > 0 { need } else { u32::MAX };
-    // the coarse pre-test of the first torus (`Opts::pre_area`)
+    // the coarse pre-tests of both tori (`Opts::pre_area`, `pre_area2`)
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-    if defer && o.pre_area > 0 && pretest(sc, false, o.pre_below, o.pre_area) < o.pre_area {
-        return (0, 0);
+    if defer {
+        if o.pre_area > 0 && pretest(sc, false, o.pre_below, o.pre_area) < o.pre_area {
+            return (0, 0);
+        }
+        if o.pre_area2 > 0 {
+            sc.stage = 2;
+            if pretest(sc, true, o.pre_below, o.pre_area2) < o.pre_area2 {
+                return (0, 0);
+            }
+            sc.stage = 1;
+        }
     }
     let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below, !defer, true, !defer, stop) } else { torus::<7>(sc, false, o.basin_below, true, true, true, u32::MAX) };
     if a1 < need {
