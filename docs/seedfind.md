@@ -262,28 +262,29 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~1.4B worlds (seeds 1 to ~1,000,000,000 and parts of 1.0B-1.8B,
+The largest islands after ~1.6B worlds (seeds 1 to 1,000,000,000 and parts of 1.0B-2.0B,
 Dec 2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
-`mushroom top --files <scan files or directories> --ranked 1`):
+`mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
+the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
-| 567365056 | **7,891,840** (300 of 300 cells agree with the server) | 493,240 | /tp 20962042 ~ 20772722 |
-| 672681840 | 7,522,336 (300 of 300 cells agree with the server) | 470,146 | /tp -3459934 ~ -13757006 |
+| 567365056 | **7,891,840** | 493,240 | /tp 20962042 ~ 20772722 |
+| 940152864 | 7,821,824 | 488,864 | /tp -28305994 ~ -1631858 |
+| 672681840 | 7,522,336 | 470,146 | /tp -3459934 ~ -13757006 |
+| 1242836647 | 7,464,048 | 466,503 | /tp 1623414 ~ -22677542 |
 | 494498492 | 7,454,608 | 465,913 | /tp -18218890 ~ -21370942 |
 | 848325151 | 7,444,784 | 465,299 | /tp 15283910 ~ -24318310 |
-| 239916953 | 7,339,520 (300 of 300 cells agree with the server) | 458,720 | /tp 15737818 ~ 29679082 |
+| 899330297 | 7,398,400 | 462,400 | /tp -2676842 ~ 3429226 |
+| 239916953 | 7,339,520 | 458,720 | /tp 15737818 ~ 29679082 |
 | 149872604 | 7,325,072 | 457,817 | /tp -5742838 ~ 6382802 |
+| 1423729546 | 7,299,952 | 456,247 | /tp 22133714 ~ 6118234 |
 | 682531647 | 7,281,728 | 455,108 | /tp -11131362 ~ 19844370 |
-| 323361739 | 7,232,704 | 452,044 | /tp 22393350 ~ -1514090 |
-| 625188478 | 7,196,480 | 449,780 | /tp 19780546 ~ 7530786 |
-| 495399483 | 7,192,240 | 449,515 | /tp 18229430 ~ -12014694 |
-| 27314859 | 7,187,040 | 449,190 | /tp 20053098 ~ -15384510 |
-| 300122200 | 7,132,384 (300 of 300 cells agree with the server) | 445,774 | /tp 14646586 ~ 1051406 |
+| 874129496 | 7,263,600 | 453,975 | /tp -14093070 ~ -16849814 |
 
-24 islands of 7m+ and 173 of 6.5m+. Also checked on the server, 300 of 300 cells each:
-173572776 (7,121,872), 576129943 (7,066,176), 539705226 (7,039,664), 512121952 (7,022,208),
-272182498 (7,011,072): every island checked so far agrees in every sampled cell.
+33 islands of 7m+ and 269 of 6.5m+. 23 islands checked on the server so far (the 12 above,
+362706141, 323361739, 625188478, 495399483, 27314859, 300122200, 173572776, 576129943,
+539705226, 512121952, 272182498): every one agrees in every sampled cell.
 
 ## Running a search
 
