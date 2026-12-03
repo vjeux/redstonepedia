@@ -1553,6 +1553,12 @@ pub fn level_at(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
     // the last row meets the first
     let (f0, f1, l0, l1) = (row_start[0] as usize, row_start[1] as usize, row_start[DN - 1] as usize, row_start[DN] as usize);
     join_area(&runs[l0..l1], &runs[f0..f1], rparent, rarea, DN as u32);
+    work[0] += runs.len() as u64;
+    // no region reaches `area`: nothing to gather (the roots hold the regions' areas)
+    if rarea.iter().all(|&a| a < area) {
+        work[3] += t0.elapsed().as_nanos() as u64;
+        return None;
+    }
     // the cells of the regions that can reach `area`
     let t1 = std::time::Instant::now();
     cells.clear();
@@ -1567,7 +1573,6 @@ pub fn level_at(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
         }
     }
     let t2 = std::time::Instant::now();
-    work[0] += runs.len() as u64;
     work[1] += cells.len() as u64;
     if cells.is_empty() {
         return None;
