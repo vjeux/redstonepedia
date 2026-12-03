@@ -793,7 +793,9 @@ pub struct Scratch {
 }
 
 /// One grid row's runs below `below` (read off its bits, each with its lowest cell) joined to
-/// the previous row's (`runs` = [previous, current, first row's]).
+/// the previous row's (`runs` = [previous, current, first row's]). A run touching the previous
+/// row joins its component, its area and minimum merged into the root at once; only a run that
+/// starts a component takes a label.
 fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, lmin: &mut Vec<(f32, u32, u32)>) {
     let n = row.len();
     let [prev, cur, first] = runs;
@@ -803,7 +805,7 @@ fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<R
         bits[w] = below_bits(chunk, below);
     }
     cur.clear();
-    let mut c = 0;
+    let (mut c, mut j) = (0, 0);
     'runs: while c < n {
         let mut w = c >> 6;
         let mut m = bits[w] & (u64::MAX << (c & 63));
@@ -828,24 +830,74 @@ fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<R
                 mi = i;
             }
         }
-        let l = parent.len() as u32;
-        parent.push(l);
-        lmin.push((row[mi], (z * n + mi) as u32, (c - s0) as u32));
-        cur.push(Run { s: s0 as u32, e: c as u32, l });
+        let (mv, at, len) = (row[mi], (z * n + mi) as u32, (c - s0) as u32);
+        // the previous row's runs this one touches (8-connected: columns s0 - 1 ..= c)
+        let mut lab = u32::MAX;
+        if !first_row {
+            while j < prev.len() && prev[j].e < s0 as u32 {
+                j += 1;
+            }
+            for q in prev[j..].iter().take_while(|q| q.s <= c as u32) {
+                let r = find(parent, q.l);
+                lab = if lab == u32::MAX { r } else { union_merge(parent, lmin, lab, r) };
+            }
+        }
+        if lab == u32::MAX {
+            lab = parent.len() as u32;
+            parent.push(lab);
+            lmin.push((mv, at, len));
+        } else {
+            let e = &mut lmin[lab as usize];
+            e.2 += len;
+            if mv < e.0 {
+                (e.0, e.1) = (mv, at);
+            }
+        }
+        cur.push(Run { s: s0 as u32, e: c as u32, l: lab });
     }
-    if !first_row {
-        join_rows(cur, prev, parent, n as u32);
-    }
-    if let (Some(a), Some(z)) = (cur.first(), cur.last())
-        && a.s == 0
-        && z.e == n as u32
-    {
-        union(parent, a.l, z.l);
+    if let (Some(&a), Some(&b)) = (cur.first(), cur.last()) {
+        // the row wraps around; so do its diagonals to the previous row
+        if a.s == 0 && b.e == n as u32 {
+            union_merge(parent, lmin, a.l, b.l);
+        }
+        if !first_row {
+            if let Some(&pb) = prev.last()
+                && a.s == 0
+                && pb.e == n as u32
+            {
+                union_merge(parent, lmin, a.l, pb.l);
+            }
+            if let Some(&pa) = prev.first()
+                && b.e == n as u32
+                && pa.s == 0
+            {
+                union_merge(parent, lmin, b.l, pa.l);
+            }
+        }
     }
     if first_row {
         first.clone_from(cur);
     }
     std::mem::swap(prev, cur);
+}
+
+/// Union of the components of labels `a` and `b`, the higher root's area and minimum merged
+/// into the lower (its own area then 0, so the final pass adds nothing twice); returns the root.
+fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32) -> u32 {
+    let (ra, rb) = (find(parent, a), find(parent, b));
+    if ra == rb {
+        return ra;
+    }
+    let (lo, hi) = (ra.min(rb), ra.max(rb));
+    parent[hi as usize] = lo;
+    let h = lmin[hi as usize];
+    let l = &mut lmin[lo as usize];
+    l.2 += h.2;
+    if h.0 < l.0 {
+        (l.0, l.1) = (h.0, h.1);
+    }
+    lmin[hi as usize].2 = 0;
+    lo
 }
 
 /// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
