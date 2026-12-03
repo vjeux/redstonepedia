@@ -379,6 +379,19 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   0.303 ms. A deeper `keep` cut (50 rough floods: 6 of the 80 7.3m+ worlds lose their island)
   and dropping `region_min` now that the coarse tests run first (0.362 ms against 0.312) do not
   pay either.
+- **The 512-block stages, counted** (Dec 3 10:30, 139,200 random worlds): 4,750 reach them
+  (3.4%); the first torus's basin areas stop 729, the second's 668, the two-torus test 3,113 (93%
+  of what is left), 240 pass. They cost ~1.8 ms a world that reaches them, more than half in the
+  two-torus stage (the first torus stored, `level_at`, the second's f32 pass): each part ~1-2% of
+  the scan. A pre-test on the 2,048-block grid before everything (the second torus 3 cells below
+  -0.5 stops 44% at a quarter of the cost) sits exactly at the cutoff for 4 of the 7 8m+ islands:
+  dropped.
+- **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
+  0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
+  probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors
+  (0.031 against 0.032), skipping a probe whose place is kept already (few are; the lookups cost
+  more: 0.034), and lower bounds from the stores' 8 x 8-cell block minima to skip the cells a sum
+  cannot need (too loose at 4,096 blocks a block: 0.039).
 - **Tried and dropped (Dec 3 9:55-10:00):** a deeper `pair_below` (-1.8 loses 29 of the 80
   7.3m+ worlds) or `center_below` (-1.45 loses 13); octave 0 alone as a pre-test before the
   pre-tests (at its 7.3m+ worlds' minimum, 8 cells below -0.40, it stops 68% but costs 0.076 ms a
@@ -482,16 +495,18 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after 10B worlds (seeds 1 to 10,000,000,000, Dec 2-3; every island of 6m+
-found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`: `mushroom top --files <scan
-files or directories> --ranked 1`). Every one of these agrees with the official server in 300
-of 300 sampled cells (`seedfind mushroom-check`):
+The largest islands after ~12B worlds (seeds 1 to 10,200,000,000 and parts of 10.2B-17.2B, Dec
+2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
+`mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
+the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
 | 9460184691 | **8,369,360** | 523,085 | /tp -2090450 ~ 27014878 |
+| 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
 | 2653270166 | 8,072,416 | 504,526 | /tp -3654070 ~ 19299090 |
+| 14494097947 | 8,040,496 | 502,531 | /tp 21363758 ~ -22828326 |
 | 7863225061 | 8,038,896 | 502,431 | /tp -5146362 ~ 3742418 |
 | 7271024274 | 8,022,880 | 501,430 | /tp 19537318 ~ 5924930 |
 | 5191938938 | 7,982,240 | 498,890 | /tp -3792010 ~ -29855306 |
@@ -502,14 +517,11 @@ of 300 sampled cells (`seedfind mushroom-check`):
 | 3238413384 | 7,874,384 | 492,149 | /tp -24251050 ~ 6388914 |
 | 1855667196 | 7,873,712 | 492,107 | /tp -21523202 ~ -27788462 |
 | 940152864 | 7,821,824 | 488,864 | /tp -28305994 ~ -1631858 |
-| 3063967993 | 7,747,552 | 484,222 | /tp -5078718 ~ -7568850 |
-| 2689126295 | 7,684,176 | 480,261 | /tp -25614306 ~ 21300542 |
 
-5 islands of 8m+, 38 of 7.5m+, 251 of 7m+ and 1,000+ of 6.5m+ (seeds 1 to 10.2B). 83 islands
-have been checked on
+7 islands of 8m+, 43 of 7.5m+, 289 of 7m+ and 1,000+ of 6.5m+. 88 islands have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
-designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 35 of the 38 7.5m+ ones: every one
-agrees in every sampled cell.
+designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 40 of the 43 7.5m+ ones (every 8m+
+one): every one agrees in every sampled cell.
 
 ## Running a search
 
