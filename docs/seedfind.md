@@ -407,6 +407,28 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   against 0.008); every known world the same. The rough estimates themselves are safe: with
   8-connected floods every 6.5m+ island's is 0.986 to 1.052 of its area, so `est_min` 6M measures
   every island a record could be.
+- **A second coarse area, tried and dropped** (Dec 3 11:12): at 12 cells, -0.817 (the 114 known
+  7.3m+ worlds' worst -0.822; the 8m+ ones' -0.861) stops 31.8% of the worlds area 7's bound lets
+  by (`coarse-phi --joint 1`), and with the test free the scan would save ~0.024 ms a world. But
+  the pre-tests bound no 12-cell level, so `level_at` must sort the second torus's cells up to a
+  cut of its own: up to 0.5 it costs 0.139 ms a world, up to -0.35 (every stop kept) 0.018 more
+  than area 7 alone, as much as it saves (0.333 ms a world against 0.329).
+- **`level_at` on 2 x 2 blocks first, tried and dropped** (Dec 3 11:19): labeling is 93% of its
+  time on the 512-block tori (0.581 of 0.627 ms a torus at the -0.5 cut, 17,762 runs for 97
+  cells in regions of 23). A region of A cells covers at least A/4 blocks, so labeling blocks and
+  joining only the cells of block regions that large is exact (`mushroom levels`: 0 of 2,000
+  tori differ), but a block set by any of its cells merges the small regions nearby: 11,603 runs
+  for 7,100 cells gathered, 2.08 ms a world against 1.25.
+- **A second two-torus test at 36 cells** (`phi_area2`, Dec 3 11:25): after the first test
+  passes, both tori are stored, so the levels at which their largest regions reach 36 cells cost
+  two `level_at` calls. Of 100,000 random worlds, 329 pass the first test; their sum at 36 cells
+  then stops 38.0% at the 114 known 7.3m+ worlds' worst (-0.900; 25.2% at -0.890), against
+  51.7% at 30 cells, where the 8.072m island 2653270166 sits 0.005 from the 7.3m+ worst (at 36
+  the 8m+ ones are -0.948 or below; each torus's level at most -0.387 / -0.431 for 7.3m+, -0.453 /
+  -0.443 for 8m+). -0.895 and a cap of -0.38 pass 218 of 139,200 random worlds against 287, and
+  an idle core takes 0.307 ms a world against 0.318: every known 7.3m+ and 8m+ world the same; 1
+  more of the 399 7m+ ones lost (18296776275, 7.087m) and 39 more of the 2,858 6.5m+ ones.
+  `mushroom lcurve` now reports each torus's maximum (L1, L2).
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

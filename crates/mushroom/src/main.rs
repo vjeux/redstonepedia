@@ -41,6 +41,9 @@ fn main() {
         phi_area: arg(&args, "--phi-area", d.phi_area),
         phi_max: arg(&args, "--phi-max", d.phi_max),
         phi_cap: arg(&args, "--phi-cap", d.phi_cap),
+        phi_area2: arg(&args, "--phi-area2", d.phi_area2),
+        phi_max2: arg(&args, "--phi-max2", d.phi_max2),
+        phi_cap2: arg(&args, "--phi-cap2", d.phi_cap2),
         pre_area: arg(&args, "--pre-area", d.pre_area),
         pre_below: arg(&args, "--pre-below", d.pre_below),
         pre_area2: arg(&args, "--pre-area2", d.pre_area2),
@@ -460,7 +463,7 @@ fn main() {
             let (area, cut): (u32, f32) = (arg(&args, "--area", 23), arg(&args, "--cut", -0.45));
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
             // both tori of every world, nothing after them
-            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, cphi_area: 0, pair_below: -99.0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, phi_area2: 0, pre_area: 0, pre_area2: 0, cphi_area: 0, pair_below: -99.0, ..o.clone() };
             // per world: level_at's seconds for both tori, tori where it differs from lcurve,
             // tori where both reached the area
             let (next, out, work) = (AtomicUsize::new(0), Mutex::new((0f64, 0usize, 0usize, 0f32)), Mutex::new([0u64; 7]));
@@ -546,7 +549,7 @@ fn main() {
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);
             // both tori of every world: no world skipped for its basins
-            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, cphi_area: 0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, phi_area2: 0, pre_area: 0, pre_area2: 0, cphi_area: 0, ..o.clone() };
             let (rows, next) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
             let t0 = Instant::now();
             std::thread::scope(|s| {
@@ -707,16 +710,18 @@ fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64, s
         let phi = |r: &Row| r.l1[k] + r.l2[k];
         let pphi: Vec<f32> = pos.iter().map(|r| phi(r)).collect();
         let pl1: Vec<f32> = pos.iter().map(|r| r.l1[k]).collect();
+        let pl2: Vec<f32> = pos.iter().map(|r| r.l2[k]).collect();
         let rphi: Vec<f32> = rnd.iter().map(|r| phi(r)).collect();
         let (phi_max, phi_95, l1_max) = (pct(&pphi, 1.0), pct(&pphi, 0.95), pct(&pl1, 1.0));
         println!(
-            "area {a:2} cells ({:4.1}m blocks): positives phi {:.3} p50 {:.3} p95 {:.3} max {:.3}, L1 max {:.3}; random phi p5 {:.3} p50 {:.3} p95 {:.3}; dropped: phi > max {:.1}%, L1 > max {:.1}%, either {:.1}%, phi > p95 {:.1}%",
+            "area {a:2} cells ({:4.1}m blocks): positives phi {:.3} p50 {:.3} p95 {:.3} max {:.3}, L1 max {:.3}, L2 max {:.3}; random phi p5 {:.3} p50 {:.3} p95 {:.3}; dropped: phi > max {:.1}%, L1 > max {:.1}%, either {:.1}%, phi > p95 {:.1}%",
             a as f64 * 0.262144,
             pct(&pphi, 0.0),
             pct(&pphi, 0.5),
             phi_95,
             phi_max,
             l1_max,
+            pct(&pl2, 1.0),
             pct(&rphi, 0.05),
             pct(&rphi, 0.5),
             pct(&rphi, 0.95),
