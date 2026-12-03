@@ -183,7 +183,11 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   islands (Dec 3): basins below -0.65 with 8 cells (8% faster, keeps all 7m+ but loses islands of
   6.82m, 6.77m, 6.61m); pairs below -1.75 (loses 4 of 25 7m+ worlds); places below -1.4 (no
   faster); the first torus's two-torus level before the second torus is made (the same worlds,
-  5% slower: the level reads the streamed torus back from memory).
+  5% slower: the level reads the streamed torus back from memory; at 30 cells, where the first
+  torus alone drops 90.6% of random worlds, it skips the second torus for 45% more worlds but
+  still only breaks even, and storing the first torus through the caches makes it 9% slower);
+  the test at 30 cells (7.9m blocks: -0.98 keeps all 7m+ worlds and passes 0.38% of random
+  ones, but its cap of -0.45 labels more cells: 2% faster, 12 fewer 6.5m+ worlds).
 - **Tried and dropped (code):** sorting places by position before the window counts (slower:
   the sort costs more than the cache lines it saves); prefetching cut pairs 3% and window counts
   15% but the totals stayed within noise (kept); run masks for the basin pass (`bits & !(bits <<
