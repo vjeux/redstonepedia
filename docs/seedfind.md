@@ -360,11 +360,25 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   the lanes taken in order so the probes come in the same order. The two `realize` calls were
   58% of the pairs' time: pairs 0.032 ms a world against 0.045, ~3.5% in all; every known world
   and 20,000 random ones the same.
+- **The rough floods read the field eight layers at a time** (`Coarse8`, AVX-512): the floods'
+  field is 4 octaves of both sums read by `Perlin::get` one at a time (77% of the floods' time);
+  `Coarse8` makes the 8 layers' `get` in one vector a step, each layer's float operations in
+  `get`'s order (the gradients are 0 or 1 in size, so only the adds round), then sums them as
+  `coarse_at` does: the same value to the bit (a test, 80,000 places over 4 worlds). Rough floods
+  0.007 ms a world against 0.013, ~1.5% in all; every known world the same.
 - **A second coarse two-torus test, measured and not built:** at 12 cells the 7.3m+ worlds'
   worst sum is -0.822, and a bound there stops 29% of the worlds area 8's bound lets through
   (area 16: 27%, 10: 20%, 4: 12%, 6: 3%; `mushroom coarse-phi --joint 1`). But no bound the
   pre-tests give caps either torus's 12-cell level, so its exact cut labels most of the field,
   and the 8.258m record sits at -0.863: ~5% for one more calibrated bound.
+- **Where the pre-tests' time goes** (Dec 3 10:20): with the labeling compiled out, the first
+  pre-test's noise (octaves 0 and 1, the bits, the isolated-cell drop) is 0.093 ms a full pass
+  against 0.114 with it: the noise is ~80% of the pre-tests, about 1.2 cycles a sample of the
+  1,024-block grid (32 samples to a vector op), near what its operation count allows. Keeping
+  every 7.3m+ world, the first pre-test (on every world) is the floor of the scan's cost: 0.114 of
+  0.303 ms. A deeper `keep` cut (50 rough floods: 6 of the 80 7.3m+ worlds lose their island)
+  and dropping `region_min` now that the coarse tests run first (0.362 ms against 0.312) do not
+  pay either.
 - **Tried and dropped (Dec 3 9:55-10:00):** a deeper `pair_below` (-1.8 loses 29 of the 80
   7.3m+ worlds) or `center_below` (-1.45 loses 13); octave 0 alone as a pre-test before the
   pre-tests (at its 7.3m+ worlds' minimum, 8 cells below -0.40, it stops 68% but costs 0.076 ms a

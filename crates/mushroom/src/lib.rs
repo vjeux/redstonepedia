@@ -1523,6 +1523,8 @@ pub struct Scratch {
     /// The second basins' places by axis (`realize8`)
     bvx: Vec<f64>,
     bvz: Vec<f64>,
+    /// The rough floods' field (`Coarse8`)
+    coarse8: Coarse8,
     parent: Vec<u32>,
     lmin: Vec<(f32, u32, u32)>,
     lc: LCurve,
@@ -2319,10 +2321,102 @@ fn offset(v: f64, ku: f64) -> f64 {
     a - (a * (1.0 / PF)).floor() * PF
 }
 
-/// The coarse field at block (x, z) from the 4 octaves directly (the floods).
+/// The coarse field at block (x, z) from the 4 octaves directly (the floods without AVX-512, and
+/// `Coarse8`'s reference).
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512vbmi"), allow(dead_code))]
 fn coarse_at(w: &World, x: i64, z: i64) -> f32 {
     let (x, z) = (x as f64 * 0.25, z as f64 * 0.25);
     (0..4).map(|i| w.cont.octave(i)).fold(0.0f32, |v, (a, b, f, wt)| v + wt * a.get(x * f, 0.0, z * f) + wt * b.get(x * (f * K), 0.0, z * (f * K)))
+}
+
+/// `coarse_at` with its 8 layers (4 octaves, both sums) in one vector a step (AVX-512): per
+/// layer the float operations of `Perlin::get` in its order, so the same value to the bit (a
+/// test). `set` once a world.
+#[derive(Default)]
+pub struct Coarse8 {
+    /// each layer's permutation (layer l's at 256 l)
+    p: Vec<i32>,
+    /// per layer: frequency, x and z offsets, y's lattice cell, fraction and fade (y = 0),
+    /// octave weight
+    f: [f64; 8],
+    ox: [f64; 8],
+    oz: [f64; 8],
+    fy: [i32; 8],
+    ry: [f32; 8],
+    ya: [f32; 8],
+    wt: [f32; 8],
+}
+
+impl Coarse8 {
+    pub fn set(&mut self, w: &World) {
+        self.p.resize(8 * 256, 0);
+        for i in 0..4 {
+            let (a, b, f, wt) = w.cont.octave(i);
+            for (s, (layer, freq)) in [(a, f), (b, f * K)].into_iter().enumerate() {
+                let l = 2 * i + s;
+                for (j, &v) in layer.p.iter().enumerate() {
+                    self.p[l * 256 + j] = v as i32;
+                }
+                // `get`'s y: wrap(0) + o[1]
+                let y = 0.0f64 + layer.o[1];
+                let fy = y.floor() as i32;
+                let ry = (y - fy as f64) as f32;
+                (self.f[l], self.ox[l], self.oz[l], self.fy[l], self.ry[l], self.ya[l], self.wt[l]) = (freq, layer.o[0], layer.o[2], fy, ry, smooth(ry), wt);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    pub fn at(&self, x: i64, z: i64) -> f32 {
+        // SAFETY: AVX-512 is enabled; the loads read the 8-lane arrays, the gathers the
+        // permutations at 256 l + (i & 255), l < 8
+        unsafe {
+            let (x, z) = (x as f64 * 0.25, z as f64 * 0.25);
+            let f = _mm512_loadu_pd(self.f.as_ptr());
+            const H: f64 = 16_777_216.0;
+            let wrap = |v: __m512d| {
+                let inside = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(v, _mm512_set1_pd(-H)) & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(v, _mm512_set1_pd(H));
+                let c = _mm512_set1_pd(3.3554432E7);
+                let r = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(_mm512_add_pd(_mm512_div_pd(v, c), _mm512_set1_pd(0.5)));
+                _mm512_mask_blend_pd(inside, _mm512_sub_pd(v, _mm512_mul_pd(r, c)), v)
+            };
+            let xx = _mm512_add_pd(wrap(_mm512_mul_pd(_mm512_set1_pd(x), f)), _mm512_loadu_pd(self.ox.as_ptr()));
+            let zz = _mm512_add_pd(wrap(_mm512_mul_pd(_mm512_set1_pd(z), f)), _mm512_loadu_pd(self.oz.as_ptr()));
+            let floor = |v: __m512d| _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(v);
+            let (flx, flz) = (floor(xx), floor(zz));
+            let (fx, fz) = (_mm512_cvttpd_epi32(flx), _mm512_cvttpd_epi32(flz));
+            let (rx, rz) = (_mm512_cvtpd_ps(_mm512_sub_pd(xx, flx)), _mm512_cvtpd_ps(_mm512_sub_pd(zz, flz)));
+            let ry = _mm256_loadu_ps(self.ry.as_ptr());
+            let base = _mm256_setr_epi32(0, 256, 512, 768, 1024, 1280, 1536, 1792);
+            let perm = |i: __m256i| _mm256_i32gather_epi32::<4>(self.p.as_ptr(), _mm256_add_epi32(base, _mm256_and_si256(i, _mm256_set1_epi32(255))));
+            let one = _mm256_set1_epi32(1);
+            let fy = _mm256_loadu_si256(self.fy.as_ptr() as *const _);
+            let (x0, x1) = (perm(fx), perm(_mm256_add_epi32(fx, one)));
+            let (a, b) = (perm(_mm256_add_epi32(x0, fy)), perm(_mm256_add_epi32(_mm256_add_epi32(x0, fy), one)));
+            let (c, d) = (perm(_mm256_add_epi32(x1, fy)), perm(_mm256_add_epi32(_mm256_add_epi32(x1, fy), one)));
+            let tab = |k: usize| _mm512_setr_ps(GRAD[0][k], GRAD[1][k], GRAD[2][k], GRAD[3][k], GRAD[4][k], GRAD[5][k], GRAD[6][k], GRAD[7][k], GRAD[8][k], GRAD[9][k], GRAD[10][k], GRAD[11][k], GRAD[12][k], GRAD[13][k], GRAD[14][k], GRAD[15][k]);
+            let (gx, gy, gz) = (tab(0), tab(1), tab(2));
+            // a corner's term: GRAD[perm(h) & 15] . (x, y, z), as `get`'s g
+            let g = |h: __m256i, x: __m256, y: __m256, z: __m256| {
+                let i = _mm512_castsi256_si512(_mm256_and_si256(perm(h), _mm256_set1_epi32(15)));
+                let comp = |t: __m512| _mm512_castps512_ps256(_mm512_permutexvar_ps(i, t));
+                _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(comp(gx), x), _mm256_mul_ps(comp(gy), y)), _mm256_mul_ps(comp(gz), z))
+            };
+            let smooth8 = |t: __m256| _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(t, t), t), _mm256_add_ps(_mm256_mul_ps(t, _mm256_sub_ps(_mm256_mul_ps(t, _mm256_set1_ps(6.0)), _mm256_set1_ps(15.0))), _mm256_set1_ps(10.0)));
+            let lerp8 = |t: __m256, p0: __m256, p1: __m256| _mm256_add_ps(p0, _mm256_mul_ps(t, _mm256_sub_ps(p1, p0)));
+            let (z0, z1) = (fz, _mm256_add_epi32(fz, one));
+            let (xa, ya, za) = (smooth8(rx), _mm256_loadu_ps(self.ya.as_ptr()), smooth8(rz));
+            let m1 = _mm256_set1_ps(1.0);
+            let (rx1, ry1, rz1) = (_mm256_sub_ps(rx, m1), _mm256_sub_ps(ry, m1), _mm256_sub_ps(rz, m1));
+            let add = _mm256_add_epi32;
+            let lo = lerp8(ya, lerp8(xa, g(add(a, z0), rx, ry, rz), g(add(c, z0), rx1, ry, rz)), lerp8(xa, g(add(b, z0), rx, ry1, rz), g(add(d, z0), rx1, ry1, rz)));
+            let hi = lerp8(ya, lerp8(xa, g(add(a, z1), rx, ry, rz1), g(add(c, z1), rx1, ry, rz1)), lerp8(xa, g(add(b, z1), rx, ry1, rz1), g(add(d, z1), rx1, ry1, rz1)));
+            let mut v8 = [0f32; 8];
+            _mm256_storeu_ps(v8.as_mut_ptr(), lerp8(za, lo, hi));
+            // the sum in `coarse_at`'s order
+            (0..4).fold(0.0f32, |v, i| v + self.wt[2 * i] * v8[2 * i] + self.wt[2 * i + 1] * v8[2 * i + 1])
+        }
+    }
 }
 
 /// The two-torus test (`Opts::phi_area`), given each torus's largest -0.6 basin: whether the
@@ -2439,7 +2533,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
-    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
+    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, coarse8, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
     let t8 = tick();
     b2s.clear();
@@ -2582,6 +2676,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     prof[9] += t10 - t9;
     claimed.clear();
     cand.clear();
+    coarse8.set(world);
     for &(_, _, cx, cz, wx, wz) in pre.iter() {
         if cand.len() >= o.keep {
             break;
@@ -2601,6 +2696,9 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             if x.abs() > BORDER || z.abs() > BORDER {
                 continue;
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+            let v = coarse8.at(x, z);
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")))]
             let v = coarse_at(world, x, z);
             if v >= MUSHROOM_MAX {
                 continue;
@@ -3176,6 +3274,26 @@ mod tests {
         }
         // (1.8% of lanes: bins with three candidates sit where two copies' windows meet a third's)
         assert!(more < 20_000 * 8 / 20, "{more} lanes with a third candidate");
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    fn coarse8_holds_coarse_at() {
+        // the same value to the bit, anywhere in the world
+        let (mut w, mut c8) = (World::default(), Coarse8::default());
+        let mut state = 99u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 11
+        };
+        for seed in [1, 4025, 2653270166, 9460184691] {
+            w.seed(seed);
+            c8.set(&w);
+            for _ in 0..20_000 {
+                let (x, z) = ((next() % 60_000_000) as i64 - 30_000_000, (next() % 60_000_000) as i64 - 30_000_000);
+                assert_eq!(c8.at(x, z).to_bits(), coarse_at(&w, x, z).to_bits(), "seed {seed} at {x} {z}");
+            }
+        }
     }
 
     #[test]
