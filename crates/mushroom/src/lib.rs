@@ -1487,18 +1487,36 @@ fn coarse_at(w: &World, x: i64, z: i64) -> f32 {
 }
 
 /// The two-torus test (`Opts::phi_area`), given each torus's largest -0.6 basin: whether the
-/// levels at which their largest low regions reach the area sum to at most `phi_max`.
-fn two_tori(o: &Opts, a1: u32, a2: u32, sc: &mut Scratch) -> bool {
-    // a torus whose -0.6 basins are all smaller than the area reaches it above -0.6
+/// levels at which their largest low regions reach the area sum to at most `phi_max`. The first
+/// torus's level comes from its store; the second's must be at most `phi_max` less it (and the
+/// cap): read from its store when it has one (`stored2`), else tested by a pass for its areas
+/// alone below that cut (one store step up, past the store's rounding: never fewer worlds), which
+/// stops at the first region of the area.
+fn two_tori(o: &Opts, a1: u32, a2: u32, stored2: bool, sc: &mut Scratch) -> bool {
+    // a torus whose -0.6 basins are all smaller than the area reaches it above -0.6; a torus
+    // whose pass kept no minima has no known minimum
     let floor = |a: u32| if a < o.phi_area { o.basin_below } else { f32::NEG_INFINITY };
-    let l2_lo = if a2 < o.phi_area { o.basin_below } else { sc.b2.iter().map(|b| b.m).fold(f32::MAX, f32::min) };
-    let Some(l1) = level_at(&sc.d1, (o.phi_max - l2_lo).min(o.phi_cap), o.phi_area, floor(a1), &mut sc.lc) else {
+    let l2_lo = if a2 < o.phi_area {
+        o.basin_below
+    } else if stored2 {
+        sc.b2.iter().map(|b| b.m).fold(f32::MAX, f32::min)
+    } else {
+        f32::NEG_INFINITY
+    };
+    let t = tick();
+    let l1 = level_at(&sc.d1, (o.phi_max - l2_lo).min(o.phi_cap), o.phi_area, floor(a1), &mut sc.lc);
+    sc.prof[7] += tick() - t;
+    let Some(l1) = l1 else {
         return false;
     };
-    let Some(l2) = level_at(&sc.d2, (o.phi_max - l1).min(o.phi_cap), o.phi_area, floor(a2), &mut sc.lc) else {
-        return false;
-    };
-    l1 + l2 <= o.phi_max
+    let cut = (o.phi_max - l1).min(o.phi_cap);
+    if !stored2 {
+        return torus::<9>(sc, true, cut + 1.0 / Q, false, true, false, o.phi_area) >= o.phi_area;
+    }
+    let t = tick();
+    let l2 = level_at(&sc.d2, cut, o.phi_area, floor(a2), &mut sc.lc);
+    sc.prof[7] += tick() - t;
+    l2.is_some_and(|l2| l1 + l2 <= o.phi_max)
 }
 
 /// One world: its islands into `sc.islands`, largest first; returns (places, pairs), (0, 0) for
@@ -1511,11 +1529,12 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // the basin area each torus needs, in cells of its grid
     sc.stage = 1;
     let need = if o.coarse { o.region_min } else { o.region_min << (2 * (LDS - LS)) };
-    // on the fast path the first torus is stored only once both tori's basins let the world
-    // through: with every core busy, streaming its 2 MB to memory cost 17% of the torus, and
-    // storing it again costs only its noise. Its basins' lowest cells are found only for the
-    // worlds that reach their pairs (0.24%), labeling it again, and its main pass stops at the
-    // first component of `need` cells (its area then unknown: u32::MAX)
+    // on the fast path the tori are stored only once both tori's basins let the world through
+    // (the first, for the two-torus test) or it reaches its pairs (the second): with every core
+    // busy, streaming a torus's 2 MB to memory cost 17% of it, and storing it again costs only its
+    // noise. Their basins' lowest cells are found only for the worlds that reach their pairs
+    // (0.24%), labeling them again, and their main passes stop at the first component of `need`
+    // cells (the area then unknown: u32::MAX)
     let defer = o.coarse && !sc.slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
     let stop = if defer && need > 0 { need } else { u32::MAX };
     let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below, !defer, true, !defer, stop) } else { torus::<7>(sc, false, o.basin_below, true, true, true, u32::MAX) };
@@ -1523,7 +1542,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         return (0, 0);
     }
     sc.stage = 2;
-    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below, true, true, true, u32::MAX) } else { torus::<7>(sc, true, o.basin_below, true, true, true, u32::MAX) };
+    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below, !defer, true, !defer, stop) } else { torus::<7>(sc, true, o.basin_below, true, true, true, u32::MAX) };
     if a2 < need {
         return (0, 0);
     }
@@ -1534,17 +1553,13 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // level for the area could not bring the sum to `phi_max` (at least -0.6 when its -0.6 basins
     // are all smaller than the area, else at least its minimum)
     sc.stage = 3;
-    if o.phi_area > 0 && o.coarse {
-        let t = tick();
-        let pass = two_tori(o, a1, a2, sc);
-        sc.prof[7] += tick() - t;
-        if !pass {
-            return (0, 0);
-        }
+    if o.phi_area > 0 && o.coarse && !two_tori(o, a1, a2, !defer, sc) {
+        return (0, 0);
     }
     if defer {
-        // the first torus's basins again, with their lowest cells
+        // both tori's basins again with their lowest cells, the second torus stored
         torus::<9>(sc, false, o.basin_below, false, true, true, u32::MAX);
+        torus::<9>(sc, true, o.basin_below, true, true, true, u32::MAX);
     }
     sc.stage = 4;
     let t = tick();
