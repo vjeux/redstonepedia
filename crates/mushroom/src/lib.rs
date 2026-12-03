@@ -2156,11 +2156,6 @@ fn cell2(x: i64, z: i64) -> usize {
     (j(z) << LDN) | j(x)
 }
 
-/// The decimated field nearest block (x, z).
-fn at(d1: &[i16], d2: &[i16], x: i64, z: i64) -> f32 {
-    dq(d1[cell1(x, z)]) + dq(d2[cell2(x, z)])
-}
-
 /// The 2^L-block grid cells (L = 9: the decimation's; 10: every other one) of a window below the
 /// mushroom bound, and its deepest one.
 /// A realized place of a pair: its midpoint, offsets, the second basin's value there and its
@@ -2199,23 +2194,39 @@ fn prefetch_window<const L: u32>(d1: &[i16], d2: &[i16], cx: i64, cz: i64, wx: i
 }
 
 fn window<const L: u32>(d1: &[i16], d2: &[i16], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (f32, i64, i64)) {
-    let (mut n, mut best) = (0u32, (f32::MAX, 0i64, 0i64));
+    // a cell's field is the sum of two stored values, exact in f32 (Q a power of two, |a + b| <
+    // 2^17): the bound and the minimum compare the integer sums. Each column's cell in either
+    // store once, each row's once (`cell1`, `cell2`); the border's cells skipped as before
+    let tq = (MUSHROOM_MAX * Q).ceil() as i32;
+    let j2 = |v: i64| (v as f64).mul_add(K / DS as f64, 0.5).floor() as i64 as usize & (DN - 1);
+    let j1 = |v: i64| ((v + DS / 2) >> LDS) as usize & (DN - 1);
+    let (mut c1, mut c2, mut gxs, mut nc) = ([0usize; 16], [0usize; 16], [0i64; 16], 0);
+    let mut gx = ((cx - wx) >> L) << L;
+    while gx <= cx + wx {
+        if gx.abs() <= BORDER {
+            assert!(nc < 16, "a window of at most 16 columns");
+            (c1[nc], c2[nc], gxs[nc]) = (j1(gx), j2(gx), gx);
+            nc += 1;
+        }
+        gx += 1 << L;
+    }
+    let (mut n, mut best) = (0u32, (i32::MAX, 0i64, 0i64));
     let mut gz = ((cz - wz) >> L) << L;
     while gz <= cz + wz {
-        let mut gx = ((cx - wx) >> L) << L;
-        while gx <= cx + wx {
-            if gx.abs() <= BORDER && gz.abs() <= BORDER {
-                let v = at(d1, d2, gx, gz);
-                n += (v < MUSHROOM_MAX) as u32;
-                if v < best.0 {
-                    best = (v, gx, gz);
+        if gz.abs() <= BORDER {
+            let (r1, r2) = (j1(gz) << LDN, j2(gz) << LDN);
+            for k in 0..nc {
+                let s = d1[r1 | c1[k]] as i32 + d2[r2 | c2[k]] as i32;
+                n += (s < tq) as u32;
+                if s < best.0 {
+                    best = (s, gxs[k], gz);
                 }
             }
-            gx += 1 << L;
         }
         gz += 1 << L;
     }
-    (n, best)
+    let v = if best.0 == i32::MAX { f32::MAX } else { best.0 as f32 * (1.0 / Q) };
+    (n, (v, best.1, best.2))
 }
 
 /// Along one axis, X = u + m P reads the second torus at k X = k u + D m (mod P), D = (k - 1) P:
@@ -2251,7 +2262,10 @@ impl RealTab {
     /// all six slots tested and kept by value, ran 6% slower a world: bins hold one or two.)
     fn realize(&self, u: i64, a: f64, out: &mut [(i64, f64); 8]) -> usize {
         let mut n = 0;
-        for &i in self.bins[(a as usize >> 9) & 1023].iter().take_while(|&&i| i != u8::MAX) {
+        debug_assert!((0.0..PF).contains(&a));
+        // SAFETY: `a` is an offset in [0, PF) (`offset`): finite and within usize
+        let bin = unsafe { a.to_int_unchecked::<usize>() } >> 9;
+        for &i in self.bins[bin & 1023].iter().take_while(|&&i| i != u8::MAX) {
             let mut e = a - self.dm[i as usize];
             if e > PF / 2.0 {
                 e -= PF;
@@ -2420,8 +2434,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             for &(z, ez) in &rz[..nz] {
                 for &(x, ex) in &rx[..nx] {
                     // probes: the first basin's place, the second's, their midpoint
-                    let (cx, cz) = (x + (ex * HALF_INV_K) as i64, z + (ez * HALF_INV_K) as i64);
-                    let i = [cell2(x, z), cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64), cell1(cx, cz), cell2(cx, cz)];
+                    // SAFETY: the errors are below `tol` (`realize`): finite and small
+                    let t = |v: f64| unsafe { v.to_int_unchecked::<i64>() };
+                    let (cx, cz) = (x + t(ex * HALF_INV_K), z + t(ez * HALF_INV_K));
+                    let i = [cell2(x, z), cell1(x + t(ex * INV_K), z + t(ez * INV_K)), cell1(cx, cz), cell2(cx, cz)];
                     prefetch(d2, i[0]);
                     prefetch(d1, i[1]);
                     prefetch(d1, i[2]);

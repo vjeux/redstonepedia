@@ -347,6 +347,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   0 of 502 tori differ from the full merge tree).
 - **The pre-tests label areas alone** (`ccl_area_row`: a label's area, no row values or minima
   read): the pre-tests 0.149-0.153 ms a world against 0.154-0.157, ~2% in all, the same areas.
+- **The window counts hoist their cells** (`window`): each column's cell in either store once a
+  window and each row's once a row, not every cell's (the second store's through a multiply-add,
+  a floor and a saturating cast); the sum of two stored values is exact in f32 (Q a power of
+  two), so the bound and the minimum compare integer sums. Window counts 0.021 ms a world against
+  0.034; the pairs' offsets and errors cast to integers unchecked (they are in range by
+  construction): pairs 0.045 against 0.048. ~4% in all; every known world and 20,000 random ones
+  the same.
 - **Tried and dropped (Dec 3 9:55-10:00):** a deeper `pair_below` (-1.8 loses 29 of the 80
   7.3m+ worlds) or `center_below` (-1.45 loses 13); octave 0 alone as a pre-test before the
   pre-tests (at its 7.3m+ worlds' minimum, 8 cells below -0.40, it stops 68% but costs 0.076 ms a
