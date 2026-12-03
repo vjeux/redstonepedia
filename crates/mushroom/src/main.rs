@@ -1,6 +1,7 @@
 //! `mushroom scan --base B --worlds W [--step 1] [--threads T] --out F [--min-area 2000000]`:
-//! worlds B, B + step, ... (resumable: F.progress holds seed, largest island, islands measured,
-//! seconds; F every island of at least --min-area: seed area cells chunks x0 x1 z0 z1 lowest x z).
+//! worlds B, B + step, ... (resumable: F.progress holds a line "r LO HI" per finished block of
+//! 1,024 worlds, older files a line per world; F every island of at least --min-area: seed area
+//! cells chunks x0 x1 z0 z1 lowest x z).
 //! `mushroom world --seed S1,S2,...`: single worlds, one per thread. `mushroom island --seed S --x X --z Z`: the
 //! exact island holding a block. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
@@ -186,45 +187,76 @@ fn main() {
             let (base, worlds, step): (i64, i64, i64) = (arg(&args, "--base", 1), arg(&args, "--worlds", 1000), arg(&args, "--step", 1));
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             let (out, min_area): (String, u64) = (arg(&args, "--out", String::from("mushroom.tsv")), arg(&args, "--min-area", 2_000_000));
+            // progress: a line "r LO HI" per finished block of BLOCK worlds (every world of the
+            // range from LO to HI with this step is done); older files hold a line per world
+            const BLOCK: i64 = 1024;
             let progress = format!("{out}.progress");
-            let done: std::collections::HashSet<i64> = std::fs::read_to_string(&progress).unwrap_or_default().lines().filter_map(|l| l.split('\t').next()?.parse().ok()).collect();
-            let todo: Vec<i64> = (0..worlds).map(|i| base + i * step).filter(|s| !done.contains(s)).collect();
-            eprintln!("{} worlds to scan ({} done before), {threads} threads", todo.len(), done.len());
+            let (mut ranges, mut single) = (Vec::<(i64, i64)>::new(), std::collections::HashSet::<i64>::new());
+            for l in std::fs::read_to_string(&progress).unwrap_or_default().lines() {
+                let mut c = l.split('\t');
+                match c.next() {
+                    Some("r") => {
+                        if let (Some(Ok(lo)), Some(Ok(hi))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<i64>)) {
+                            ranges.push((lo, hi));
+                        }
+                    }
+                    Some(s) => {
+                        if let Ok(s) = s.parse() {
+                            single.insert(s);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            ranges.sort_unstable();
+            let is_done = |s: i64| single.contains(&s) || ranges.partition_point(|r| r.0 <= s).checked_sub(1).is_some_and(|k| s <= ranges[k].1);
+            let left = (0..worlds).filter(|&i| !is_done(base + i * step)).count();
+            eprintln!("{left} worlds to scan ({} done before), {threads} threads", worlds as usize - left);
             let open = |f: &str| Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f).unwrap());
             let (out_f, prog_f) = (open(&out), open(&progress));
             let (next, count, best) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new((0u64, String::new())));
+            let blocks = (worlds + BLOCK - 1) / BLOCK;
             let t0 = Instant::now();
             std::thread::scope(|s| {
                 for _ in 0..threads {
                     s.spawn(|| {
                         let mut sc = Scratch::default();
-                        let (mut lines, mut prog) = (String::new(), String::new());
-                        while let Some(&seed) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let t = Instant::now();
-                            scan(seed, &o, &mut sc);
-                            lines.clear();
-                            prog.clear();
-                            for i in sc.islands.iter().filter(|i| i.area() >= min_area) {
-                                lines.push_str(&line(seed, i));
+                        let mut lines = String::new();
+                        loop {
+                            let b = next.fetch_add(1, Ordering::Relaxed) as i64;
+                            if b >= blocks {
+                                break;
                             }
-                            let top = sc.islands.first().map_or(0, |i| i.area());
-                            prog.push_str(&format!("{seed}\t{top}\t{}\t{:.2}\n", sc.islands.len(), t.elapsed().as_secs_f64()));
+                            let (i0, i1) = (b * BLOCK, ((b + 1) * BLOCK).min(worlds));
+                            let todo: Vec<i64> = (i0..i1).map(|i| base + i * step).filter(|&s| !is_done(s)).collect();
+                            if todo.is_empty() {
+                                continue;
+                            }
+                            lines.clear();
+                            for &seed in &todo {
+                                scan(seed, &o, &mut sc);
+                                for i in sc.islands.iter().filter(|i| i.area() >= min_area) {
+                                    lines.push_str(&line(seed, i));
+                                }
+                                if let Some(i) = sc.islands.first() {
+                                    let mut b = best.lock().unwrap();
+                                    if i.area() > b.0 {
+                                        *b = (i.area(), format!("seed {seed}: {:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1]));
+                                        eprintln!("new best {}", b.1);
+                                    }
+                                }
+                                let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n % 100_000 == 0 {
+                                    let h = t0.elapsed().as_secs_f64() / 3600.0;
+                                    eprintln!("{n} worlds in {h:.2} h ({:.0} worlds/hour); best {}", n as f64 / h, best.lock().unwrap().1);
+                                }
+                            }
+                            // the block's islands, then the block (so a resumed scan redoes a block
+                            // whose islands may be missing)
                             if !lines.is_empty() {
                                 out_f.lock().unwrap().write_all(lines.as_bytes()).unwrap();
                             }
-                            prog_f.lock().unwrap().write_all(prog.as_bytes()).unwrap();
-                            if let Some(i) = sc.islands.first() {
-                                let mut b = best.lock().unwrap();
-                                if i.area() > b.0 {
-                                    *b = (i.area(), format!("seed {seed}: {:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1]));
-                                    eprintln!("new best {}", b.1);
-                                }
-                            }
-                            let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n % 1000 == 0 {
-                                let h = t0.elapsed().as_secs_f64() / 3600.0;
-                                eprintln!("{n} worlds in {h:.2} h ({:.0} worlds/hour); best {}", n as f64 / h, best.lock().unwrap().1);
-                            }
+                            prog_f.lock().unwrap().write_all(format!("r\t{}\t{}\n", base + i0 * step, base + (i1 - 1) * step).as_bytes()).unwrap();
                         }
                     });
                 }
