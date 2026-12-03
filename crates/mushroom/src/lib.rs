@@ -645,17 +645,50 @@ fn qbound(b: f32) -> i16 {
     (b * Q).ceil() as i16
 }
 
-/// A row of the torus into its fixed-point store.
-fn quantize(row: &[f32], out: &mut [i16]) {
-    assert!(row.len() == out.len() && row.len().is_multiple_of(16));
+/// A stored torus (fixed point, `Q` steps a unit), its rows 64-byte aligned for streaming
+/// stores (`quantize_nt`).
+#[derive(Default)]
+struct Tor {
+    buf: Vec<i16>,
+    off: usize,
+}
+
+impl Tor {
+    fn alloc(&mut self) {
+        if self.buf.len() < DN * DN + 32 {
+            self.buf = vec![0; DN * DN + 32];
+            self.off = ((64 - (self.buf.as_ptr() as usize & 63)) & 63) / 2;
+        }
+    }
+}
+
+impl std::ops::Deref for Tor {
+    type Target = [i16];
+    fn deref(&self) -> &[i16] {
+        &self.buf[self.off..self.off + DN * DN]
+    }
+}
+
+impl std::ops::DerefMut for Tor {
+    fn deref_mut(&mut self) -> &mut [i16] {
+        let o = self.off;
+        &mut self.buf[o..o + DN * DN]
+    }
+}
+
+/// `quantize` with streaming stores into a 32-byte aligned `out`: a store is read later, if at
+/// all, from memory, so caching it would only evict the noise's tables (and cost a read first).
+fn quantize_nt(row: &[f32], out: &mut [i16]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    // SAFETY: AVX-512F is enabled; 16 values a step within the equal lengths above
+    // SAFETY: AVX-512F is enabled; out is 32-byte aligned (asserted) and as long as row, both a
+    // multiple of 16
     unsafe {
         use std::arch::x86_64::*;
+        assert!(row.len() == out.len() && row.len().is_multiple_of(16) && (out.as_ptr() as usize).is_multiple_of(32));
         let s = _mm512_set1_ps(Q);
         for i in (0..row.len()).step_by(16) {
             let v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(row.as_ptr().add(i)), s));
-            _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut _, _mm512_cvtsepi32_epi16(v));
+            _mm256_stream_si256(out.as_mut_ptr().add(i) as *mut _, _mm512_cvtsepi32_epi16(v));
         }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
@@ -769,8 +802,8 @@ pub struct Scratch {
     abef: Vec<f32>,
     strip: Vec<f32>,
     tiles: [Vec<f32>; 3],
-    d1: Vec<i16>,
-    d2: Vec<i16>,
+    d1: Tor,
+    d2: Tor,
     runs: [Vec<Run>; 3],
     runs2: [Vec<Run>; 3],
     o1b: Vec<f32>,
@@ -912,7 +945,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
     // a strip is one of octave 0's lattice rows (2,048 blocks); every dec-th sample is decimated
     let (band, dec) = ((2048 >> LS) as usize, (DS >> LS) as usize);
     strip.resize(band * n, 0.0);
-    d.resize(DN * DN, 0);
+    d.alloc();
     parent.clear();
     lmin.clear();
     out.clear();
@@ -967,7 +1000,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                         let z = (za + h * 512 + r) & (n - 1);
                         let row = &strip[(4 * h + r) * n..][..n];
                         let t3 = tick();
-                        quantize(row, &mut d[z << LDN..][..DN]);
+                        quantize_nt(row, &mut d[z << LDN..][..DN]);
                         let t4 = tick();
                         prof[3] += t4 - t3;
                         ccl_row(row, z, below, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
@@ -978,6 +1011,8 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
             // the halves meet: rows r0 + 511 | r0 + 512 and r0 + 1023 | r0
             join_rows(&runs2[2], &runs[0], parent, n as u32);
             join_rows(&runs[2], &runs2[0], parent, n as u32);
+            // SAFETY: sfence has no preconditions; it orders the streaming stores before reads
+            unsafe { _mm_sfence() };
         }
     } else {
         octs.resize_with(4, Oct::default);
@@ -1641,7 +1676,7 @@ mod tests {
                 let (a, b) = (torus::<9>(&mut fast, second, -0.6), torus::<9>(&mut slow, second, -0.6));
                 let (df, ds) = if second { (&fast.d2, &slow.d2) } else { (&fast.d1, &slow.d1) };
                 // the stores differ by at most a step where a value sits on a rounding boundary
-                let worst = df.iter().zip(ds).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
+                let worst = df.iter().zip(ds.iter()).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
                 assert!(worst <= 1, "seed {seed}, torus {}: stored values differ by {worst} steps", second as u8 + 1);
                 assert_eq!(a, b, "seed {seed}, torus {}: the largest basin", second as u8 + 1);
             }

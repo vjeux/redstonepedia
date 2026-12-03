@@ -165,7 +165,14 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 - **The stored tori in fixed point** (i16, 8,192 steps a unit, 1.2e-4 apart): with every core
   busy the 4 MB f32 store of every torus slowed 12 times (memory bandwidth: 5 MB a world, most
   never read), and halving it sped up the parts reading memory too. 70,400 random worlds on 176
-  threads: 3.22 s against 4.62 (and 5.01 at -1.0).
+  threads: 3.22 s against 4.62 (and 5.01 at -1.0). Streaming stores (`quantize_nt`, rows 64-byte
+  aligned: `Tor`) then skip the read of every line before it is written and keep the store out
+  of the caches the noise and the basin pass use: 140,800 worlds 5.79 s against 6.55, every
+  part faster (store 0.29 ms a world against 0.41, basin pass 0.96 against 1.16).
+- **Tried and dropped (filters):** a first-torus basin of 11 cells instead of 10 (6% faster,
+  every 6.5m+ world kept, but at 12 a 7m+ record is lost: one sits at 11); ranking places for
+  the window counts by their probe's depth (6 of 44 6.5m+ worlds kept); labeling below -0.6
+  in the two-torus test when a 23-cell basin exists (exact, rarely used).
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world on
   an idle core): the octave 1-3 tiles 3.6, the strips (octave 0 and the tiles' sum) 2.8, the
   torus store 0.2, runs 0.6, basins 0.4, the two-torus test 0.3, pairs 1.2, window counts 0.7,
