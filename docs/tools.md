@@ -1074,7 +1074,7 @@ seas and aquifer lava lakes): how it works, the records and how to run a search 
 | `mushroom levels --seed S1,... \| --seeds-from F1,F2 [--area 23] [--cut -0.45]` | each torus's level at which its largest low region reaches --area cells by `level_at` (the two-torus test) against the full merge tree, and `level_at`'s time and work |
 | `mushroom lcurve --seeds-from F1,F2 [--min-island 6000000] [--random-base B --random N] [--areas 1,4,9,16,23,27,36] [--levels -0.7,...,-0.5] [--out lcurve.tsv]` | per world and torus, the level at which the largest low region reaches each area and the largest region's area below each level; a report of how well they separate the worlds with a --min-island island from random ones (the calibration of `Opts::region_min`) |
 | `mushroom top --files F1,D2,... [--n 200] [--min 6000000] [--ranked 1]` | the largest islands of scan files (a directory: its .tsv files), the best of each seed, largest first; --ranked adds a rank and a /tp (`designs/seedfind/mushroom-top1000.tsv`). `--seeds-from` takes directories too |
-| `seedfind mushroom-check --seed S --x X --z Z [--samples 300]` | an island's cells against the official server (`execute if biome` on force-loaded samples) |
+| `seedfind mushroom-check --seed S --x X --z Z [--samples 300] [--processors 24]` | an island's cells against the official server (`execute if biome` on force-loaded samples; ~2.5 min with 24 processors, ~10 with the JVM's default 2) |
 
 ## Videos and showcase (coordinator only: the X displays are shared)
 

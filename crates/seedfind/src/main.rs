@@ -1085,13 +1085,15 @@ fn main() {
             }
             let mut s = mctas::vanilla::VanillaServer::start(&mctas::vanilla::VanillaOptions {
                 version: "26.3".into(),
-                heap_mb: 4096,
+                heap_mb: 6144,
                 default_world: true,
                 seed,
                 frozen: false,
                 with_bot: false,
                 view_distance: 2,
                 simulation_distance: 2,
+                // the chunks generate in parallel (2 processors, the JVM's default here: ~10 min)
+                processors: arg(&args, "--processors", 24),
                 ..Default::default()
             })
             .unwrap();
