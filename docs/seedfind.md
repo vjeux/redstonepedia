@@ -162,6 +162,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   islands the test reached -0.997 at most, on 6.5m+ ones -1.035, on 6.8m+ ones -1.076 (`mushroom
   lcurve --min-island`). At -1.03 every 6.5m+ world the scan finds is kept (and all four 7m+)
   while 1.6% of random worlds get to their pairs against 4.4%.
+- **Then set by the 7m+ islands** (`phi_max` = -1.05, `phi_cap` = -0.47), once the record was
+  7.89m: the 22 worlds of ~1.1B with a 7m+ island reach -1.052 at most (each torus -0.489; the 8
+  largest, 7.2m+, -1.069; the record -1.164), so -1.05 keeps all 22 while 0.7% of random worlds
+  get to their pairs: 140,800 random worlds on 176 threads 5.20-5.37 s against 5.80-5.89 (-1.045:
+  5.32; -1.06 loses a 7m+ world). It keeps 147 of the 160 worlds with a 6.5m+ island (157 at
+  -1.03). The cap -0.47 labels fewer runs (the test 10% faster) and keeps the same worlds; -0.48
+  loses a 6.5m+ one.
 - **The stored tori in fixed point** (i16, 8,192 steps a unit, 1.2e-4 apart): with every core
   busy the 4 MB f32 store of every torus slowed 12 times (memory bandwidth: 5 MB a world, most
   never read), and halving it sped up the parts reading memory too. 70,400 random worlds on 176

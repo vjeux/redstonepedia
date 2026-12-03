@@ -76,10 +76,11 @@ pub struct Opts {
     pub region_min: u32,
     /// The two-torus test (0: off): a world is skipped unless the levels at which each torus's
     /// largest low region first reaches `phi_area` 512-block cells sum to at most `phi_max`, each
-    /// at most `phi_cap` (`level_at`). Calibrated on the islands a record could be: the worlds of
-    /// every finished range whose 6.5m+ island the scan finds reach -1.035 at most (6.8m+: -1.076;
-    /// 6m+: -0.997), so -1.03 keeps all of them and all four 7m+, and passes 1.6% of random
-    /// worlds against 4.4% at -1.0 and 12.7% for the basin areas alone (`mushroom lcurve`).
+    /// at most `phi_cap` (`level_at`). Calibrated on the islands a record could be: with the
+    /// record at 7.89m, the 22 worlds of ~1.1B with a 7m+ island reach -1.052 at most (and each
+    /// torus -0.489; the 8 largest, 7.2m+, -1.069), so -1.05 and -0.47 keep all 22 and pass 0.7%
+    /// of random worlds against 1.6% at -1.03 (147 of the 160 worlds with a 6.5m+ island are
+    /// kept, 157 at -1.03; `mushroom lcurve --min-island`).
     pub phi_area: u32,
     pub phi_max: f32,
     pub phi_cap: f32,
@@ -109,8 +110,8 @@ impl Default for Opts {
             prescore: 4000,
             region_min: 10,
             phi_area: 23,
-            phi_max: -1.03,
-            phi_cap: -0.45,
+            phi_max: -1.05,
+            phi_cap: -0.47,
             flood8: true,
         }
     }
