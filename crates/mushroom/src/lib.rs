@@ -18,7 +18,7 @@
 //!    blocks of the second basin: a table of D m mod P).
 //! 3. A place is kept when the field is below -1.4 at one of the basins or their midpoint, once
 //!    per 1,024-block cell, and scored by its 512-grid cells below the bound.
-//! 4. The 100 best are flooded on the 128-block grid; the 3 largest estimated at 4M+ blocks are
+//! 4. The 100 best are flooded on the 128-block grid; the 3 largest estimated at 5M+ blocks are
 //!    measured exactly (the game's own continentalness, bit for bit).
 //!
 //! Nothing is allocated per world once a thread's buffers have grown.
@@ -55,6 +55,11 @@ pub struct Opts {
     pub center_below: f32,
     pub keep: usize,
     pub measure: usize,
+    /// Islands are measured exactly when their rough flood says this many blocks or more: with
+    /// every core busy, measuring those of 4-5M took a quarter of the time (35,200 random
+    /// worlds: 3.60 s against 2.69). Rough estimates run 0.67 to 1.04 of the exact area (one
+    /// 6.643m island in 300 of 6m+ said 4.456m, the next lowest 0.74), so a record past 7.34m
+    /// would need the worst estimate seen to go unmeasured.
     pub est_min: u64,
     pub cap: u64,
     /// The basins from the 512-block grid (the tori computed only there: 16 times fewer samples)
@@ -91,7 +96,7 @@ impl Default for Opts {
             center_below: -1.4,
             keep: 100,
             measure: 3,
-            est_min: 4_000_000,
+            est_min: 5_000_000,
             cap: 50_000_000,
             coarse: true,
             prescore: 4000,
@@ -768,7 +773,7 @@ fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<R
 }
 
 /// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
-/// grid: its 512-block decimation into `d`, its basins below `below` (lowest first) into `out`;
+/// grid: its 512-block decimation into `d`, its basins below `below` into `out`;
 /// returns the largest basin's area (cells of the grid). On the 512-block grid the octaves come
 /// by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise strip by strip.
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
@@ -907,7 +912,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
             out.push(Basin { m, x: (i as usize % n) as i64 * s, z: (i as usize / n) as i64 * s, area: a });
         }
     }
-    out.sort_unstable_by(|a, b| a.m.partial_cmp(&b.m).unwrap());
+    // (sorted by depth only for a world that gets to its pairs: `scan`)
     prof[5] += tick() - t6;
     largest
 }
@@ -1015,7 +1020,7 @@ fn coarse_at(w: &World, x: i64, z: i64) -> f32 {
 fn two_tori(o: &Opts, a1: u32, a2: u32, sc: &mut Scratch) -> bool {
     // a torus whose -0.6 basins are all smaller than the area reaches it above -0.6
     let floor = |a: u32| if a < o.phi_area { o.basin_below } else { f32::NEG_INFINITY };
-    let l2_lo = if a2 < o.phi_area { o.basin_below } else { sc.b2[0].m };
+    let l2_lo = if a2 < o.phi_area { o.basin_below } else { sc.b2.iter().map(|b| b.m).fold(f32::MAX, f32::min) };
     let Some(l1) = level_at(&sc.d1, (o.phi_max - l2_lo).min(o.phi_cap), o.phi_area, floor(a1), &mut sc.lc) else {
         return false;
     };
@@ -1057,6 +1062,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         }
     }
     sc.stage = 4;
+    let t = tick();
+    sc.b1.sort_unstable_by(|a, b| a.m.total_cmp(&b.m));
+    sc.b2.sort_unstable_by(|a, b| a.m.total_cmp(&b.m));
+    sc.prof[5] += tick() - t;
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }

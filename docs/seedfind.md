@@ -179,10 +179,16 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   against 6.1, 0.0053 s a world on an idle core against 0.0104, 1.5 times the worlds an hour
   with every core busy.
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
-  smaller island; 6+ cells keep 16 of 22); screening the first torus on a 1,024- or 2,048-block
-  grid first (kept every positive only where it stopped 12-15% of worlds, against 64% for the
-  512-block basin areas); measuring only islands estimated at 6.5m+ (one 6.643m island's rough
-  flood said 4.456m: its 128-block flood split at a neck).
+  smaller island; 6+ cells keep 16 of 22), or only basins in a 10+ cell region below -0.45 (15%
+  faster, one 6.5m+ world of 43 lost: a big island's basin can be a lone dip of one torus where
+  the other is deep); screening the first torus on a 1,024- or 2,048-block grid first (kept
+  every positive only where it stopped 12-15% of worlds, against 64% for the 512-block basin
+  areas); measuring only the largest estimate (4 of 300 6m+ islands lost for 2%).
+- **Measuring only 5M+ estimates** (`Opts::est_min`, 4M before): with every core busy the
+  islands estimated at 4-5M took a quarter of the time (35,200 random worlds: 3.60 s against
+  2.69). Rough estimates run 0.67 to 1.04 of the exact area; the one 6.643m island in 300 whose
+  128-block flood split at a neck (4.456m) is the 6.5m+ world it loses (42 of 43; 13 of 13 at
+  6.8m+, all four 7m+).
 - **What it keeps.** Of 15 worlds with a 6m+ island, the 512-block scan keeps 14 (seed 3090744's
   6.24m is the one missed), as does the 128-block scan with pairs below -1.9 at 2.3 times the
   cost (below -1.8: all 15 at 3.5 times). Looser pairs on the 512-block grid do not help: the
