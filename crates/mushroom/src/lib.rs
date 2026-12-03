@@ -60,14 +60,20 @@ pub struct Opts {
     /// Window counts on the 512-block grid only for the best this many places by their
     /// 1,024-block count (0: all).
     pub prescore: usize,
+    /// A world is skipped unless each torus has a basin of at least this many 512-block cells
+    /// (the first torus is tested before the second is computed).
+    pub region_min: u32,
 }
 
 impl Default for Opts {
     /// What the scan runs: of 20 worlds with a 6m+ island, 19 keep it, 0.025 s a world on an idle
     /// core (all window counts on the 512-block grid: 0.029 s, the same 19; a 2,000 prescore:
-    /// 0.0246 s but 18; the fine grid with pairs below -1.9: 14 of the first 15, 0.064 s).
+    /// 0.0246 s but 18; the fine grid with pairs below -1.9: 14 of the first 15, 0.064 s). The
+    /// basin areas: the 132 worlds with a 6m+ island this scan finds have a first-torus basin of
+    /// 10 cells or more, a second of 11 or more (the 6.8m+ ones 11 and more); a 10-cell minimum
+    /// skips 64% of random worlds after the first torus, 87% after the second (`lcurve`).
     fn default() -> Self {
-        Opts { basin_below: -0.6, pair_below: -1.7, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000, coarse: true, prescore: 4000 }
+        Opts { basin_below: -0.6, pair_below: -1.7, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000, coarse: true, prescore: 4000, region_min: 10 }
     }
 }
 
@@ -392,7 +398,7 @@ pub struct Scratch {
     d2: Vec<f32>,
     runs: [Vec<Run>; 3],
     parent: Vec<u32>,
-    lmin: Vec<(f32, u32)>,
+    lmin: Vec<(f32, u32, u32)>,
     b1: Vec<Basin>,
     b2: Vec<Basin>,
     b2s: Vec<(f32, f32, f64, f64)>,
@@ -409,8 +415,9 @@ pub struct Scratch {
 }
 
 /// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
-/// grid: its 512-block decimation into `d`, its basins below `below` (lowest first) into `out`.
-fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) {
+/// grid: its 512-block decimation into `d`, its basins below `below` (lowest first) into `out`;
+/// returns the largest basin's area (cells of the grid).
+fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
     let Scratch { world, octs, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, .. } = sc;
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
     let (s, n) = (1i64 << LS, (P >> LS) as usize);
@@ -478,7 +485,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) {
                 let mi = (s0..c).min_by(|&i, &j| row[i].partial_cmp(&row[j]).unwrap()).unwrap();
                 let l = parent.len() as u32;
                 parent.push(l);
-                lmin.push((row[mi], (z * n + mi) as u32));
+                lmin.push((row[mi], (z * n + mi) as u32, (c - s0) as u32));
                 cur.push(Run { s: s0 as u32, e: c as u32, l });
             }
             if b + r > 0 {
@@ -498,17 +505,25 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) {
     join_rows(prev, first, parent, n as u32);
     for l in 0..parent.len() as u32 {
         let r = find(parent, l);
-        if lmin[l as usize].0 < lmin[r as usize].0 {
-            lmin[r as usize] = lmin[l as usize];
+        if r != l {
+            let a = lmin[l as usize];
+            let b = &mut lmin[r as usize];
+            b.2 += a.2;
+            if a.0 < b.0 {
+                (b.0, b.1) = (a.0, a.1);
+            }
         }
     }
+    let mut largest = 0;
     for l in 0..parent.len() as u32 {
         if parent[l as usize] == l {
-            let (m, i) = lmin[l as usize];
+            let (m, i, a) = lmin[l as usize];
+            largest = largest.max(a);
             out.push(Basin { m, x: (i as usize % n) as i64 * s, z: (i as usize / n) as i64 * s });
         }
     }
     out.sort_unstable_by(|a, b| a.m.partial_cmp(&b.m).unwrap());
+    largest
 }
 
 /// The decimations' cells nearest block (x, z) (first torus) and (k x, k z) (second).
@@ -609,15 +624,20 @@ fn coarse_at(w: &World, x: i64, z: i64) -> f32 {
     (0..4).map(|i| w.cont.octave(i)).fold(0.0f32, |v, (a, b, f, wt)| v + wt * a.get(x * f, 0.0, z * f) + wt * b.get(x * (f * K), 0.0, z * (f * K)))
 }
 
-/// One world: its islands into `sc.islands`, largest first; returns (places, pairs).
+/// One world: its islands into `sc.islands`, largest first; returns (places, pairs), (0, 0) for
+/// a world skipped for its basins' areas (`Opts::region_min`).
 pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     sc.world.seed(seed);
-    if o.coarse {
-        torus::<9>(sc, false, o.basin_below);
-        torus::<9>(sc, true, o.basin_below);
-    } else {
-        torus::<7>(sc, false, o.basin_below);
-        torus::<7>(sc, true, o.basin_below);
+    sc.islands.clear();
+    // the basin area each torus needs, in cells of its grid
+    let need = if o.coarse { o.region_min } else { o.region_min << (2 * (LDS - LS)) };
+    let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below) } else { torus::<7>(sc, false, o.basin_below) };
+    if a1 < need {
+        return (0, 0);
+    }
+    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below) } else { torus::<7>(sc, true, o.basin_below) };
+    if a2 < need {
+        return (0, 0);
     }
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
@@ -729,6 +749,79 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     (places, pairs)
 }
 
+/// A torus's sublevel sets read in value order (`lcurve`): the buffers.
+#[derive(Default)]
+pub struct LCurve {
+    cells: Vec<(f32, u32)>,
+    parent: Vec<u32>,
+    size: Vec<u32>,
+    active: Vec<u64>,
+}
+
+/// The level at which the largest low region (8-connected, wrapping) of a 512-block torus
+/// (`Scratch::tori` after a coarse scan) first reaches each of `areas` (cells, increasing) into
+/// `out`, and the largest region's area below each of `levels` (increasing, at most `top`) into
+/// `sizes`: the sublevel sets' merge tree over the cells below `top`, read in value order (an
+/// area not reached below `top` reads `top`).
+#[allow(clippy::too_many_arguments)]
+pub fn lcurve(d: &[f32], top: f32, areas: &[u32], out: &mut [f32], levels: &[f32], sizes: &mut [u32], lc: &mut LCurve) {
+    let LCurve { cells, parent, size, active } = lc;
+    cells.clear();
+    cells.extend(d.iter().enumerate().filter(|&(_, &v)| v < top).map(|(i, &v)| (v, i as u32)));
+    cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    parent.resize(DN * DN, 0);
+    size.resize(DN * DN, 0);
+    active.clear();
+    active.resize(DN * DN / 64, 0);
+    out.fill(top);
+    let (mut best, mut k, mut j, m) = (0u32, 0usize, 0usize, DN - 1);
+    for &(v, i) in cells.iter() {
+        while j < levels.len() && v >= levels[j] {
+            sizes[j] = best;
+            j += 1;
+        }
+        if k == areas.len() && j == levels.len() {
+            break;
+        }
+        let i = i as usize;
+        (parent[i], size[i]) = (i as u32, 1);
+        active[i >> 6] |= 1 << (i & 63);
+        let (x, z) = (i & m, i >> LDN);
+        for (dx, dz) in [(m, m), (0, m), (1, m), (m, 0), (1, 0), (m, 1), (0, 1), (1, 1)] {
+            let j = (((z + dz) & m) << LDN) | ((x + dx) & m);
+            if (active[j >> 6] >> (j & 63)) & 1 == 0 {
+                continue;
+            }
+            let (a, b) = (find(parent, i as u32) as usize, find(parent, j as u32) as usize);
+            if a != b {
+                let (big, small) = if size[a] >= size[b] { (a, b) } else { (b, a) };
+                parent[small] = big as u32;
+                size[big] += size[small];
+            }
+        }
+        let s = size[find(parent, i as u32) as usize];
+        if s > best {
+            best = s;
+            while k < areas.len() && best >= areas[k] {
+                out[k] = v;
+                k += 1;
+            }
+        }
+    }
+    while j < levels.len() {
+        sizes[j] = best;
+        j += 1;
+    }
+}
+
+impl Scratch {
+    /// The last world's two tori on the 512-block grid (after a coarse `scan`; after a fine one,
+    /// their 512-block decimations).
+    pub fn tori(&self) -> (&[f32], &[f32]) {
+        (&self.d1, &self.d2)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,7 +856,7 @@ mod tests {
 
     #[test]
     fn seed_4025_has_its_5_4m_island_and_allocates_nothing_warm() {
-        let o = Opts { est_min: 0, coarse: false, pair_below: -1.8, ..Opts::default() };
+        let o = Opts { est_min: 0, coarse: false, pair_below: -1.8, region_min: 0, ..Opts::default() };
         let mut sc = Scratch::default();
         scan(4025, &o, &mut sc);
         assert_eq!(sc.islands[0].cells, 338_490, "seed 4025's 5.416m island");

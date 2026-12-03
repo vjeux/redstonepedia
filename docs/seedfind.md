@@ -136,7 +136,19 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   basins from runs of below-bound bits), pairs from a realization table, every grid a power of
   two: 2.4M; then, since only the largest island matters (vjeux), the tori and their basins on
   the 512-block grid only (16 times fewer samples) with pairs below -1.7: 0.027 s a world on an
-  idle core against 0.096 before.
+  idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
+- **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
+  yield a big island cheaply"). A big island needs both tori low over a broad area at the same
+  place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
+  low region first reaches A cells (`mushroom lcurve`, the merge tree in value order). On 132
+  worlds whose 6m+ island the scan finds against 5,000 random worlds, L1(23) + L2(23) (6m blocks)
+  at the positives' largest drops 95.4% of random worlds with none lost, the first torus alone
+  (L1(9)) 70.6%. The same information comes free from the basin pass: the largest region below
+  -0.6 had at least 10 cells in the first torus and 11 in the second in every positive (11 or
+  more in the 6.8m+ ones). `Opts::region_min` = 10: a world whose first torus has no 10-cell
+  basin is skipped before the second torus is computed (64% of random worlds), then one whose
+  second has none (87% in all). All 132 positives and both records are still found; 0.0132 s a
+  world on an idle core against 0.0272 (1,000 random worlds).
 - **What it keeps.** Of 15 worlds with a 6m+ island, the 512-block scan keeps 14 (seed 3090744's
   6.24m is the one missed), as does the 128-block scan with pairs below -1.9 at 2.3 times the
   cost (below -1.8: all 15 at 3.5 times). Looser pairs on the 512-block grid do not help: the

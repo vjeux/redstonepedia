@@ -5,7 +5,7 @@
 //! exact island holding a block. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
-use mushroom::{island, scan, Flood, Island, Opts, Scratch, World};
+use mushroom::{island, lcurve, scan, Flood, Island, LCurve, Opts, Scratch, World};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -36,16 +36,28 @@ fn main() {
         cap: arg(&args, "--cap", d.cap),
         coarse: arg(&args, "--coarse", d.coarse as u8) != 0,
         prescore: arg(&args, "--prescore", d.prescore),
+        region_min: arg(&args, "--region-min", d.region_min),
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {
+            // world --seed S1,S2,... | --seeds-from F1,F2 [--min-island 6000000]: single worlds
+            // (the files' seeds with an island of --min-island), then how many have one
+            let min_island: u64 = arg(&args, "--min-island", 6_000_000);
+            let seeds: Vec<i64> = match args.iter().any(|a| a == "--seeds-from") {
+                true => file_seeds(&arg(&args, "--seeds-from", String::new()), min_island),
+                false => arg(&args, "--seed", String::from("1")).split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect(),
+            };
             let mut sc = Scratch::default();
-            for seed in arg(&args, "--seed", String::from("1")).split(',').filter_map(|s| s.trim().parse::<i64>().ok()) {
+            let (t0, mut found) = (Instant::now(), 0);
+            for &seed in &seeds {
                 let t = Instant::now();
                 let (places, pairs) = scan(seed, &o, &mut sc);
                 let tops: Vec<String> = sc.islands.iter().take(3).map(|i| format!("{:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1])).collect();
+                found += sc.islands.first().is_some_and(|i| i.area() >= min_island) as usize;
                 println!("seed {seed}: {:.3} s, {pairs} pairs, {places} places; {}", t.elapsed().as_secs_f64(), tops.join(", "));
             }
+            let secs = t0.elapsed().as_secs_f64();
+            println!("{} worlds in {secs:.2} s ({:.4} s a world), {found} with a {:.1}m+ island", seeds.len(), secs / seeds.len() as f64, min_island as f64 / 1e6);
         }
         Some("island") => {
             let mut w = World::default();
@@ -102,6 +114,165 @@ fn main() {
             });
             println!("done: {} worlds; best {}", count.load(Ordering::Relaxed), best.lock().unwrap().1);
         }
-        _ => eprintln!("usage: mushroom scan|world|island (see the source's header)"),
+        Some("lcurve") => {
+            // lcurve --seeds-from F1,F2 [--min-island 6000000] [--random-base 9100001 --random 3000]
+            // [--areas 1,4,9,16,23,27,36] [--top -0.2] [--threads T] [--out lcurve.tsv]: each world's
+            // scan and, per torus, the level at which its largest low region reaches each area
+            // (`mushroom::lcurve`, 512-block cells); the report: how well those levels separate
+            // the worlds whose scan finds an island of --min-island (the files' seeds with one)
+            // from random ones
+            let min_island: u64 = arg(&args, "--min-island", 6_000_000);
+            let mut seeds: Vec<(i64, bool)> = file_seeds(&arg(&args, "--seeds-from", String::new()), min_island).into_iter().map(|s| (s, false)).collect();
+            let (rb, rn): (i64, i64) = (arg(&args, "--random-base", 9_100_001), arg(&args, "--random", 3000));
+            seeds.extend((0..rn).map(|i| (rb + i, true)));
+            let areas: Vec<u32> = arg(&args, "--areas", String::from("1,4,9,16,23,27,36")).split(',').map(|a| a.parse().unwrap()).collect();
+            let levels: Vec<f32> = arg(&args, "--levels", String::from("-0.7,-0.65,-0.6,-0.55,-0.5")).split(',').map(|a| a.parse().unwrap()).collect();
+            let top: f32 = arg(&args, "--top", -0.2);
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
+            eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);
+            // both tori of every world: no world skipped for its basins
+            let o = Opts { region_min: 0, ..o.clone() };
+            let (rows, next) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let (mut sc, mut lc) = (Scratch::default(), LCurve::default());
+                        let (mut l1, mut l2) = (vec![0f32; areas.len()], vec![0f32; areas.len()]);
+                        let (mut s1, mut s2) = (vec![0u32; levels.len()], vec![0u32; levels.len()]);
+                        while let Some(&(seed, random)) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let (_, pairs) = scan(seed, &o, &mut sc);
+                            let best = sc.islands.first().map_or(0, |i| i.area());
+                            let (d1, d2) = sc.tori();
+                            lcurve(d1, top, &areas, &mut l1, &levels, &mut s1, &mut lc);
+                            lcurve(d2, top, &areas, &mut l2, &levels, &mut s2, &mut lc);
+                            rows.lock().unwrap().push(Row { seed, random, best, pairs, l1: l1.clone(), l2: l2.clone(), s1: s1.clone(), s2: s2.clone() });
+                        }
+                    });
+                }
+            });
+            let rows = rows.into_inner().unwrap();
+            eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
+            let mut f = std::fs::File::create(arg(&args, "--out", String::from("lcurve.tsv"))).unwrap();
+            for r in &rows {
+                let l: Vec<String> = r.l1.iter().chain(&r.l2).map(|v| format!("{v:.3}")).chain(r.s1.iter().chain(&r.s2).map(|s| s.to_string())).collect();
+                writeln!(f, "{}\t{}\t{}\t{}\t{}", r.seed, r.random as u8, r.best, r.pairs, l.join("\t")).unwrap();
+            }
+            lcurve_report(&rows, &areas, &levels, min_island);
+        }
+        _ => eprintln!("usage: mushroom scan|world|island|lcurve (see the source's header)"),
+    }
+}
+
+/// The seeds (deduplicated, in file order) of the scan files `files` (comma-separated) with an
+/// island of at least `min` blocks.
+fn file_seeds(files: &str, min: u64) -> Vec<i64> {
+    let (mut seeds, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for f in files.split(',').filter(|f| !f.is_empty()) {
+        for l in std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}")).lines() {
+            let mut c = l.split('\t');
+            if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>)) {
+                if a >= min && seen.insert(s) {
+                    seeds.push(s);
+                }
+            }
+        }
+    }
+    seeds
+}
+
+/// One world of `lcurve`: its seed, whether it is one of the random worlds, its scan's largest
+/// island and basin pairs, each torus's levels (per area) and largest region's area (per level).
+struct Row {
+    seed: i64,
+    random: bool,
+    best: u64,
+    pairs: u64,
+    l1: Vec<f32>,
+    l2: Vec<f32>,
+    s1: Vec<u32>,
+    s2: Vec<u32>,
+}
+
+/// The value at quantile q of `v`.
+fn pct(v: &[f32], q: f64) -> f32 {
+    let mut v = v.to_vec();
+    v.sort_by(f32::total_cmp);
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// How well each area's levels separate the worlds with an island of `min_island` (the
+/// positives) from random ones: per area, the positives' sum of the two tori's levels (phi) and
+/// first torus's level (L1), and the share of random worlds a cutoff at the positives' largest
+/// would drop (none of the positives lost), by phi, by L1 alone (known before the second torus
+/// is computed) and by either. Per level, the same for the largest region's area below it
+/// (S1, S2: the positives' smallest as the cutoff), alone and with phi at the area nearest 6m.
+fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64) {
+    let pos: Vec<&Row> = rows.iter().filter(|r| r.best >= min_island).collect();
+    let rnd: Vec<&Row> = rows.iter().filter(|r| r.random).collect();
+    let missed = rows.iter().filter(|r| !r.random && r.best < min_island).count();
+    println!(
+        "{} positives (a {:.1}m+ island by this scan; {} of the files' seeds are not found by it), {} random worlds ({} positives among them)",
+        pos.len(),
+        min_island as f64 / 1e6,
+        missed,
+        rnd.len(),
+        rnd.iter().filter(|r| r.best >= min_island).count()
+    );
+    if pos.is_empty() || rnd.is_empty() {
+        return;
+    }
+    let share = |f: &dyn Fn(&Row) -> bool| 100.0 * rnd.iter().filter(|r| f(r)).count() as f64 / rnd.len() as f64;
+    for (k, &a) in areas.iter().enumerate() {
+        let phi = |r: &Row| r.l1[k] + r.l2[k];
+        let pphi: Vec<f32> = pos.iter().map(|r| phi(r)).collect();
+        let pl1: Vec<f32> = pos.iter().map(|r| r.l1[k]).collect();
+        let rphi: Vec<f32> = rnd.iter().map(|r| phi(r)).collect();
+        let (phi_max, phi_95, l1_max) = (pct(&pphi, 1.0), pct(&pphi, 0.95), pct(&pl1, 1.0));
+        println!(
+            "area {a:2} cells ({:4.1}m blocks): positives phi {:.3} p50 {:.3} p95 {:.3} max {:.3}, L1 max {:.3}; random phi p5 {:.3} p50 {:.3} p95 {:.3}; dropped: phi > max {:.1}%, L1 > max {:.1}%, either {:.1}%, phi > p95 {:.1}%",
+            a as f64 * 0.262144,
+            pct(&pphi, 0.0),
+            pct(&pphi, 0.5),
+            phi_95,
+            phi_max,
+            l1_max,
+            pct(&rphi, 0.05),
+            pct(&rphi, 0.5),
+            pct(&rphi, 0.95),
+            share(&|r| phi(r) > phi_max),
+            share(&|r| r.l1[k] > l1_max),
+            share(&|r| r.l1[k] > l1_max || phi(r) > phi_max),
+            share(&|r| phi(r) > phi_95)
+        );
+    }
+    let min_pairs = pos.iter().map(|r| r.pairs).min().unwrap();
+    println!("basin pairs: positives from {min_pairs}; random worlds below that: {:.1}%", share(&|r| r.pairs < min_pairs));
+    // the area nearest 23 cells (6m blocks) for phi
+    let k6 = (0..areas.len()).min_by_key(|&k| areas[k].abs_diff(23)).unwrap();
+    let phi6 = |r: &Row| r.l1[k6] + r.l2[k6];
+    let phi6_max = pct(&pos.iter().map(|r| phi6(r)).collect::<Vec<_>>(), 1.0);
+    for (j, &t) in levels.iter().enumerate() {
+        let (m1, m2) = (pos.iter().map(|r| r.s1[j]).min().unwrap(), pos.iter().map(|r| r.s2[j]).min().unwrap());
+        let mut p1: Vec<u32> = pos.iter().map(|r| r.s1[j]).collect();
+        p1.sort();
+        println!(
+            "level {t:.2}: positives' largest region S1 from {m1} (then {:?}), S2 from {m2}; dropped: S1 < {m1} {:.1}%, S1 < {m1} or S2 < {m2} {:.1}%, those or phi({}) > {phi6_max:.3} {:.1}%",
+            &p1[1..p1.len().min(6)],
+            share(&|r| r.s1[j] < m1),
+            share(&|r| r.s1[j] < m1 || r.s2[j] < m2),
+            areas[k6],
+            share(&|r| r.s1[j] < m1 || r.s2[j] < m2 || phi6(r) > phi6_max)
+        );
+        let m = m1.min(m2);
+        let cuts: Vec<String> = (0..=4u32.min(m))
+            .map(|d| format!("{}: {:.1}% / {:.1}%", m - d, share(&|r| r.s1[j] < m - d), share(&|r| r.s1[j] < m - d || r.s2[j] < m - d)))
+            .collect();
+        println!("  one cutoff for both tori (S1 alone / either): {}", cuts.join(", "));
+    }
+    let mut top: Vec<&&Row> = pos.iter().collect();
+    top.sort_by(|a, b| b.best.cmp(&a.best));
+    for r in top.iter().take(8) {
+        println!("  {:.3}m seed {}: S1 {:?} S2 {:?} phi({}) {:.3}", r.best as f64 / 1e6, r.seed, r.s1, r.s2, areas[k6], phi6(r));
     }
 }
