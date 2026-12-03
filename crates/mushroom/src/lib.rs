@@ -390,6 +390,9 @@ struct Cls {
     /// bits); stride 320
     iz: i32,
     h: Vec<u32>,
+    /// corner c's hashes sit at (c ^ hz) 320 in `h`: a lattice row right after the previous one
+    /// takes that row's dz = 1 hashes as its dz = 0 by flipping hz, and hashes only the others
+    hz: usize,
     /// the period row (m cells samples)
     buf: Vec<f32>,
     /// octave 0 (m = 4), per x class and corner: the (constant, fz) terms' tables, per z class
@@ -402,7 +405,7 @@ struct Cls {
 
 impl Default for Cls {
     fn default() -> Self {
-        Cls { m: 1, cells: 256, zm: 1.0, zo: 0.0, p: vec![0; 256], q: vec![0; 4 * 320], carry: [0; 4], tab: Vec::new(), iz: i32::MIN, h: vec![0; 8 * 320], buf: Vec::new(), ktab: Vec::new(), gtab: Vec::new(), coef: [[0.0; 4]; 4], cbuf: vec![0.0; 16 * 256] }
+        Cls { m: 1, cells: 256, zm: 1.0, zo: 0.0, p: vec![0; 256], q: vec![0; 4 * 320], carry: [0; 4], tab: Vec::new(), iz: i32::MIN, h: vec![0; 8 * 320], hz: 0, buf: Vec::new(), ktab: Vec::new(), gtab: Vec::new(), coef: [[0.0; 4]; 4], cbuf: vec![0.0; 16 * 256] }
     }
 }
 
@@ -471,13 +474,18 @@ impl Cls {
     /// The corner hashes of lattice row `iz` (0..256) for every cell a period row reads.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
     fn hash_row(&mut self, iz: i32) {
+        // the row right after the previous one: its dz = 0 corners are that row's dz = 1
+        let next = self.iz >= 0 && ((self.iz + 1) & 255) == iz;
+        if next {
+            self.hz ^= 4;
+        }
         // SAFETY: every load and store is within its Vec (q, h: 320 per corner; p: 256)
         unsafe {
             let p = [0, 1, 2, 3].map(|k| _mm512_loadu_si512(self.p.as_ptr().add(64 * k) as *const _));
             for c in 0..4 {
-                for dz in 0..2 {
+                for dz in next as i32..2 {
                     let add = _mm512_set1_epi8((iz + dz) as u8 as i8);
-                    let h = self.h.as_mut_ptr().add((c + 4 * dz as usize) * 320);
+                    let h = self.h.as_mut_ptr().add(((c + 4 * dz as usize) ^ self.hz) * 320);
                     for b in 0..self.cells.div_ceil(64) + 1 {
                         let idx = _mm512_add_epi8(_mm512_loadu_si512(self.q.as_ptr().add(c * 320 + 64 * b) as *const _), add);
                         let (lo, hi) = (_mm512_permutex2var_epi8(p[0], idx, p[1]), _mm512_permutex2var_epi8(p[2], idx, p[3]));
@@ -501,7 +509,7 @@ impl Cls {
         // SAFETY: t + carry + 16 <= cells + 17 <= 320 per corner
         unsafe {
             let h = self.h.as_ptr().add(t + self.carry[kx]);
-            let term = |c: usize| _mm512_permutexvar_ps(_mm512_loadu_si512(h.add(c * 320) as *const _), tab[c]);
+            let term = |c: usize| _mm512_permutexvar_ps(_mm512_loadu_si512(h.add((c ^ self.hz) * 320) as *const _), tab[c]);
             _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(term(0), term(1)), _mm512_add_ps(term(2), term(3))), _mm512_add_ps(_mm512_add_ps(term(4), term(5)), _mm512_add_ps(term(6), term(7))))
         }
     }
@@ -562,7 +570,7 @@ impl Cls {
                 let co = zs.map(|z| self.coef[z % 4]);
                 for t in (0..256).step_by(16) {
                     let h = self.h.as_ptr().add(t + self.carry[kx]);
-                    let hv: [__m512i; 8] = std::array::from_fn(|c| _mm512_loadu_si512(h.add(c * 320) as *const _));
+                    let hv: [__m512i; 8] = std::array::from_fn(|c| _mm512_loadu_si512(h.add((c ^ self.hz) * 320) as *const _));
                     let sum = |tab: &[__m512; 8], lo: usize| {
                         let p = |c: usize| _mm512_permutexvar_ps(hv[c], tab[c]);
                         _mm512_add_ps(_mm512_add_ps(p(lo), p(lo + 1)), _mm512_add_ps(p(lo + 2), p(lo + 3)))

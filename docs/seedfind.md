@@ -179,7 +179,16 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 - **Tried and dropped (filters):** a first-torus basin of 11 cells instead of 10 (6% faster,
   every 6.5m+ world kept, but at 12 a 7m+ record is lost: one sits at 11); ranking places for
   the window counts by their probe's depth (6 of 44 6.5m+ worlds kept); labeling below -0.6
-  in the two-torus test when a 23-cell basin exists (exact, rarely used).
+  in the two-torus test when a 23-cell basin exists (exact, rarely used). Against the 7m+
+  islands (Dec 3): basins below -0.65 with 8 cells (8% faster, keeps all 7m+ but loses islands of
+  6.82m, 6.77m, 6.61m); pairs below -1.75 (loses 4 of 25 7m+ worlds); places below -1.4 (no
+  faster); the first torus's two-torus level before the second torus is made (the same worlds,
+  5% slower: the level reads the streamed torus back from memory).
+- **Tried and dropped (code):** sorting places by position before the window counts (slower:
+  the sort costs more than the cache lines it saves); prefetching cut pairs 3% and window counts
+  15% but the totals stayed within noise (kept); run masks for the basin pass (`bits & !(bits <<
+  1)` with carries: 20% slower than the two scanning loops); a branch-free run minimum (no
+  change).
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world on
   an idle core): the octave 1-3 tiles 3.6, the strips (octave 0 and the tiles' sum) 2.8, the
   torus store 0.2, runs 0.6, basins 0.4, the two-torus test 0.3, pairs 1.2, window counts 0.7,
@@ -199,7 +208,13 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   as its two halves side by side (each its own basin pass, joined at the end) and each octave 1
   row serves both. The values match the strip pass to 1e-5 (a test): the noise 1.05 ms a world
   against 6.1, 0.0053 s a world on an idle core against 0.0104, 1.5 times the worlds an hour
-  with every core busy.
+  with every core busy. A lattice row right after the previous one takes that row's dz = 1
+  corner hashes as its own dz = 0 (`Cls::hz` flips which half of the hash buffer is which), so
+  octave 1's rows and octave 2's tile hash half the corners: tiles 0.355 ms a world against 0.425
+  with every core busy, 1.5-2% in all (octave 0's halves, given a hash buffer each, gained
+  nothing measurable: its hashes already serve 4 x classes and 4 rows). On this Zen 4 the noise
+  runs at ~80% of the vector units (`vpermps` and `vfmadd` zmm one a cycle each, competing; the
+  cores at 2.38 GHz), so it is near what its operation count allows.
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
   smaller island; 6+ cells keep 16 of 22), or only basins in a 10+ cell region below -0.45 (15%
   faster, one 6.5m+ world of 43 lost: a big island's basin can be a lone dip of one torus where
