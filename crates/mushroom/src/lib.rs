@@ -7,9 +7,12 @@
 //! second read at k = 1.018 times the coordinate. Deep places of a world are where a low region
 //! (basin) of the first torus lands on one of the second. Per world:
 //!
-//! 1. Both tori on a 512-block grid (`Opts::coarse`; or 128 blocks), strip by strip (octaves
-//!    1-3 repeat every P/2, P/4, P/8 and are tiled from one period; octave 0 one lattice row at a
-//!    time), their basins (8-connected, below -0.6) found by a streaming pass over runs of cells.
+//! 1. Both tori on a 512-block grid (`Opts::coarse`; or 128 blocks), row by row: there every
+//!    sample of an octave sits at one of a few fixed spots of its lattice cell, so a corner's
+//!    weighted term is a 16-entry table read by its gradient hash (`Cls`: AVX-512, 16 samples an
+//!    instruction; octaves 2 and 3 from their 256- and 128-row period tiles; other grids strip by
+//!    strip from octave tiles), their basins (8-connected, below -0.6) found by a streaming pass
+//!    over runs of cells.
 //! 2. Every pair of basins whose minima sum below -1.7 (-1.8 on the fine grid, whose minima are
 //!    deeper), placed where the world realizes it (per axis, X = u + m P with k X within 2,000
 //!    blocks of the second basin: a table of D m mod P).
@@ -344,6 +347,183 @@ impl Oct {
 /// The parts `Scratch::prof` times.
 pub const PROF: [&str; 12] = ["octave tables", "octave tiles", "strips", "torus store", "runs", "basins", "seeding", "two-torus test", "pairs", "window counts", "rough floods", "exact"];
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+use core::arch::x86_64::*;
+
+/// One octave of a torus on the 512-block grid, by lattice-cell classes. There an octave has
+/// m = 4, 2, 1 samples per lattice unit (octaves 0, 1, 2; octave 3 one every two units), so
+/// every sample sits at one of m spots per axis of its cell, the same spots in every cell: with
+/// the offsets to the corners fixed, a corner's weighted term is a 16-entry table read by the
+/// corner's gradient hash (one `vpermps` for 16 samples), and the hashes
+/// perm(perm(perm(cell + dx) + iy + dy) + iz + dz) of 64 cells take three `vpermi2b`s.
+struct Cls {
+    /// classes per axis (m); cells a period row reads (256, octave 3: 128); lattice units per
+    /// grid step and the z offset (grid row z is in lattice row floor(z zm + zo))
+    m: usize,
+    cells: usize,
+    zm: f64,
+    zo: f64,
+    /// the permutation, as four 64-byte tables
+    p: Vec<u8>,
+    /// per corner (dx, dy) and cell t of a period row (+ an x class's carry), the hash prefix
+    /// perm(perm(cell + dx) + iy + dy); stride 320
+    q: Vec<u8>,
+    /// the x classes' carries: class k's samples m j + k sit in cell j + carry_k
+    carry: [usize; 4],
+    /// per (z class, x class, corner dx + 2 dy + 4 dz) the corner's weighted term by gradient
+    tab: Vec<[f32; 16]>,
+    /// the lattice row `h` holds, and its corner hashes per cell (u32: `vpermps` reads the low 4
+    /// bits); stride 320
+    iz: i32,
+    h: Vec<u32>,
+    /// the period row (m cells samples)
+    buf: Vec<f32>,
+}
+
+impl Default for Cls {
+    fn default() -> Self {
+        Cls { m: 1, cells: 256, zm: 1.0, zo: 0.0, p: vec![0; 256], q: vec![0; 4 * 320], carry: [0; 4], tab: Vec::new(), iz: i32::MIN, h: vec![0; 8 * 320], buf: Vec::new() }
+    }
+}
+
+impl Cls {
+    /// `layer` at `freq` per noise unit (x/4 blocks) with weight `w`, on the 512-block grid.
+    fn prepare(&mut self, layer: &Perlin, freq: f64, w: f32) {
+        let um = 512.0 * 0.25 * freq;
+        let (m, stride) = if um < 1.0 { ((1.0 / um).round() as usize, 1) } else { (1, um.round() as i32) };
+        (self.m, self.cells, self.zm, self.zo) = (m, 256 / stride as usize, um, layer.o[2]);
+        self.p.copy_from_slice(&layer.p);
+        let perm = |i: i32| layer.p[(i & 255) as usize] as i32;
+        let iy = layer.o[1].floor() as i32;
+        let fy = (layer.o[1] - iy as f64) as f32;
+        let x0 = layer.o[0].floor() as i32;
+        let (mut fx, mut fz) = ([0f32; 4], [0f32; 4]);
+        for k in 0..m {
+            let t = k as f64 * um + (layer.o[0] - x0 as f64);
+            self.carry[k] = t.floor() as usize;
+            fx[k] = (t - t.floor()) as f32;
+            let v = k as f64 * um + layer.o[2];
+            fz[k] = (v - v.floor()) as f32;
+        }
+        for t in 0..320 {
+            let cell = stride * t as i32 + x0;
+            let (i, j) = (perm(cell), perm(cell + 1));
+            for (c, v) in [perm(i + iy), perm(j + iy), perm(i + iy + 1), perm(j + iy + 1)].into_iter().enumerate() {
+                self.q[c * 320 + t] = v as u8;
+            }
+        }
+        self.tab.clear();
+        let sy = smooth(fy);
+        for &fz in &fz[..m] {
+            let sz = smooth(fz);
+            for &fx in &fx[..m] {
+                let sx = smooth(fx);
+                for corner in 0..8 {
+                    let (dx, dy, dz) = ((corner & 1) as f32, ((corner >> 1) & 1) as f32, (corner >> 2) as f32);
+                    let wt = w * (if dx == 0.0 { 1.0 - sx } else { sx }) * (if dy == 0.0 { 1.0 - sy } else { sy }) * (if dz == 0.0 { 1.0 - sz } else { sz });
+                    self.tab.push(std::array::from_fn(|g| wt * (GRAD[g][0] * (fx - dx) + GRAD[g][1] * (fy - dy) + GRAD[g][2] * (fz - dz))));
+                }
+            }
+        }
+        self.buf.resize(m * self.cells, 0.0);
+        self.iz = i32::MIN;
+    }
+
+    /// The corner hashes of lattice row `iz` (0..256) for every cell a period row reads.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    fn hash_row(&mut self, iz: i32) {
+        // SAFETY: every load and store is within its Vec (q, h: 320 per corner; p: 256)
+        unsafe {
+            let p = [0, 1, 2, 3].map(|k| _mm512_loadu_si512(self.p.as_ptr().add(64 * k) as *const _));
+            for c in 0..4 {
+                for dz in 0..2 {
+                    let add = _mm512_set1_epi8((iz + dz) as u8 as i8);
+                    let h = self.h.as_mut_ptr().add((c + 4 * dz as usize) * 320);
+                    for b in 0..self.cells.div_ceil(64) + 1 {
+                        let idx = _mm512_add_epi8(_mm512_loadu_si512(self.q.as_ptr().add(c * 320 + 64 * b) as *const _), add);
+                        let (lo, hi) = (_mm512_permutex2var_epi8(p[0], idx, p[1]), _mm512_permutex2var_epi8(p[2], idx, p[3]));
+                        let v = _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
+                        let o = h.add(64 * b);
+                        _mm512_storeu_si512(o as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<0>(v)));
+                        _mm512_storeu_si512(o.add(16) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(v)));
+                        _mm512_storeu_si512(o.add(32) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<2>(v)));
+                        _mm512_storeu_si512(o.add(48) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<3>(v)));
+                    }
+                }
+            }
+        }
+        self.iz = iz;
+    }
+
+    /// The x class `kx` of z class `kz` at the 16 cells from `t`: the sum of the 8 corners' terms.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    fn cells16(&self, tab: &[__m512; 8], kx: usize, t: usize) -> __m512 {
+        // SAFETY: t + carry + 16 <= cells + 17 <= 320 per corner
+        unsafe {
+            let h = self.h.as_ptr().add(t + self.carry[kx]);
+            let term = |c: usize| _mm512_permutexvar_ps(_mm512_loadu_si512(h.add(c * 320) as *const _), tab[c]);
+            _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(term(0), term(1)), _mm512_add_ps(term(2), term(3))), _mm512_add_ps(_mm512_add_ps(term(4), term(5)), _mm512_add_ps(term(6), term(7))))
+        }
+    }
+
+    /// The period row of grid row `z` into `buf` (sample m j + k: class k at cell j).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    fn row(&mut self, z: usize) {
+        let v = z as f64 * self.zm + self.zo;
+        let iz = (v.floor() as i64 & 255) as i32;
+        if iz != self.iz {
+            self.hash_row(iz);
+        }
+        let (m, kz) = (self.m, z % self.m);
+        // SAFETY: tab holds m m 8 tables; buf m cells floats, written 16 m at a time
+        unsafe {
+            let tabs: [[__m512; 8]; 4] = std::array::from_fn(|kx| std::array::from_fn(|c| if kx < m { _mm512_loadu_ps(self.tab[(kz * m + kx) * 8 + c].as_ptr()) } else { _mm512_setzero_ps() }));
+            let out = self.buf.as_mut_ptr();
+            let i2 = (_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
+            let i4 = (_mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11), _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15));
+            for t in (0..self.cells).step_by(16) {
+                match m {
+                    1 => _mm512_storeu_ps(out.add(t), self.cells16(&tabs[0], 0, t)),
+                    2 => {
+                        let (a, b) = (self.cells16(&tabs[0], 0, t), self.cells16(&tabs[1], 1, t));
+                        _mm512_storeu_ps(out.add(2 * t), _mm512_permutex2var_ps(a, i2.0, b));
+                        _mm512_storeu_ps(out.add(2 * t + 16), _mm512_permutex2var_ps(a, i2.1, b));
+                    }
+                    _ => {
+                        let [a, b, c, d] = [0, 1, 2, 3].map(|k| self.cells16(&tabs[k], k, t));
+                        // pairs (a b) and (c d), then the pairs interleaved as 64-bit lanes
+                        let (ab0, ab1) = (_mm512_castps_pd(_mm512_permutex2var_ps(a, i2.0, b)), _mm512_castps_pd(_mm512_permutex2var_ps(a, i2.1, b)));
+                        let (cd0, cd1) = (_mm512_castps_pd(_mm512_permutex2var_ps(c, i2.0, d)), _mm512_castps_pd(_mm512_permutex2var_ps(c, i2.1, d)));
+                        _mm512_storeu_ps(out.add(4 * t), _mm512_castpd_ps(_mm512_permutex2var_pd(ab0, i4.0, cd0)));
+                        _mm512_storeu_ps(out.add(4 * t + 16), _mm512_castpd_ps(_mm512_permutex2var_pd(ab0, i4.1, cd0)));
+                        _mm512_storeu_ps(out.add(4 * t + 32), _mm512_castpd_ps(_mm512_permutex2var_pd(ab1, i4.0, cd1)));
+                        _mm512_storeu_ps(out.add(4 * t + 48), _mm512_castpd_ps(_mm512_permutex2var_pd(ab1, i4.1, cd1)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Grid row `z` of a 512-block torus (1,024 samples) from its octaves 0 and 1's classes and
+/// octaves 2 and 3's period tiles (`t2`: 256 rows of 256, `t3`: 128 of 128).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn cls_row(cls: &mut [Cls], t2: &[f32], t3: &[f32], z: usize, row: &mut [f32]) {
+    cls[0].row(z);
+    cls[1].row(z);
+    let (b0, b1, b2, b3) = (&cls[0].buf, &cls[1].buf, &t2[(z & 255) * 256..][..256], &t3[(z & 127) * 128..][..128]);
+    assert!(row.len() == 1024 && b0.len() == 1024 && b1.len() == 512);
+    // SAFETY: the lengths above; every index below is masked into its row
+    unsafe {
+        for x in (0..1024).step_by(16) {
+            let v0 = _mm512_add_ps(_mm512_loadu_ps(b0.as_ptr().add(x)), _mm512_loadu_ps(b1.as_ptr().add(x & 511)));
+            let v1 = _mm512_add_ps(_mm512_loadu_ps(b2.as_ptr().add(x & 255)), _mm512_loadu_ps(b3.as_ptr().add(x & 127)));
+            _mm512_storeu_ps(row.as_mut_ptr().add(x), _mm512_add_ps(v0, v1));
+        }
+    }
+}
+
 /// The time stamp counter.
 #[inline(always)]
 pub fn tick() -> u64 {
@@ -434,6 +614,9 @@ pub struct Scratch {
     pub stage: u8,
     /// Time stamp counts spent in each part (`PROF`), over all worlds so far.
     pub prof: [u64; 12],
+    /// The 512-block tori strip by strip as on other grids (the tests compare the two).
+    pub slow: bool,
+    cls: Vec<Cls>,
     octs: Vec<Oct>,
     abef: Vec<f32>,
     strip: Vec<f32>,
@@ -459,105 +642,146 @@ pub struct Scratch {
     pub islands: Vec<Island>,
 }
 
+/// One grid row's runs below `below` (read off its bits, each with its lowest cell) joined to
+/// the previous row's (`runs` = [previous, current, first row's]).
+fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, lmin: &mut Vec<(f32, u32, u32)>) {
+    let n = row.len();
+    let [prev, cur, first] = runs;
+    let words = n / 64;
+    let mut bits = [0u64; N / 64];
+    for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
+        bits[w] = below_bits(chunk, below);
+    }
+    cur.clear();
+    let mut c = 0;
+    'runs: while c < n {
+        let mut w = c >> 6;
+        let mut m = bits[w] & (u64::MAX << (c & 63));
+        while m == 0 {
+            w += 1;
+            if w == words {
+                break 'runs;
+            }
+            m = bits[w];
+        }
+        let s0 = (w << 6) | m.trailing_zeros() as usize;
+        let mut w2 = s0 >> 6;
+        let mut zr = !bits[w2] & (u64::MAX << (s0 & 63));
+        while zr == 0 && w2 + 1 < words {
+            w2 += 1;
+            zr = !bits[w2];
+        }
+        c = if zr == 0 { n } else { (w2 << 6) | zr.trailing_zeros() as usize };
+        let mi = (s0..c).min_by(|&i, &j| row[i].partial_cmp(&row[j]).unwrap()).unwrap();
+        let l = parent.len() as u32;
+        parent.push(l);
+        lmin.push((row[mi], (z * n + mi) as u32, (c - s0) as u32));
+        cur.push(Run { s: s0 as u32, e: c as u32, l });
+    }
+    if !first_row {
+        join_rows(cur, prev, parent, n as u32);
+    }
+    if let (Some(a), Some(z)) = (cur.first(), cur.last())
+        && a.s == 0
+        && z.e == n as u32
+    {
+        union(parent, a.l, z.l);
+    }
+    if first_row {
+        first.clone_from(cur);
+    }
+    std::mem::swap(prev, cur);
+}
+
 /// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
 /// grid: its 512-block decimation into `d`, its basins below `below` (lowest first) into `out`;
-/// returns the largest basin's area (cells of the grid).
+/// returns the largest basin's area (cells of the grid). On the 512-block grid the octaves come
+/// by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise strip by strip.
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
-    let Scratch { world, octs, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, prof, .. } = sc;
+    let Scratch { world, octs, cls, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, prof, slow, .. } = sc;
     let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
     let (s, n) = (1i64 << LS, (P >> LS) as usize);
     // a strip is one of octave 0's lattice rows (2,048 blocks); every dec-th sample is decimated
     let (band, dec) = ((2048 >> LS) as usize, (DS >> LS) as usize);
-    octs.resize_with(4, Oct::default);
-    abef.resize(4 * n, 0.0);
     strip.resize(band * n, 0.0);
     d.resize(DN * DN, 0.0);
-    for (i, o) in octs.iter_mut().enumerate() {
-        let (a, b, f, w) = world.cont.octave(i);
-        o.prepare(if second { b } else { a }, f, w, s, n >> i);
-    }
-    let t1 = tick();
-    prof[0] += t1 - t0;
-    // octaves 1, 2, 3 on one period each (n/2, n/4, n/8 samples)
-    for i in 1..4 {
-        let tn = n >> i;
-        tiles[i - 1].resize(tn * tn, 0.0);
-        octs[i].rows(0, tn, tn, &mut tiles[i - 1], abef, None, n);
-    }
-    prof[1] += tick() - t1;
-    // the first row of one of octave 0's lattice rows
-    let o0 = &octs[0];
-    let zz = |r: usize| (r as i64 * s) as f64 * o0.f + o0.zo;
-    let r0 = (0..band).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
-    let [prev, cur, first] = runs;
     parent.clear();
     lmin.clear();
     out.clear();
-    for b in 0..n / band {
-        let rs = r0 + b * band;
-        let t2 = tick();
-        o0.rows(rs, band, n, strip, abef, Some(&*tiles), n);
-        prof[2] += tick() - t2;
-        for r in 0..band {
-            let z = (rs + r) & (n - 1);
-            let row = &strip[r * n..(r + 1) * n];
+    if LS == 9 && !*slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi")) {
+        cls.resize_with(4, Cls::default);
+        for (i, c) in cls.iter_mut().enumerate() {
+            let (a, b, f, w) = world.cont.octave(i);
+            c.prepare(if second { b } else { a }, f, w);
+        }
+        let t1 = tick();
+        prof[0] += t1 - t0;
+        // octaves 2 and 3 repeat every 256 and 128 rows: their period tiles
+        tiles[1].resize(256 * 256, 0.0);
+        tiles[2].resize(128 * 128, 0.0);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+        for (k, rows) in [(2, 256), (3, 128)] {
+            for z in 0..rows {
+                cls[k].row(z);
+                tiles[k - 1][z * rows..][..rows].copy_from_slice(&cls[k].buf);
+            }
+        }
+        prof[1] += tick() - t1;
+        for z in 0..n {
+            let t2 = tick();
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+            cls_row(cls, &tiles[1], &tiles[2], z, &mut strip[..n]);
+            let t3 = tick();
+            prof[2] += t3 - t2;
+            d[z << LDN..][..DN].copy_from_slice(&strip[..n]);
             let t4 = tick();
-            if z % dec == 0 {
-                for (c, v) in d[(z / dec) << LDN..][..DN].iter_mut().enumerate() {
-                    *v = row[c * dec];
-                }
-            }
-            let t5 = tick();
-            prof[3] += t5 - t4;
-            // the row's runs below the bound, read off its bits, each with its lowest cell
-            let words = n / 64;
-            let mut bits = [0u64; N / 64];
-            for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
-                bits[w] = below_bits(chunk, below);
-            }
-            cur.clear();
-            let mut c = 0;
-            'runs: while c < n {
-                let mut w = c >> 6;
-                let mut m = bits[w] & (u64::MAX << (c & 63));
-                while m == 0 {
-                    w += 1;
-                    if w == words {
-                        break 'runs;
+            prof[3] += t4 - t3;
+            ccl_row(&strip[..n], z, below, z == 0, runs, parent, lmin);
+            prof[4] += tick() - t4;
+        }
+    } else {
+        octs.resize_with(4, Oct::default);
+        abef.resize(4 * n, 0.0);
+        for (i, o) in octs.iter_mut().enumerate() {
+            let (a, b, f, w) = world.cont.octave(i);
+            o.prepare(if second { b } else { a }, f, w, s, n >> i);
+        }
+        let t1 = tick();
+        prof[0] += t1 - t0;
+        // octaves 1, 2, 3 on one period each (n/2, n/4, n/8 samples)
+        for i in 1..4 {
+            let tn = n >> i;
+            tiles[i - 1].resize(tn * tn, 0.0);
+            octs[i].rows(0, tn, tn, &mut tiles[i - 1], abef, None, n);
+        }
+        prof[1] += tick() - t1;
+        // the first row of one of octave 0's lattice rows
+        let o0 = &octs[0];
+        let zz = |r: usize| (r as i64 * s) as f64 * o0.f + o0.zo;
+        let r0 = (0..band).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
+        for b in 0..n / band {
+            let rs = r0 + b * band;
+            let t2 = tick();
+            o0.rows(rs, band, n, strip, abef, Some(&*tiles), n);
+            prof[2] += tick() - t2;
+            for r in 0..band {
+                let z = (rs + r) & (n - 1);
+                let row = &strip[r * n..(r + 1) * n];
+                let t4 = tick();
+                if z % dec == 0 {
+                    for (c, v) in d[(z / dec) << LDN..][..DN].iter_mut().enumerate() {
+                        *v = row[c * dec];
                     }
-                    m = bits[w];
                 }
-                let s0 = (w << 6) | m.trailing_zeros() as usize;
-                let mut w2 = s0 >> 6;
-                let mut zr = !bits[w2] & (u64::MAX << (s0 & 63));
-                while zr == 0 && w2 + 1 < words {
-                    w2 += 1;
-                    zr = !bits[w2];
-                }
-                c = if zr == 0 { n } else { (w2 << 6) | zr.trailing_zeros() as usize };
-                let mi = (s0..c).min_by(|&i, &j| row[i].partial_cmp(&row[j]).unwrap()).unwrap();
-                let l = parent.len() as u32;
-                parent.push(l);
-                lmin.push((row[mi], (z * n + mi) as u32, (c - s0) as u32));
-                cur.push(Run { s: s0 as u32, e: c as u32, l });
+                let t5 = tick();
+                prof[3] += t5 - t4;
+                ccl_row(row, z, below, b + r == 0, runs, parent, lmin);
+                prof[4] += tick() - t5;
             }
-            if b + r > 0 {
-                join_rows(cur, prev, parent, n as u32);
-            }
-            if let (Some(a), Some(z)) = (cur.first(), cur.last())
-                && a.s == 0
-                && z.e == n as u32
-            {
-                union(parent, a.l, z.l);
-            }
-            if b + r == 0 {
-                first.clone_from(cur);
-            }
-            std::mem::swap(prev, cur);
-            prof[4] += tick() - t5;
         }
     }
+    let [prev, _, first] = runs;
     let t6 = tick();
     join_rows(prev, first, parent, n as u32);
     for l in 0..parent.len() as u32 {
@@ -1160,6 +1384,22 @@ mod tests {
         count::ON.with(|c| c.set(false));
         assert_eq!(count::N.load(std::sync::atomic::Ordering::Relaxed) - before, 0, "allocations in a warm world");
         assert_eq!(sc.islands[0].cells, 338_490);
+    }
+
+    #[test]
+    fn the_class_tori_match_the_strip_tori() {
+        let (mut fast, mut slow) = (Scratch::default(), Scratch { slow: true, ..Scratch::default() });
+        for seed in [1, 4025, 300122200, 239916953] {
+            fast.world.seed(seed);
+            slow.world.seed(seed);
+            for second in [false, true] {
+                let (a, b) = (torus::<9>(&mut fast, second, -0.6), torus::<9>(&mut slow, second, -0.6));
+                let (df, ds) = if second { (&fast.d2, &slow.d2) } else { (&fast.d1, &slow.d1) };
+                let worst = df.iter().zip(ds).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                assert!(worst < 1e-5, "seed {seed}, torus {}: values differ by {worst}", second as u8 + 1);
+                assert_eq!(a, b, "seed {seed}, torus {}: the largest basin", second as u8 + 1);
+            }
+        }
     }
 
     #[test]

@@ -165,6 +165,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   the same factor (1 thread to 88: x1.2, the all-core clock; 88 to 176: x1.8, two threads to a
   core, 13% more worlds in all), memory-heavy or not: the contention is the cores, not memory.
   The scan boxes are shared hosts (load 220-336 on 176 threads) and one has 252 threads.
+- **The noise by lattice-cell classes** (`Cls`). On the 512-block grid octave i has 2^(i-2)
+  lattice units a sample, so every sample of octave 0 sits at one of 4 x 4 spots of its cell
+  (octave 1: 2 x 2, octaves 2 and 3: 1), the same in every cell. A sample is then the sum of 8
+  corners' terms, each a 16-entry table (weights and offsets folded in) read by the corner's
+  gradient hash: one `vpermps` reads it for 16 samples, and `vpermi2b` hashes 64 cells' corners
+  at once. Octaves 2 and 3 repeat every 256 and 128 rows: their period tiles (320 KB) are
+  computed once a torus. The values match the strip pass to 1e-5 (a test): the noise 6.1 ms a
+  world against 2.5, 0.0067 s a world on an idle core against 0.0104, 1.36 times the worlds an
+  hour with every core busy.
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
   smaller island; 6+ cells keep 16 of 22); screening the first torus on a 1,024- or 2,048-block
   grid first (kept every positive only where it stopped 12-15% of worlds, against 64% for the
