@@ -122,8 +122,9 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   `overworld/continents` (the `continentalness` noise at x/4 with the game's `offset` shift,
   quantized as `Climate.quantizeCoord`) is below -1.05, and an island is a 4-connected set of
   such cells.
-- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~1,900 lines, a 710 KB
-  stripped binary that builds in 2 s): the game's Xoroshiro, MD5 name seeds and 26.3 noise
+- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~2,500 lines with its
+  calibration tools, a 780 KB stripped binary that builds in 3 s): the game's Xoroshiro, MD5
+  name seeds and 26.3 noise
   (bit-exact against worldgen26's density function: `seedfind/tests/mushroom_exact.rs`), and the
   method in its `lib.rs` header: the continentalness as two tori (t1(x mod P) + t2(k x mod P),
   P = 524,288), their basins on a 128-block grid, basin pairs realized where each world puts
@@ -137,6 +138,9 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   two: 2.4M; then, since only the largest island matters (vjeux), the tori and their basins on
   the 512-block grid only (16 times fewer samples) with pairs below -1.7: 0.027 s a world on an
   idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
+  After the filters, the class noise and the store below (Dec 3): 0.0021 s a world on an idle
+  core; a shared 176-thread Zen 4 box scans ~105M worlds an hour, a 160-thread Zen 5 one ~170M
+  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s).
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -197,13 +201,14 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   15% but the totals stayed within noise (kept); run masks for the basin pass (`bits & !(bits <<
   1)` with carries: 20% slower than the two scanning loops); a branch-free run minimum (no
   change).
-- **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world on
-  an idle core): the octave 1-3 tiles 3.6, the strips (octave 0 and the tiles' sum) 2.8, the
-  torus store 0.2, runs 0.6, basins 0.4, the two-torus test 0.3, pairs 1.2, window counts 0.7,
-  rough floods 0.3, exact 0.9. The noise is ~60% of it. With every core busy each part slows by
-  the same factor (1 thread to 88: x1.2, the all-core clock; 88 to 176: x1.8, two threads to a
-  core, 13% more worlds in all), memory-heavy or not: the contention is the cores, not memory.
-  The scan boxes are shared hosts (load 220-336 on 176 threads) and one has 252 threads.
+- **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
+  Dec 3, 4,000 random worlds on an idle core / 140,800 on 176 threads): the noise with its store
+  and the basin bits 1.13 / 2.7, runs 0.35 / 0.8, the two-torus test 0.27 / 0.7, octave tiles
+  0.11 / 0.36, pairs 0.10 / 0.47, window counts 0.07 / 0.3, rough floods 0.03 / 0.16, basins
+  0.04 / 0.13: 2.1 / 5.6 in all. With every core busy each part slows by about the same factor
+  (1 thread to 88: x1.2, the all-core clock; 88 to 176: x1.8, two threads to a core), the parts
+  reading the tori from memory (pairs, window counts) a little more. The scan boxes are shared
+  hosts (load 170-350 on 176 threads).
 - **The noise by lattice-cell classes** (`Cls`). On the 512-block grid octave i has 2^(i-2)
   lattice units a sample, so every sample of octave 0 sits at one of 4 x 4 spots of its cell
   (octave 1: 2 x 2, octaves 2 and 3: 1), the same in every cell. A sample is then the sum of 8

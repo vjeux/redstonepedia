@@ -748,6 +748,46 @@ fn union(parent: &mut [u32], a: u32, b: u32) {
 }
 
 /// Union every run of `a` with the runs of the adjacent row `b` it touches (8-connected, the row
+/// wrapping around), the regions' areas merged into their roots (`union_area`).
+fn join_area(a: &[Run], b: &[Run], parent: &mut [u32], area: &mut [u32], n: u32) {
+    let mut j = 0;
+    for r in a {
+        while j < b.len() && b[j].e < r.s {
+            j += 1;
+        }
+        for q in b[j..].iter().take_while(|q| q.s <= r.e) {
+            union_area(parent, area, r.l, q.l);
+        }
+    }
+    if let (Some(fa), Some(lb)) = (a.first(), b.last())
+        && fa.s == 0
+        && lb.e == n
+    {
+        union_area(parent, area, fa.l, lb.l);
+    }
+    if let (Some(la), Some(fb)) = (a.last(), b.first())
+        && la.e == n
+        && fb.s == 0
+    {
+        union_area(parent, area, la.l, fb.l);
+    }
+}
+
+/// Union of the regions of labels `a` and `b`, the higher root's area added to the lower's (its
+/// own then 0); returns the root.
+fn union_area(parent: &mut [u32], area: &mut [u32], a: u32, b: u32) -> u32 {
+    let (ra, rb) = (find(parent, a), find(parent, b));
+    if ra == rb {
+        return ra;
+    }
+    let (lo, hi) = (ra.min(rb), ra.max(rb));
+    parent[hi as usize] = lo;
+    area[lo as usize] += area[hi as usize];
+    area[hi as usize] = 0;
+    lo
+}
+
+/// Union every run of `a` with the runs of the adjacent row `b` it touches (8-connected, the row
 /// wrapping around).
 fn join_rows(a: &[Run], b: &[Run], parent: &mut [u32], n: u32) {
     let mut j = 0;
@@ -1439,6 +1479,7 @@ pub fn level_at(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
     row_start.clear();
     rparent.clear();
     let tq = qbound(cut);
+    rarea.clear();
     for z in 0..DN {
         row_start.push(runs.len() as u32);
         let row = &d[z << LDN..(z + 1) << LDN];
@@ -1446,7 +1487,8 @@ pub fn level_at(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
         for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
             bits[w] = below_bits16(chunk, tq);
         }
-        let mut c = 0usize;
+        let p0 = if z > 0 { row_start[z - 1] as usize } else { 0 };
+        let (mut c, mut j) = (0usize, p0);
         'runs: while c < DN {
             let mut w = c >> 6;
             let mut m = bits[w] & (u64::MAX << (c & 63));
@@ -1465,29 +1507,52 @@ pub fn level_at(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
                 zr = !bits[w2];
             }
             c = if zr == 0 { DN } else { (w2 << 6) | zr.trailing_zeros() as usize };
-            let l = runs.len() as u32;
-            rparent.push(l);
-            runs.push(Run { s: s0 as u32, e: c as u32, l });
+            // a run touching the previous row's (8-connected) joins its region; only a run
+            // starting a region takes a label
+            let mut lab = u32::MAX;
+            if z > 0 {
+                let p1 = row_start[z] as usize;
+                while j < p1 && runs[j].e < s0 as u32 {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < p1 && runs[k].s <= c as u32 {
+                    let r = find(rparent, runs[k].l);
+                    lab = if lab == u32::MAX { r } else { union_area(rparent, rarea, lab, r) };
+                    k += 1;
+                }
+            }
+            if lab == u32::MAX {
+                lab = rparent.len() as u32;
+                rparent.push(lab);
+                rarea.push((c - s0) as u32);
+            } else {
+                rarea[lab as usize] += (c - s0) as u32;
+            }
+            runs.push(Run { s: s0 as u32, e: c as u32, l: lab });
         }
         let (a, b) = (row_start[z] as usize, runs.len());
-        if b > a && runs[a].s == 0 && runs[b - 1].e == DN as u32 {
-            union(rparent, runs[a].l, runs[b - 1].l);
-        }
-        if z > 0 {
-            let p = row_start[z - 1] as usize;
-            join_rows(&runs[a..b], &runs[p..a], rparent, DN as u32);
+        if b > a {
+            // the row wraps around; so do its diagonals to the previous row
+            let (fa, la) = (runs[a], runs[b - 1]);
+            if fa.s == 0 && la.e == DN as u32 {
+                union_area(rparent, rarea, fa.l, la.l);
+            }
+            if z > 0 && a > p0 {
+                let (fb, lb) = (runs[p0], runs[a - 1]);
+                if fa.s == 0 && lb.e == DN as u32 {
+                    union_area(rparent, rarea, fa.l, lb.l);
+                }
+                if la.e == DN as u32 && fb.s == 0 {
+                    union_area(rparent, rarea, la.l, fb.l);
+                }
+            }
         }
     }
     row_start.push(runs.len() as u32);
     // the last row meets the first
     let (f0, f1, l0, l1) = (row_start[0] as usize, row_start[1] as usize, row_start[DN - 1] as usize, row_start[DN] as usize);
-    join_rows(&runs[l0..l1], &runs[f0..f1], rparent, DN as u32);
-    rarea.clear();
-    rarea.resize(runs.len(), 0);
-    for r in runs.iter() {
-        let root = find(rparent, r.l);
-        rarea[root as usize] += r.e - r.s;
-    }
+    join_area(&runs[l0..l1], &runs[f0..f1], rparent, rarea, DN as u32);
     // the cells of the regions that can reach `area`
     let t1 = std::time::Instant::now();
     cells.clear();
