@@ -172,10 +172,14 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 - **The stored tori in fixed point** (i16, 8,192 steps a unit, 1.2e-4 apart): with every core
   busy the 4 MB f32 store of every torus slowed 12 times (memory bandwidth: 5 MB a world, most
   never read), and halving it sped up the parts reading memory too. 70,400 random worlds on 176
-  threads: 3.22 s against 4.62 (and 5.01 at -1.0). Streaming stores (`quantize_nt`, rows 64-byte
-  aligned: `Tor`) then skip the read of every line before it is written and keep the store out
-  of the caches the noise and the basin pass use: 140,800 worlds 5.79 s against 6.55, every
-  part faster (store 0.29 ms a world against 0.41, basin pass 0.96 against 1.16).
+  threads: 3.22 s against 4.62 (and 5.01 at -1.0). Streaming stores (rows 64-byte aligned:
+  `Tor`) then skip the read of every line before it is written and keep the store out of the
+  caches the noise and the basin pass use: 140,800 worlds 5.79 s against 6.55, every part
+  faster (store 0.29 ms a world against 0.41, basin pass 0.96 against 1.16). The store and the
+  basin pass's below-bound bits are then made in `band_row` itself, as each 64 samples come out
+  of the registers (one bits word a step), so no row is read back for them: with every core busy
+  140,800 worlds 4.69-5.05 s against 4.97-5.57 (the basin pass 0.79-0.84 ms a world against
+  1.01-1.14; on an idle core 2% slower, the streaming stores crowding the permutes).
 - **Tried and dropped (filters):** a first-torus basin of 11 cells instead of 10 (6% faster,
   every 6.5m+ world kept, but at 12 a 7m+ record is lost: one sits at 11); ranking places for
   the window counts by their probe's depth (6 of 44 6.5m+ worlds kept); labeling below -0.6

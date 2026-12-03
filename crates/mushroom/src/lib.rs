@@ -590,29 +590,37 @@ impl Cls {
 }
 
 /// Row r of octave 0's band (`cbuf`, its x classes interleaved: sample 4 j + k is class k at
-/// cell j) plus `rest`, the other octaves' sum (period 512).
+/// cell j) plus `rest`, the other octaves' sum (period 512), into `row`, its fixed-point store
+/// (streamed into the 32-byte aligned `d`) and its below-`below` bits (`bits`: each step of 16
+/// cells makes one 64-bit word), so the row is not read back for either.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-fn band_row(cbuf: &[f32], r: usize, rest: &[f32], row: &mut [f32]) {
-    assert!(cbuf.len() >= 16 * 256 && rest.len() == 512 && row.len() == 1024);
-    // SAFETY: the lengths above; every index below is masked into its row
+fn band_row(cbuf: &[f32], r: usize, rest: &[f32], row: &mut [f32], below: f32, bits: &mut [u64], d: &mut [i16]) {
+    assert!(cbuf.len() >= 16 * 256 && rest.len() == 512 && row.len() == 1024 && bits.len() == 16 && d.len() == 1024 && (d.as_ptr() as usize).is_multiple_of(32));
+    // SAFETY: the lengths and alignment above; every index below is masked into its row
     unsafe {
         let i2 = (_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
         let i4 = (_mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11), _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15));
+        let (lim, q) = (_mm512_set1_ps(below), _mm512_set1_ps(Q));
         let c = cbuf.as_ptr().add(r * 4 * 256);
         for t in (0..256).step_by(16) {
-            let [a, b, cc, d] = [0, 1, 2, 3].map(|k| _mm512_loadu_ps(c.add(k * 256 + t)));
+            let [a, b, cc, dd] = [0, 1, 2, 3].map(|k| _mm512_loadu_ps(c.add(k * 256 + t)));
             let (ab0, ab1) = (_mm512_castps_pd(_mm512_permutex2var_ps(a, i2.0, b)), _mm512_castps_pd(_mm512_permutex2var_ps(a, i2.1, b)));
-            let (cd0, cd1) = (_mm512_castps_pd(_mm512_permutex2var_ps(cc, i2.0, d)), _mm512_castps_pd(_mm512_permutex2var_ps(cc, i2.1, d)));
+            let (cd0, cd1) = (_mm512_castps_pd(_mm512_permutex2var_ps(cc, i2.0, dd)), _mm512_castps_pd(_mm512_permutex2var_ps(cc, i2.1, dd)));
             let v = [
                 _mm512_permutex2var_pd(ab0, i4.0, cd0),
                 _mm512_permutex2var_pd(ab0, i4.1, cd0),
                 _mm512_permutex2var_pd(ab1, i4.0, cd1),
                 _mm512_permutex2var_pd(ab1, i4.1, cd1),
             ];
+            let mut m = 0u64;
             for (j, v) in v.into_iter().enumerate() {
                 let x = 4 * t + 16 * j;
-                _mm512_storeu_ps(row.as_mut_ptr().add(x), _mm512_add_ps(_mm512_castpd_ps(v), _mm512_loadu_ps(rest.as_ptr().add(x & 511))));
+                let s = _mm512_add_ps(_mm512_castpd_ps(v), _mm512_loadu_ps(rest.as_ptr().add(x & 511)));
+                _mm512_storeu_ps(row.as_mut_ptr().add(x), s);
+                m |= (_mm512_cmp_ps_mask::<_CMP_LT_OQ>(s, lim) as u64) << (16 * j);
+                _mm256_stream_si256(d.as_mut_ptr().add(x) as *mut _, _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(s, q))));
             }
+            bits[t / 16] = m;
         }
     }
 }
@@ -655,7 +663,8 @@ fn qbound(b: f32) -> i16 {
 }
 
 /// A stored torus (fixed point, `Q` steps a unit), its rows 64-byte aligned for streaming
-/// stores (`quantize_nt`).
+/// stores (`band_row`: a store is read later, if at all, from memory, so caching it would only
+/// evict the noise's tables and cost a read first).
 #[derive(Default)]
 struct Tor {
     buf: Vec<i16>,
@@ -682,27 +691,6 @@ impl std::ops::DerefMut for Tor {
     fn deref_mut(&mut self) -> &mut [i16] {
         let o = self.off;
         &mut self.buf[o..o + DN * DN]
-    }
-}
-
-/// `quantize` with streaming stores into a 32-byte aligned `out`: a store is read later, if at
-/// all, from memory, so caching it would only evict the noise's tables (and cost a read first).
-fn quantize_nt(row: &[f32], out: &mut [i16]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    // SAFETY: AVX-512F is enabled; out is 32-byte aligned (asserted) and as long as row, both a
-    // multiple of 16
-    unsafe {
-        use std::arch::x86_64::*;
-        assert!(row.len() == out.len() && row.len().is_multiple_of(16) && (out.as_ptr() as usize).is_multiple_of(32));
-        let s = _mm512_set1_ps(Q);
-        for i in (0..row.len()).step_by(16) {
-            let v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(row.as_ptr().add(i)), s));
-            _mm256_stream_si256(out.as_mut_ptr().add(i) as *mut _, _mm512_cvtsepi32_epi16(v));
-        }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-    for (o, &x) in out.iter_mut().zip(row) {
-        *o = q(x);
     }
 }
 
@@ -835,18 +823,15 @@ pub struct Scratch {
     pub islands: Vec<Island>,
 }
 
-/// One grid row's runs below `below` (read off its bits, each with its lowest cell) joined to
-/// the previous row's (`runs` = [previous, current, first row's]). A run touching the previous
-/// row joins its component, its area and minimum merged into the root at once; only a run that
-/// starts a component takes a label.
-fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, lmin: &mut Vec<(f32, u32, u32)>) {
+/// One grid row's runs of cells below the bound (read off the row's `bits`, each run with its
+/// lowest cell) joined to the previous row's (`runs` = [previous, current, first row's]). A run
+/// touching the previous row joins its component, its area and minimum merged into the root at
+/// once; only a run that starts a component takes a label.
+fn ccl_row(row: &[f32], bits: &[u64], z: usize, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, lmin: &mut Vec<(f32, u32, u32)>) {
     let n = row.len();
     let [prev, cur, first] = runs;
     let words = n / 64;
-    let mut bits = [0u64; N / 64];
-    for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
-        bits[w] = below_bits(chunk, below);
-    }
+    assert!(bits.len() == words);
     cur.clear();
     let (mut c, mut j) = (0, 0);
     'runs: while c < n {
@@ -996,12 +981,13 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                     // half B's row z + 512 has the same octave 1, 2 and 3 rows
                     rest_row(&cls[1].buf, &tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128], &mut o1b[r * 512..][..512]);
                 }
+                let mut rb = [[0u64; 16]; 8];
                 for h in 0..2 {
                     let z0 = (za + h * 512) & (n - 1);
                     let zs = [0, 1, 2, 3].map(|r| (z0 + r) & (n - 1));
                     cls[0].band0((zz(z0).floor() as i64 & 255) as i32, zs);
                     for r in 0..4 {
-                        band_row(&cls[0].cbuf, r, &o1b[r * 512..][..512], &mut strip[(4 * h + r) * n..][..n]);
+                        band_row(&cls[0].cbuf, r, &o1b[r * 512..][..512], &mut strip[(4 * h + r) * n..][..n], below, &mut rb[4 * h + r], &mut d[zs[r] << LDN..][..DN]);
                     }
                 }
                 prof[2] += tick() - t2;
@@ -1009,11 +995,8 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                     for r in 0..4 {
                         let z = (za + h * 512 + r) & (n - 1);
                         let row = &strip[(4 * h + r) * n..][..n];
-                        let t3 = tick();
-                        quantize_nt(row, &mut d[z << LDN..][..DN]);
                         let t4 = tick();
-                        prof[3] += t4 - t3;
-                        ccl_row(row, z, below, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
+                        ccl_row(row, &rb[4 * h + r], z, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
                         prof[4] += tick() - t4;
                     }
                 }
@@ -1060,7 +1043,11 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                 }
                 let t5 = tick();
                 prof[3] += t5 - t4;
-                ccl_row(row, z, below, b + r == 0, runs, parent, lmin);
+                let mut bits = [0u64; N / 64];
+                for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
+                    bits[w] = below_bits(chunk, below);
+                }
+                ccl_row(row, &bits[..n / 64], z, b + r == 0, runs, parent, lmin);
                 prof[4] += tick() - t5;
             }
         }
