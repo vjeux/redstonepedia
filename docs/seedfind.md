@@ -254,6 +254,12 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   100 best places crowd out the island. On 24 worlds with a 5m+ island the 128-block scan at -1.8
   keeps 23 (a 256-block basin grid loses 7 of 20; probes below -1.45 lose 5; 8-bit decimations
   lose 1 for 5% speed).
+- **Nothing bigger hides in the worlds it finds** (Dec 3, `mushroom world --against <scan
+  files>`): on the 360 banked worlds with a 6.5m+ island, a search 7 times as thorough per world
+  (no world filters, pairs below -1.6, places below -1.25, every place's 512-block window count,
+  300 places flooded and 10 measured, every estimate) finds the same largest island in all 360:
+  none larger. The defaults skip 15 of those worlds, all under 7m (the largest 6.905m), as the
+  7m+ calibration of the filters intends.
 
 `mushroom scan --base B --worlds W --threads 172 --out F --min-area 2000000` (worlds B, B + 1,
 ...; F.progress: seed, largest island, islands measured, seconds; F: every island of at least

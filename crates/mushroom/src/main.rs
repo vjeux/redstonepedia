@@ -134,24 +134,32 @@ fn main() {
                     smallest as f64 / 1e6
                 );
             }
+            // --against F1,D2,...: each world's largest island here against the largest the scan
+            // files hold for it (a looser or stricter search of the same worlds)
+            let against = arg(&args, "--against", String::new());
+            if !against.is_empty() {
+                let files = best_by_seed(&against, 0);
+                let (mut more, mut less, mut same) = (0, 0, 0);
+                for (seed, r) in seeds.iter().zip(&out) {
+                    let f = files.get(seed).map_or(0, |b| b.0);
+                    if r.area != f {
+                        println!("  seed {seed}: {:.3}m here, {:.3}m in the files", r.area as f64 / 1e6, f as f64 / 1e6);
+                    }
+                    match r.area.cmp(&f) {
+                        std::cmp::Ordering::Greater => more += 1,
+                        std::cmp::Ordering::Less => less += 1,
+                        std::cmp::Ordering::Equal => same += 1,
+                    }
+                }
+                println!("  against the files: {more} worlds with a larger island here, {less} with a smaller one, {same} the same");
+            }
         }
         Some("top") => {
             // top --files F1,D2,... [--n 200] [--min 6000000]: the largest islands of scan files
             // (a directory: its .tsv files), the best of each seed, largest first, as the files'
             // own lines (seed area cells chunks x0 x1 z0 z1 lowest x z)
             let (n, min): (usize, u64) = (arg(&args, "--n", 200), arg(&args, "--min", 6_000_000));
-            let mut best = std::collections::HashMap::<i64, (u64, String)>::new();
-            for f in scan_files(&arg(&args, "--files", String::new())) {
-                for l in std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).lines() {
-                    let mut c = l.split('\t');
-                    if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
-                        && a >= min
-                        && best.get(&s).is_none_or(|b| b.0 < a)
-                    {
-                        best.insert(s, (a, l.to_string()));
-                    }
-                }
-            }
+            let best = best_by_seed(&arg(&args, "--files", String::new()), min);
             let mut top: Vec<(u64, String)> = best.into_values().collect();
             top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             // --ranked 1: a rank, the files' columns named, and the lowest cell as a /tp
@@ -361,6 +369,24 @@ struct WorldRow {
     area: u64,
     est: u64,
     top_est: u64,
+}
+
+/// The largest island of each seed in the scan files `files` (comma-separated; a directory: its
+/// .tsv files), of at least `min` blocks: seed -> (area, the file's line).
+fn best_by_seed(files: &str, min: u64) -> std::collections::HashMap<i64, (u64, String)> {
+    let mut best = std::collections::HashMap::<i64, (u64, String)>::new();
+    for f in scan_files(files) {
+        for l in std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())).lines() {
+            let mut c = l.split('\t');
+            if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
+                && a >= min
+                && best.get(&s).is_none_or(|b| b.0 < a)
+            {
+                best.insert(s, (a, l.to_string()));
+            }
+        }
+    }
+    best
 }
 
 /// The scan files named in `files` (comma-separated; a directory: its .tsv files, sorted).
