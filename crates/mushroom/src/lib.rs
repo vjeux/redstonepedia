@@ -7,11 +7,12 @@
 //! second read at k = 1.018 times the coordinate. Deep places of a world are where a low region
 //! (basin) of the first torus lands on one of the second. Per world:
 //!
-//! 1. Both tori on a 128-block grid, strip by strip (octaves 1-3 repeat every P/2, P/4, P/8 and
-//!    are tiled from one period; octave 0 one lattice row at a time), their basins (8-connected,
-//!    below -0.6) found by a streaming pass over runs of cells, only a 512-block decimation kept.
-//! 2. Every pair of basins whose minima sum below -1.8, placed where the world realizes it (per
-//!    axis, X = u + m P with k X within 2,000 blocks of the second basin: a table of D m mod P).
+//! 1. Both tori on a 512-block grid (`Opts::coarse`; or 128 blocks), strip by strip (octaves
+//!    1-3 repeat every P/2, P/4, P/8 and are tiled from one period; octave 0 one lattice row at a
+//!    time), their basins (8-connected, below -0.6) found by a streaming pass over runs of cells.
+//! 2. Every pair of basins whose minima sum below -1.7 (-1.8 on the fine grid, whose minima are
+//!    deeper), placed where the world realizes it (per axis, X = u + m P with k X within 2,000
+//!    blocks of the second basin: a table of D m mod P).
 //! 3. A place is kept when the field is below -1.4 at one of the basins or their midpoint, once
 //!    per 1,024-block cell, and scored by its 512-grid cells below the bound.
 //! 4. The 100 best are flooded on the 128-block grid; the 3 largest estimated at 4M+ blocks are
@@ -26,11 +27,10 @@ use std::collections::{HashSet, VecDeque};
 
 pub const P: i64 = 524_288;
 const PF: f64 = P as f64;
-/// The grid: 128 blocks, 4096 x 4096; a strip is octave 0's lattice row, 16 grid rows.
+/// The fine grid: 128 blocks, 4096 x 4096 (`Opts::coarse`: 512 blocks, 1024 x 1024).
 const S: i64 = 128;
 const LS: u32 = 7;
 const N: usize = 4096;
-const BAND: usize = 16;
 /// The kept decimation: 512 blocks, 1024 x 1024.
 const DS: i64 = 512;
 const LDS: u32 = 9;
@@ -54,11 +54,16 @@ pub struct Opts {
     pub measure: usize,
     pub est_min: u64,
     pub cap: u64,
+    /// The basins from the 512-block grid (the tori computed only there: 16 times fewer samples)
+    /// instead of the 128-block one.
+    pub coarse: bool,
 }
 
 impl Default for Opts {
+    /// What the scan runs: of 15 worlds with a 6m+ island, 14 keep it, 0.027 s a world on an idle
+    /// core (the fine grid with pairs below -1.9: the same 14, 0.064 s).
     fn default() -> Self {
-        Opts { basin_below: -0.6, pair_below: -1.8, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000 }
+        Opts { basin_below: -0.6, pair_below: -1.7, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000, coarse: true }
     }
 }
 
@@ -185,17 +190,19 @@ struct Oct {
     f: f64,
     zo: f64,
     w: f32,
+    step: i64,
 }
 
 impl Default for Oct {
     fn default() -> Self {
-        Oct { p: [0; 256], q: [[0; 4]; 256], fold: [[[[0.0; 3]; 4]; 16]; 16], ix: Vec::new(), fx: Vec::new(), sx: Vec::new(), f: 0.0, zo: 0.0, w: 0.0 }
+        Oct { p: [0; 256], q: [[0; 4]; 256], fold: [[[[0.0; 3]; 4]; 16]; 16], ix: Vec::new(), fx: Vec::new(), sx: Vec::new(), f: 0.0, zo: 0.0, w: 0.0, step: S }
     }
 }
 
 impl Oct {
-    /// `layer` at `freq` per noise unit (x/4 blocks) with weight `w`, `nx` samples wide from x = 0.
-    fn prepare(&mut self, layer: &Perlin, freq: f64, w: f32, nx: usize) {
+    /// `layer` at `freq` per noise unit (x/4 blocks) with weight `w`, sampled every `step` blocks,
+    /// `nx` samples wide from x = 0.
+    fn prepare(&mut self, layer: &Perlin, freq: f64, w: f32, step: i64, nx: usize) {
         self.p = layer.p;
         let perm = |i: i32| layer.p[(i & 255) as usize] as i32;
         let iy = layer.o[1].floor() as i32;
@@ -214,12 +221,12 @@ impl Oct {
                 }
             }
         }
-        (self.f, self.zo, self.w) = (0.25 * freq, layer.o[2], w);
+        (self.f, self.zo, self.w, self.step) = (0.25 * freq, layer.o[2], w, step);
         self.ix.clear();
         self.fx.clear();
         self.sx.clear();
         for k in 0..nx {
-            let xx = (k as i64 * S) as f64 * self.f + layer.o[0];
+            let xx = (k as i64 * step) as f64 * self.f + layer.o[0];
             let ix = xx.floor() as i32;
             let fx = (xx - ix as f64) as f32;
             self.ix.push(ix);
@@ -257,10 +264,11 @@ impl Oct {
     }
 
     /// Grid rows z0 .. z0 + nz, nx wide: this octave, plus (`tiles`: octaves 1, 2, 3 on their
-    /// periods, for the torus rows) the tiles' sum, written row by row.
-    fn rows(&self, z0: usize, nz: usize, nx: usize, out: &mut [f32], abef: &mut [f32], tiles: Option<&[Vec<f32>; 3]>) {
-        let zz = |r: usize| ((z0 + r) as i64 * S) as f64 * self.f + self.zo;
-        let (t1n, t2n, t3n) = (N / 2, N / 4, N / 8);
+    /// periods n/2, n/4, n/8, for the rows of an n-wide torus) the tiles' sum, written row by row.
+    #[allow(clippy::too_many_arguments)]
+    fn rows(&self, z0: usize, nz: usize, nx: usize, out: &mut [f32], abef: &mut [f32], tiles: Option<&[Vec<f32>; 3]>, n: usize) {
+        let zz = |r: usize| ((z0 + r) as i64 * self.step) as f64 * self.f + self.zo;
+        let (t1n, t2n, t3n) = (n / 2, n / 4, n / 8);
         let mut r = 0;
         while r < nz {
             let iz = zz(r).floor() as i32;
@@ -280,7 +288,7 @@ impl Oct {
                         }
                     }
                     Some([t1, t2, t3]) => {
-                        let z = (z0 + r) & (N - 1);
+                        let z = (z0 + r) & (n - 1);
                         let (r1, r2, r3) = (&t1[(z & (t1n - 1)) * t1n..][..t1n], &t2[(z & (t2n - 1)) * t2n..][..t2n], &t3[(z & (t3n - 1)) * t3n..][..t3n]);
                         for c0 in (0..nx).step_by(t3n) {
                             let (p1, p2) = (&r1[c0 & (t1n - 1)..][..t3n], &r2[c0 & (t2n - 1)..][..t3n]);
@@ -338,7 +346,7 @@ fn union(parent: &mut [u32], a: u32, b: u32) {
 
 /// Union every run of `a` with the runs of the adjacent row `b` it touches (8-connected, the row
 /// wrapping around).
-fn join_rows(a: &[Run], b: &[Run], parent: &mut [u32]) {
+fn join_rows(a: &[Run], b: &[Run], parent: &mut [u32], n: u32) {
     let mut j = 0;
     for r in a {
         while j < b.len() && b[j].e < r.s {
@@ -348,7 +356,6 @@ fn join_rows(a: &[Run], b: &[Run], parent: &mut [u32]) {
             union(parent, r.l, q.l);
         }
     }
-    let n = N as u32;
     if let (Some(fa), Some(lb)) = (a.first(), b.last()) {
         if fa.s == 0 && lb.e == n {
             union(parent, fa.l, lb.l);
@@ -397,57 +404,61 @@ pub struct Scratch {
     pub islands: Vec<Island>,
 }
 
-/// One torus (`second`: the continentalness' second Perlin sum, read at k x): its decimation
-/// into `d`, its basins below `below` (lowest first) into `out`.
-fn torus(sc: &mut Scratch, second: bool, below: f32) {
+/// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
+/// grid: its 512-block decimation into `d`, its basins below `below` (lowest first) into `out`.
+fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) {
     let Scratch { world, octs, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, .. } = sc;
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
+    let (s, n) = (1i64 << LS, (P >> LS) as usize);
+    // a strip is one of octave 0's lattice rows (2,048 blocks); every dec-th sample is decimated
+    let (band, dec) = ((2048 >> LS) as usize, (DS >> LS) as usize);
     octs.resize_with(4, Oct::default);
-    abef.resize(4 * N, 0.0);
-    strip.resize(BAND * N, 0.0);
+    abef.resize(4 * n, 0.0);
+    strip.resize(band * n, 0.0);
     d.resize(DN * DN, 0.0);
     for (i, o) in octs.iter_mut().enumerate() {
         let (a, b, f, w) = world.cont.octave(i);
-        o.prepare(if second { b } else { a }, f, w, N >> i);
+        o.prepare(if second { b } else { a }, f, w, s, n >> i);
     }
-    // octaves 1, 2, 3 on one period each (N/2, N/4, N/8 samples)
+    // octaves 1, 2, 3 on one period each (n/2, n/4, n/8 samples)
     for i in 1..4 {
-        let tn = N >> i;
+        let tn = n >> i;
         tiles[i - 1].resize(tn * tn, 0.0);
-        octs[i].rows(0, tn, tn, &mut tiles[i - 1], abef, None);
+        octs[i].rows(0, tn, tn, &mut tiles[i - 1], abef, None, n);
     }
     // the first row of one of octave 0's lattice rows
     let o0 = &octs[0];
-    let zz = |r: usize| (r as i64 * S) as f64 * o0.f + o0.zo;
-    let r0 = (0..BAND).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
+    let zz = |r: usize| (r as i64 * s) as f64 * o0.f + o0.zo;
+    let r0 = (0..band).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
     let [prev, cur, first] = runs;
     parent.clear();
     lmin.clear();
     out.clear();
-    for b in 0..N / BAND {
-        let rs = r0 + b * BAND;
-        o0.rows(rs, BAND, N, strip, abef, Some(&*tiles));
-        for r in 0..BAND {
-            let z = (rs + r) & (N - 1);
-            let row = &strip[r * N..(r + 1) * N];
-            if z % 4 == 0 {
-                for (c, v) in d[(z / 4) << LDN..][..DN].iter_mut().enumerate() {
-                    *v = row[c * 4];
+    for b in 0..n / band {
+        let rs = r0 + b * band;
+        o0.rows(rs, band, n, strip, abef, Some(&*tiles), n);
+        for r in 0..band {
+            let z = (rs + r) & (n - 1);
+            let row = &strip[r * n..(r + 1) * n];
+            if z % dec == 0 {
+                for (c, v) in d[(z / dec) << LDN..][..DN].iter_mut().enumerate() {
+                    *v = row[c * dec];
                 }
             }
             // the row's runs below the bound, read off its bits, each with its lowest cell
+            let words = n / 64;
             let mut bits = [0u64; N / 64];
             for (w, chunk) in row.chunks_exact(64).enumerate() {
                 bits[w] = below_bits(chunk, below);
             }
             cur.clear();
             let mut c = 0;
-            'runs: while c < N {
+            'runs: while c < n {
                 let mut w = c >> 6;
                 let mut m = bits[w] & (u64::MAX << (c & 63));
                 while m == 0 {
                     w += 1;
-                    if w == N / 64 {
+                    if w == words {
                         break 'runs;
                     }
                     m = bits[w];
@@ -455,22 +466,22 @@ fn torus(sc: &mut Scratch, second: bool, below: f32) {
                 let s0 = (w << 6) | m.trailing_zeros() as usize;
                 let mut w2 = s0 >> 6;
                 let mut zr = !bits[w2] & (u64::MAX << (s0 & 63));
-                while zr == 0 && w2 + 1 < N / 64 {
+                while zr == 0 && w2 + 1 < words {
                     w2 += 1;
                     zr = !bits[w2];
                 }
-                c = if zr == 0 { N } else { (w2 << 6) | zr.trailing_zeros() as usize };
+                c = if zr == 0 { n } else { (w2 << 6) | zr.trailing_zeros() as usize };
                 let mi = (s0..c).min_by(|&i, &j| row[i].partial_cmp(&row[j]).unwrap()).unwrap();
                 let l = parent.len() as u32;
                 parent.push(l);
-                lmin.push((row[mi], (z * N + mi) as u32));
+                lmin.push((row[mi], (z * n + mi) as u32));
                 cur.push(Run { s: s0 as u32, e: c as u32, l });
             }
             if b + r > 0 {
-                join_rows(cur, prev, parent);
+                join_rows(cur, prev, parent, n as u32);
             }
             if let (Some(a), Some(z)) = (cur.first(), cur.last()) {
-                if a.s == 0 && z.e == N as u32 {
+                if a.s == 0 && z.e == n as u32 {
                     union(parent, a.l, z.l);
                 }
             }
@@ -480,7 +491,7 @@ fn torus(sc: &mut Scratch, second: bool, below: f32) {
             std::mem::swap(prev, cur);
         }
     }
-    join_rows(prev, first, parent);
+    join_rows(prev, first, parent, n as u32);
     for l in 0..parent.len() as u32 {
         let r = find(parent, l);
         if lmin[l as usize].0 < lmin[r as usize].0 {
@@ -490,7 +501,7 @@ fn torus(sc: &mut Scratch, second: bool, below: f32) {
     for l in 0..parent.len() as u32 {
         if parent[l as usize] == l {
             let (m, i) = lmin[l as usize];
-            out.push(Basin { m, x: (i as usize % N) as i64 * S, z: (i as usize / N) as i64 * S });
+            out.push(Basin { m, x: (i as usize % n) as i64 * s, z: (i as usize / n) as i64 * s });
         }
     }
     out.sort_unstable_by(|a, b| a.m.partial_cmp(&b.m).unwrap());
@@ -595,8 +606,13 @@ fn coarse_at(w: &World, x: i64, z: i64) -> f32 {
 /// One world: its islands into `sc.islands`, largest first; returns (places, pairs).
 pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     sc.world.seed(seed);
-    torus(sc, false, o.basin_below);
-    torus(sc, true, o.basin_below);
+    if o.coarse {
+        torus::<9>(sc, false, o.basin_below);
+        torus::<9>(sc, true, o.basin_below);
+    } else {
+        torus::<7>(sc, false, o.basin_below);
+        torus::<7>(sc, true, o.basin_below);
+    }
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
@@ -732,7 +748,7 @@ mod tests {
 
     #[test]
     fn seed_4025_has_its_5_4m_island_and_allocates_nothing_warm() {
-        let o = Opts { est_min: 0, ..Opts::default() };
+        let o = Opts { est_min: 0, coarse: false, pair_below: -1.8, ..Opts::default() };
         let mut sc = Scratch::default();
         scan(4025, &o, &mut sc);
         assert_eq!(sc.islands[0].cells, 338_490, "seed 4025's 5.416m island");
@@ -742,5 +758,12 @@ mod tests {
         count::ON.with(|c| c.set(false));
         assert_eq!(count::N.load(std::sync::atomic::Ordering::Relaxed) - before, 0, "allocations in a warm world");
         assert_eq!(sc.islands[0].cells, 338_490);
+    }
+
+    #[test]
+    fn the_coarse_scan_finds_the_record() {
+        let mut sc = Scratch::default();
+        scan(300122200, &Opts::default(), &mut sc);
+        assert_eq!(sc.islands[0].cells, 445_774, "seed 300122200's 7.132m island");
     }
 }

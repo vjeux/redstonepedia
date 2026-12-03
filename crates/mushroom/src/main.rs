@@ -34,6 +34,7 @@ fn main() {
         measure: arg(&args, "--measure", d.measure),
         est_min: arg(&args, "--est-min", d.est_min),
         cap: arg(&args, "--cap", d.cap),
+        coarse: arg(&args, "--coarse", d.coarse as u8) != 0,
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {

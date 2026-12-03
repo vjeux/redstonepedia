@@ -134,11 +134,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 - **Speed** per 172-thread box: the first basin-pairs scan 36k worlds an hour; without
   allocations 310k; the tori streamed strip by strip (octaves 1-3 tiled from their own periods,
   basins from runs of below-bound bits), pairs from a realization table, every grid a power of
-  two: 2.4M. About 0.09 s a world on an idle core (tori 0.04, pairs 0.03, scoring and floods
-  0.02).
-- **What it keeps.** Of 24 worlds with a 5m+ island, 23 keep their largest (pairs below -1.7
-  keep all 24 at about twice the pair cost; a 256-block basin grid loses 7 of 20; probes below
-  -1.45 lose 5; 8-bit decimations lose 1 for 5% speed).
+  two: 2.4M; then, since only the largest island matters (vjeux), the tori and their basins on
+  the 512-block grid only (16 times fewer samples) with pairs below -1.7: 0.027 s a world on an
+  idle core against 0.096 before.
+- **What it keeps.** Of 15 worlds with a 6m+ island, the 512-block scan keeps 14 (seed 3090744's
+  6.24m is the one missed), as does the 128-block scan with pairs below -1.9 at 2.3 times the
+  cost (below -1.8: all 15 at 3.5 times). Looser pairs on the 512-block grid do not help: the
+  100 best places crowd out the island. On 24 worlds with a 5m+ island the 128-block scan at -1.8
+  keeps 23 (a 256-block basin grid loses 7 of 20; probes below -1.45 lose 5; 8-bit decimations
+  lose 1 for 5% speed).
 
 `mushroom scan --base B --worlds W --threads 172 --out F --min-area 2000000` (worlds B, B + 1,
 ...; F.progress: seed, largest island, islands measured, seconds; F: every island of at least
