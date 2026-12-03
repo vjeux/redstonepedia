@@ -34,6 +34,50 @@ fn pick_body(bs: &[seedfind::verify::LavaBody], lake: bool) -> seedfind::verify:
 /// world folder is kept only when the body is >= `keep_min`. One result line: seed cx cz fill
 /// sources flowing columns edge /tp second seconds.
 #[allow(clippy::too_many_arguments)]
+/// Enter a private user and mount namespace with `upper` (a /usr tree, e.g. packages unpacked by
+/// rpm2cpio) overlaid on /usr, one overlay per top directory (bin, lib64, share: /usr itself has
+/// mounts below it that a user namespace cannot clone): programs that look for their helpers and
+/// data at the paths they were built for (Xvfb runs /usr/bin/xkbcomp) find them, without root.
+/// Every child process inherits the namespace. Must run while the process has one thread
+/// (unshare(CLONE_NEWUSER)).
+fn enter_usr_overlay(upper: &std::path::Path) -> anyhow::Result<()> {
+    use std::ffi::CString;
+    let work = upper.with_file_name("usr-overlay-work");
+    let mut subs = Vec::new();
+    for e in std::fs::read_dir(upper)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if e.file_type()?.is_dir() && std::path::Path::new("/usr").join(&name).is_dir() && name != "lib" {
+            std::fs::create_dir_all(work.join(&name))?;
+            subs.push(name);
+        }
+    }
+    // SAFETY: plain syscalls with valid NUL-terminated strings; the process is single-threaded
+    unsafe {
+        let (uid, gid) = (libc::getuid(), libc::getgid());
+        if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+            anyhow::bail!("unshare: {}", std::io::Error::last_os_error());
+        }
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("0 {uid} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
+        let root = CString::new("/")?;
+        if libc::mount(std::ptr::null(), root.as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) != 0 {
+            anyhow::bail!("making / private: {}", std::io::Error::last_os_error());
+        }
+        for name in &subs {
+            let lower = format!("/usr/{name}");
+            let opts = CString::new(format!("lowerdir={lower},upperdir={},workdir={},userxattr", upper.join(name).display(), work.join(name).display()))?;
+            let (src, dst, fs) = (CString::new("overlay")?, CString::new(lower.as_str())?, CString::new("overlay")?);
+            if libc::mount(src.as_ptr(), dst.as_ptr(), fs.as_ptr(), 0, opts.as_ptr() as *const libc::c_void) != 0 {
+                anyhow::bail!("overlay on {lower}: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+    eprintln!("usr overlay: {} on /usr/{{{}}}", upper.display(), subs.join(","));
+    Ok(())
+}
+
 fn official_line(seed: i64, cx: i32, cz: i32, fill: u64, lake: bool, procs: u32, real_dir: &str, keep_min: u64) -> String {
     let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{cx}_{cz}"));
     let t = Instant::now();
@@ -637,6 +681,21 @@ fn main() {
                 .unwrap_or_else(|e| panic!("read: {e:#}"));
             println!("seed {seed} around x {x} z {z} (+-{half}, y -64..{y_max}), official {version} server:");
             print_bodies(&bodies, args.iter().any(|a| a == "--profile"));
+            if let Some(b) = bodies.first() {
+                println!("  the largest body spans {} x {} blocks (x by z), {} high", b.max[0] - b.min[0] + 1, b.max[2] - b.min[2] + 1, b.max[1] - b.min[1] + 1);
+                // --diameter: its two farthest lava columns
+                if args.iter().any(|a| a == "--diameter") {
+                    let (d, p, q) = seedfind::verify::body_diameter(&dim, x - half, x + half, -64, y_max, z - half, z + half, b.at).unwrap_or_else(|e| panic!("read: {e:#}"));
+                    println!("  its farthest lava columns: {d:.1} blocks apart, x {} z {} to x {} z {}", p[0], p[1], q[0], q[1]);
+                }
+            }
+            // --square: the largest square of lava columns at each height of the lava sea
+            if args.iter().any(|a| a == "--square") {
+                let sq = seedfind::verify::lava_squares(&dim, x - half, x + half, -63, -54, z - half, z + half).unwrap_or_else(|e| panic!("read: {e:#}"));
+                for (y, side, sx, sz) in sq.iter().take(4) {
+                    println!("  largest lava square at y {y}: {side} x {side}, x {sx}..{} z {sz}..{}", sx + *side as i32 - 1, sz + *side as i32 - 1);
+                }
+            }
         }
         "exact" => {
             // exact --seed S --x X --z Z [--half 448 --y-max 0 --threads N --profile]: the exact
@@ -912,6 +971,272 @@ fn main() {
                     n += 1;
                 }
             }
+        }
+        "server-cmd" => {
+            // server-cmd --seed S [--version 26.3] --cmd C [--cmd C ...]: a fresh default world of
+            // the seed on the official server and each command's answer (e.g. `execute positioned
+            // X 0 Z run locate structure minecraft:pillager_outpost`)
+            let seed: i64 = arg(&args, "--seed", 0);
+            let version: String = arg(&args, "--version", "26.3".to_string());
+            let cmds: Vec<String> = args.windows(2).filter(|w| w[0] == "--cmd").map(|w| w[1].clone()).collect();
+            let mut s = mctas::vanilla::VanillaServer::start(&mctas::vanilla::VanillaOptions {
+                version,
+                heap_mb: 6144,
+                default_world: true,
+                seed,
+                frozen: false,
+                with_bot: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                processors: arg(&args, "--processors", 16),
+                ..Default::default()
+            })
+            .unwrap();
+            for c in &cmds {
+                println!("{c}\n  -> {}", s.cmd(c).unwrap_or_else(|e| format!("error: {e:#}")));
+            }
+        }
+        "template" => {
+            // template [--name pillager_outpost/watchtower_overgrown] [--jar J] [--layers 3]: a
+            // structure template of the server jar: its size, its jigsaw blocks and the blocks of
+            // its top layers
+            let name: String = arg(&args, "--name", "pillager_outpost/watchtower".to_string());
+            let home = std::env::var("MCTAS_HOME").unwrap_or_else(|_| "/tmp/sf/mctas".into());
+            let jar: String = arg(&args, "--jar", format!("{home}/versions/26.3/server.jar"));
+            let layers: i64 = arg(&args, "--layers", 3);
+            let mut zf = zip::ZipArchive::new(std::fs::File::open(&jar).unwrap()).unwrap();
+            let mut gz = Vec::new();
+            std::io::Read::read_to_end(&mut zf.by_name(&format!("data/minecraft/structure/{name}.nbt")).unwrap(), &mut gz).unwrap();
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut raw).unwrap();
+            let t = mctas::vanilla::nbt::parse_named(&raw).unwrap();
+            let ints = |v: &mctas::vanilla::nbt::Tag| v.as_list().iter().map(|e| e.as_i64().unwrap_or(0)).collect::<Vec<i64>>();
+            let size = t.get("size").map(ints).unwrap_or_default();
+            let palette: Vec<String> = t
+                .get("palette")
+                .map(|p| p.as_list().iter().map(|e| e.get("Name").or_else(|| e.get("id")).and_then(|n| n.as_str()).unwrap_or("?").to_string()).collect())
+                .unwrap_or_default();
+            println!("{name}: size {size:?}, {} palette entries", palette.len());
+            let blocks = t.get("blocks").map(|b| b.as_list().to_vec()).unwrap_or_default();
+            let top = size.get(1).copied().unwrap_or(0);
+            let mut shown: Vec<(i64, String)> = Vec::new();
+            for b in &blocks {
+                let pos = b.get("pos").map(ints).unwrap_or_default();
+                let state = b.get("state").and_then(|s| s.as_i64()).unwrap_or(0) as usize;
+                let block = palette.get(state).cloned().unwrap_or_default();
+                if block == "minecraft:jigsaw" {
+                    let nb = b.get("nbt");
+                    let f = |k: &str| nb.and_then(|n| n.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    println!("  jigsaw at {pos:?}: name {} target {} pool {} final {}", f("name"), f("target"), f("pool"), f("final_state"));
+                }
+                if pos.len() == 3 && pos[1] >= top - layers && block != "minecraft:air" && block != "minecraft:structure_void" {
+                    shown.push((pos[1], format!("{pos:?} {block}")));
+                }
+            }
+            shown.sort();
+            for (_, s) in shown.iter().rev() {
+                println!("  {s}");
+            }
+        }
+        "peak-near" => {
+            // peak-near --seed S --x X --z Z [--radius 2000]: the outposts (placement, frequency,
+            // the villages' exclusion zone; biomes not checked) within the radius, nearest first,
+            // with their centre column (to compare with the server's /locate)
+            let seed: i64 = arg(&args, "--seed", 0);
+            let (x, z): (i32, i32) = (arg(&args, "--x", 0), arg(&args, "--z", 0));
+            let r: i32 = arg(&args, "--radius", 2000);
+            let mut v = Vec::new();
+            for gz in (z - r).div_euclid(512)..=(z + r).div_euclid(512) {
+                for gx in (x - r).div_euclid(512)..=(x + r).div_euclid(512) {
+                    if let Some(o) = seedfind::peak::outpost(seed, gx, gz) {
+                        let d = (((o.x - x) as f64).powi(2) + ((o.z - z) as f64).powi(2)).sqrt();
+                        if d <= r as f64 {
+                            v.push((d, o));
+                        }
+                    }
+                }
+            }
+            v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            for (d, o) in v {
+                println!("chunk {} {}  rotation {}  centre {} {}  ({d:.0} blocks)", o.cx, o.cz, o.rot, o.x, o.z);
+            }
+        }
+        "peak-scan" => {
+            // peak-scan --seed S [--cells gx0,gx1,gz0,gz1 (default: the whole world)]
+            // [--min-shape 0.8] [--top-from 200] [--threads N] [--out F] [--show 20]: the
+            // outposts on the highest terrain (peak::scan), highest first; --out appends
+            // seed cx cz rotation x z shape top
+            let seed: i64 = arg(&args, "--seed", 0);
+            let (w0, w1) = seedfind::peak::world_cells();
+            let cells: String = arg(&args, "--cells", format!("{w0},{w1},{w0},{w1}"));
+            let c: Vec<i32> = cells.split(',').map(|v| v.trim().parse().unwrap()).collect();
+            let min_shape: f32 = arg(&args, "--min-shape", 0.8);
+            let top_from: i32 = arg(&args, "--top-from", 200);
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8));
+            let out: String = arg(&args, "--out", String::new());
+            let show: usize = arg(&args, "--show", 20);
+            let counts = seedfind::peak::ScanCounts::default();
+            let t = Instant::now();
+            let v = seedfind::peak::scan(seed, c[0], c[1], c[2], c[3], min_shape, top_from, threads, &counts).unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            let (n_cells, n_out, n_kept) = (counts.cells.load(Ordering::Relaxed), counts.outposts.load(Ordering::Relaxed), counts.kept.load(Ordering::Relaxed));
+            println!(
+                "seed {seed}: {n_cells} grid cells, {n_out} outposts, {n_kept} with shape >= {min_shape} at y 248, in {secs:.1} s ({:.0} ns per outpost per thread)",
+                secs * threads as f64 * 1e9 / n_out.max(1) as f64
+            );
+            let line = |p: &seedfind::peak::PeakOutpost| format!("{seed}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}", p.o.cx, p.o.cz, p.o.rot, p.o.x, p.o.z, p.shape, p.top.map_or("-".to_string(), |t| t.to_string()));
+            for p in v.iter().take(show) {
+                println!("{}", line(p));
+            }
+            if !out.is_empty() {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&out).unwrap();
+                for p in &v {
+                    writeln!(f, "{}", line(p)).unwrap();
+                }
+            }
+        }
+        "peak-check" => {
+            // peak-check --seed S --x X --z Z [--half 32] [--keep DIR] [--reuse]: the official
+            // server generates the area; its highest blocks and the structures starting in it
+            let seed: i64 = arg(&args, "--seed", 0);
+            let (x, z): (i32, i32) = (arg(&args, "--x", 0), arg(&args, "--z", 0));
+            let half: i32 = arg(&args, "--half", 32);
+            let keep = std::path::PathBuf::from(arg(&args, "--keep", format!("/tmp/sf/peak/{seed}_{x}_{z}")));
+            let t = Instant::now();
+            let dim = if keep.join("level.dat").exists() && args.iter().any(|a| a == "--reuse") {
+                let modern = keep.join("dimensions").join("minecraft").join("overworld");
+                if modern.exists() { modern } else { keep.clone() }
+            } else {
+                seedfind::verify::generate_area("26.3", seed, x, z, half, &keep, arg(&args, "--processors", 16)).unwrap()
+            };
+            let tops = seedfind::verify::highest_blocks(&dim, x - half, x + half, z - half, z + half, arg(&args, "--show", 8)).unwrap();
+            println!("seed {seed} around x {x} z {z} (+-{half}), official 26.3 server, {:.0} s; its highest blocks:", t.elapsed().as_secs_f64());
+            for (bx, by, bz, s) in &tops {
+                println!("  y {by}: {s} at x {bx} z {bz}");
+            }
+            for s in seedfind::verify::structures_in(&dim, x - half, x + half, z - half, z + half).unwrap() {
+                println!("  {s}");
+            }
+        }
+        "surface-top-list" => {
+            // surface-top-list --sim A,B --real C,D [--top 1000] --out F [--verify N --workers 12
+            // --verify-out G --real-dir DIR]: one row per world, its best cluster: the official
+            // 26.3 server's count of the cluster's largest lava body open to the sky where stage C
+            // measured it, else stage B's estimate. --verify N first measures on the official
+            // server the N clusters with the largest estimates never measured, appending their
+            // lines to G (read back like a --real file, so a rerun resumes).
+            let top: usize = arg(&args, "--top", 1000);
+            let out: String = arg(&args, "--out", "surface-top.tsv".to_string());
+            let verify: usize = arg(&args, "--verify", 0);
+            let verify_out: String = arg(&args, "--verify-out", format!("{out}.real"));
+            let workers: usize = arg(&args, "--workers", 12);
+            let real_dir: String = arg(&args, "--real-dir", "/tmp/seedfind-surface-top".to_string());
+            #[derive(Default)]
+            struct Cluster {
+                pot: u32,
+                sim: u32,
+                lakes: u32,
+                heights: String,
+                tp: String,
+                // the official server's body: lava sources, open to the sky, /tp
+                server: Option<(u32, u32, String)>,
+            }
+            type Clusters = std::collections::HashMap<(i64, i32, i32), Cluster>;
+            fn read(files: &str, real: bool, by: &mut Clusters) {
+                for f in files.split(',').filter(|s| !s.is_empty()) {
+                    for l in std::fs::read_to_string(f).unwrap_or_default().lines() {
+                        let c: Vec<&str> = l.split('\t').collect();
+                        if c.len() < 10 {
+                            continue;
+                        }
+                        let (Ok(s), Ok(x), Ok(z), Ok(pot), Ok(v)) = (c[0].parse::<i64>(), c[1].parse::<i32>(), c[2].parse::<i32>(), c[3].parse::<u32>(), c[4].parse::<u32>()) else {
+                            continue;
+                        };
+                        let e = by.entry((s, x, z)).or_default();
+                        e.pot = e.pot.max(pot);
+                        if real {
+                            // seed x z pot estimate sources flowing open /tp secs
+                            let (Ok(n), Ok(open)) = (c[5].parse::<u32>(), c[7].parse::<u32>()) else { continue };
+                            if e.server.as_ref().is_none_or(|b| n > b.0) {
+                                e.server = Some((n, open, c[8].to_string()));
+                            }
+                            e.sim = e.sim.max(v);
+                        } else if v >= e.sim {
+                            // seed x z pot estimate lakes placed tried heights /tp
+                            e.sim = v;
+                            e.lakes = c[5].parse().unwrap_or(0);
+                            e.heights = c[8].to_string();
+                            e.tp = c[9].to_string();
+                        }
+                    }
+                }
+            }
+            let mut by = Clusters::new();
+            read(&arg(&args, "--sim", String::new()), false, &mut by);
+            read(&arg(&args, "--real", String::new()), true, &mut by);
+            read(&verify_out, true, &mut by);
+            if verify > 0 {
+                let mut cand: Vec<(i64, i32, i32, u32, u32, String)> = by.iter().filter(|(_, c)| c.server.is_none() && c.sim > 0).map(|(&(s, x, z), c)| (s, x, z, c.pot, c.sim, c.heights.clone())).collect();
+                cand.sort_by(|a, b| b.4.cmp(&a.4).then((a.0, a.1, a.2).cmp(&(b.0, b.1, b.2))));
+                cand.truncate(verify);
+                eprintln!("measuring {} clusters on the official server, {workers} at a time", cand.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let push = |line: &str| {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&verify_out).unwrap();
+                    f.write_all(line.as_bytes()).unwrap();
+                };
+                std::thread::scope(|sc| {
+                    for _ in 0..workers {
+                        sc.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((seed, x, z, pot, sim, hs)) = cand.get(i) else { break };
+                            let h: Vec<i32> = hs.split(',').filter_map(|v| v.parse().ok()).collect();
+                            let (y0, y1) = (h.iter().min().copied().unwrap_or(63) - 12, h.iter().max().copied().unwrap_or(63) + 12);
+                            let keep = std::path::PathBuf::from(format!("{real_dir}/{seed}_{x}_{z}"));
+                            let t = Instant::now();
+                            let r = seedfind::surface::official_surface(*seed, *x, *z, 64, y0.max(-10), y1.min(319), &keep, 16);
+                            let secs = t.elapsed().as_secs_f64();
+                            let line = match r {
+                                Ok(Some(b)) => format!("{seed}\t{x}\t{z}\t{pot}\t{sim}\t{}\t{}\t{}\t/tp {} {} {}\t{secs:.0}\n", b.sources, b.flowing, b.exposed, b.at[0], b.at[1] + 1, b.at[2]),
+                                Ok(None) => format!("{seed}\t{x}\t{z}\t{pot}\t{sim}\t0\t0\t0\t-\t{secs:.0}\n"),
+                                Err(e) => format!("{seed}\t{x}\t{z}\t{pot}\t{sim}\terror\t{e:#}\n"),
+                            };
+                            push(&line);
+                            let _ = std::fs::remove_dir_all(&keep);
+                            eprintln!("{}/{}: {}", i + 1, cand.len(), line.trim_end());
+                        });
+                    }
+                });
+                read(&verify_out, true, &mut by);
+            }
+            // per world: its best cluster (the server's count where measured); the clusters it has
+            type Row = (u32, bool, u32, u32, String, String, usize);
+            let mut best: std::collections::HashMap<i64, Row> = std::collections::HashMap::new();
+            for (&(s, _, _), c) in &by {
+                let (v, measured, open, tp) = match &c.server {
+                    Some((n, open, tp)) => (*n, true, *open, if tp == "-" { c.tp.clone() } else { tp.clone() }),
+                    None => (c.sim, false, 0, c.tp.clone()),
+                };
+                let e = best.entry(s).or_insert((0, false, 0, 0, String::new(), String::new(), 0));
+                let n = e.6 + 1;
+                if v > e.0 || (v == e.0 && measured && !e.1) {
+                    *e = (v, measured, open, c.lakes, c.heights.clone(), tp, n);
+                } else {
+                    e.6 = n;
+                }
+            }
+            let mut rows: Vec<(i64, Row)> = best.into_iter().filter(|(_, r)| r.0 > 0).collect();
+            rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+            let mut f = String::from("rank\tseed\tlava_sources\tmeasured\topen_to_sky\tlakes\theights\ttp\tclusters\n");
+            for (i, (s, r)) in rows.iter().take(top).enumerate() {
+                let open = if r.1 { r.2.to_string() } else { "-".to_string() };
+                f += &format!("{}\t{s}\t{}\t{}\t{open}\t{}\t{}\t{}\t{}\n", i + 1, r.0, if r.1 { "server" } else { "sim" }, r.3, r.4, r.5, r.6);
+            }
+            std::fs::write(&out, f).unwrap();
+            let measured = rows.iter().take(top).filter(|r| r.1.1).count();
+            println!("{} worlds, {} clusters; the top {} written to {out}, {measured} of them counted by the official server", rows.len(), by.len(), top.min(rows.len()));
         }
         "top-list" => {
             // top-list --lake-real A,B --lake-exact C --sea-real D --sea-exact E [--top 1000]
@@ -1366,12 +1691,80 @@ fn main() {
             let half: i32 = arg(&args, "--half", 96);
             let (y0, y1): (i32, i32) = (arg(&args, "--y0", 40), arg(&args, "--y1", 200));
             let keep = std::path::PathBuf::from(arg(&args, "--keep", format!("/tmp/sf/verify-surface/{seed}_{x}_{z}")));
+            let version: String = arg(&args, "--version", "26.3".to_string());
             let t = Instant::now();
-            let dim = seedfind::verify::generate_area("26.3", seed, x, z, half, &keep, arg(&args, "--processors", 16)).unwrap();
+            let dim = if keep.join("level.dat").exists() && args.iter().any(|a| a == "--reuse") {
+                let modern = keep.join("dimensions").join("minecraft").join("overworld");
+                if modern.exists() { modern } else { keep.clone() }
+            } else {
+                seedfind::verify::generate_area(&version, seed, x, z, half, &keep, arg(&args, "--processors", 16)).unwrap()
+            };
             let bodies = seedfind::surface::surface_bodies(&dim, x - half, x + half, y0, y1, z - half, z + half).unwrap();
-            println!("seed {seed} around x {x} z {z} (+-{half}, y {y0}..{y1}), official 26.3 server, {:.0} s:", t.elapsed().as_secs_f64());
+            println!("seed {seed} around x {x} z {z} (+-{half}, y {y0}..{y1}), official {version} server, {:.0} s:", t.elapsed().as_secs_f64());
             for b in bodies.iter().filter(|b| b.exposed > 0).take(10) {
                 println!("  {} sources ({} flowing, {} open to the sky), x {}..{} y {}..{} z {}..{}, /tp {} {} {}", b.sources, b.flowing, b.exposed, b.min[0], b.max[0], b.min[1], b.max[1], b.min[2], b.max[2], b.at[0], b.at[1] + 1, b.at[2]);
+            }
+            // --gap N: the lava bodies within N blocks of one another grouped (a one-block wall
+            // between two lakes: one lake to the eye), with the lakes each group holds (the 26.3
+            // model's draws found placed in this world)
+            let gap: i32 = arg(&args, "--gap", -1);
+            if gap >= 0 {
+                let lg = seedfind::surface::lava_groups(&dim, x - half, x + half, y0, y1, z - half, z + half, gap).unwrap();
+                let w = seedfind::lake::World::new(seed as u64);
+                let mut sw = seedfind::surface::SavedWorld::new(&dim);
+                let mut lakes_of: Vec<Vec<(seedfind::cluster::PlacedLake, i32)>> = vec![Vec::new(); lg.groups.len()];
+                let (mut drawn, mut found) = (0, 0);
+                for cz in (z - half).div_euclid(16) + 1..(z + half).div_euclid(16) {
+                    for cx in (x - half).div_euclid(16) + 1..(x + half).div_euclid(16) {
+                        let ls = seedfind::surface::cluster_lakes(&w, &[(cx, cz)]);
+                        let Some(l) = ls.first() else { continue };
+                        drawn += 1;
+                        let Some((h, m, t)) = seedfind::surface::find_in_world(&mut sw, l) else { continue };
+                        if m * 10 < t * 9 {
+                            continue;
+                        }
+                        found += 1;
+                        let first = (0..16usize).flat_map(|gx| (0..16usize).flat_map(move |gz| (1..4usize).map(move |gy| (gx, gy, gz)))).find(|&(gx, gy, gz)| l.shape.get(gx, gy, gz));
+                        if let Some((gx, gy, gz)) = first {
+                            if let Some(g) = lg.group_at(l.x0() - 8 + gx as i32, h - 4 + gy as i32, l.z0() - 8 + gz as i32) {
+                                lakes_of[g].push((*l, h));
+                            }
+                        }
+                    }
+                }
+                let lakes_in: Vec<usize> = lakes_of.iter().map(|v| v.len()).collect();
+                println!("bodies within {gap} block(s) of one another grouped; the 26.3 model's surface lakes of the box: {drawn} drawn, {found} found placed in this world:");
+                for (g, gr) in lg.groups.iter().enumerate().take(6) {
+                    println!(
+                        "  {} lava sources ({} flowing) in {} bodies {:?}, {} model lakes; open to the sky {}, air right above {}, columns {}; x {}..{} y {}..{} z {}..{}, /tp {} {} {}",
+                        gr.sources,
+                        gr.flowing,
+                        gr.parts.len(),
+                        gr.parts,
+                        lakes_in[g],
+                        gr.exposed,
+                        gr.air_above,
+                        gr.columns,
+                        gr.min[0],
+                        gr.max[0],
+                        gr.min[1],
+                        gr.max[1],
+                        gr.min[2],
+                        gr.max[2],
+                        gr.at[0],
+                        gr.at[1] + 1,
+                        gr.at[2]
+                    );
+                    if !lakes_of[g].is_empty() {
+                        // the model's lakes of the group: each one's lava and top layer, and their
+                        // union drawn at one height (a fusion with no wall and no terrain cut)
+                        let ls: Vec<seedfind::cluster::PlacedLake> = lakes_of[g].iter().map(|(l, _)| *l).collect();
+                        let comps = seedfind::cluster::components(&ls);
+                        let (area, vol) = comps.iter().fold((0u32, 0u32), |a, c| (a.0 + c.area, a.1 + c.volume));
+                        let each: Vec<String> = lakes_of[g].iter().map(|(l, h)| format!("chunk {},{} at y {h}: {} lava, {} columns", l.cx, l.cz, l.shape.lava_volume(), l.shape.top_area())).collect();
+                        println!("    its model lakes: {}; drawn at one height they would hold {vol} lava over {area} columns", each.join("; "));
+                    }
+                }
             }
         }
         "surface-census" => {
@@ -1743,6 +2136,94 @@ fn main() {
                     (1.0 - a.0 as f64 / a.1.max(1) as f64) / (1.0 - skipped)
                 );
             }
+        }
+        "surface-shot" => {
+            // surface-shot --seed S --x X --z Z [--half 64] [--world DIR] [--out DIR]
+            // [--usr-overlay DIR] [--width 1280 --height 720] [--wait 25] [--render-distance 10]:
+            // pictures of a surface lava lake in the real 26.3 client (mctas::video, as `door
+            // world` takes its screenshots): the official server generates the area (kept in
+            // --world, reused when it is there), the lake is read back from the saved chunks, the
+            // official server opens the saved world, the real client joins it on Xvfb as a
+            // spectator and a shot is taken from each side (the lake framed by video::frame_box).
+            // --usr-overlay: a /usr tree overlaid on /usr in a private namespace (rootless Xvfb).
+            let usr: String = arg(&args, "--usr-overlay", String::new());
+            if !usr.is_empty() {
+                enter_usr_overlay(std::path::Path::new(&usr)).unwrap_or_else(|e| panic!("--usr-overlay {usr}: {e:#}"));
+            }
+            let rd: u32 = arg(&args, "--render-distance", 10);
+            // SAFETY: no other thread runs yet (read by Client::launch)
+            unsafe { std::env::set_var("MCTAS_CLIENT_RENDER_DISTANCE", rd.to_string()) };
+            let seed: i64 = arg(&args, "--seed", 0);
+            let x: i32 = arg(&args, "--x", 0);
+            let z: i32 = arg(&args, "--z", 0);
+            let half: i32 = arg(&args, "--half", 64);
+            let (w, h): (u32, u32) = (arg(&args, "--width", 1280), arg(&args, "--height", 720));
+            let wait: u64 = arg(&args, "--wait", 25);
+            let world = std::path::PathBuf::from(arg(&args, "--world", format!("/tmp/sf/verify-surface/shot-{seed}")));
+            let out = std::path::PathBuf::from(arg(&args, "--out", format!("/tmp/sf/shots/{seed}")));
+            std::fs::create_dir_all(&out).unwrap();
+            let modern = world.join("dimensions").join("minecraft").join("overworld");
+            let dim = if world.join("level.dat").exists() {
+                if modern.exists() { modern } else { world.clone() }
+            } else {
+                seedfind::verify::generate_area("26.3", seed, x, z, half, &world, 16).unwrap_or_else(|e| panic!("generate: {e:#}"))
+            };
+            let bodies = seedfind::surface::surface_bodies(&dim, x - half, x + half, 40, 200, z - half, z + half).unwrap();
+            let b = bodies.iter().find(|b| b.exposed > 0).expect("no lava open to the sky in the area");
+            println!(
+                "seed {seed}: the lake: {} lava sources ({} open to the sky), x {}..{} y {}..{} z {}..{}",
+                b.sources, b.exposed, b.min[0], b.max[0], b.min[1], b.max[1], b.min[2], b.max[2]
+            );
+            use mctas::vanilla::{VanillaOptions, VanillaServer};
+            use mctas::video::{Client, Display};
+            let mut v = VanillaServer::start(&VanillaOptions {
+                version: "26.3".into(),
+                world: Some(world.clone()),
+                view_distance: rd,
+                simulation_distance: 4,
+                with_bot: false,
+                processors: 16,
+                heap_mb: 4096,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("server: {e:#}"));
+            let display = Display::start(w, h).unwrap_or_else(|e| panic!("display: {e:#}"));
+            let build = mctas::video::build_client("26.3").unwrap_or_else(|e| panic!("client: {e:#}"));
+            let game_dir = out.join("client-game");
+            let mut client = Client::launch(&build, &display, v.game_port(), w, h, &game_dir).unwrap_or_else(|e| panic!("client: {e:#}"));
+            let log_tail = |log: &std::path::Path| {
+                let s = std::fs::read_to_string(log).unwrap_or_default();
+                let lines: Vec<&str> = s.lines().collect();
+                lines[lines.len().saturating_sub(25)..].join("\n")
+            };
+            let t0 = Instant::now();
+            loop {
+                let list = v.cmd("list").unwrap_or_default();
+                if list.contains("mctas,") || list.trim_end().ends_with("mctas") {
+                    break;
+                }
+                if !client.alive() || t0.elapsed().as_secs() > 300 {
+                    panic!("the client {} ({}):\n{}", if client.alive() { "never joined" } else { "exited" }, client.log.display(), log_tail(&client.log));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            println!("the client joined in {:.0} s", t0.elapsed().as_secs_f64());
+            v.cmd_ok("gamemode spectator mctas").unwrap();
+            for c in ["tick unfreeze", "time set noon", "weather clear", "gamerule advance_time false", "gamerule doDaylightCycle false"] {
+                let _ = v.cmd(c);
+            }
+            let lo = [b.min[0] as f64 - 2.0, b.min[1] as f64, b.min[2] as f64 - 2.0];
+            let hi = [b.max[0] as f64 + 3.0, b.max[1] as f64 + 1.0, b.max[2] as f64 + 3.0];
+            for (name, dir) in [("oblique", [0.55, 0.65, 0.9]), ("overhead", [0.12, 1.0, 0.3])] {
+                let (eye, yaw, pitch) = mctas::video::frame_box(lo, hi, dir, 70.0, w as f64 / h as f64, 0.7);
+                v.cmd_ok(&format!("tp mctas {:.2} {:.2} {:.2} {yaw:.1} {pitch:.1}", eye[0], eye[1] - 1.62, eye[2])).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                assert!(client.alive(), "the client exited; see {}", client.log.display());
+                let path = out.join(format!("{name}.png"));
+                mctas::video::screenshot(&display, w, h, &path).unwrap_or_else(|e| panic!("screenshot: {e:#}"));
+                println!("shot {} (eye {:.1} {:.1} {:.1}, yaw {yaw:.1}, pitch {pitch:.1})", path.display(), eye[0], eye[1], eye[2]);
+            }
+            drop(client);
         }
         "surface-check" => {
             // surface-check (--world DIR --seed S --x X --z Z | --worlds-dir D) [--half H]

@@ -479,14 +479,24 @@ impl VanillaServer {
             drop(lock);
         }
         let mut server = VanillaServer { child, dir, rcon, bot: None, game_port, keep_dir: opts.keep_dir, log, stats: Stats::default(), tick_rate: opts.tick_rate, dirty: None, markers: HashMap::new(), markers_seen: 0, level_name: opts.level_name.clone() };
-        for c in [
-            "gamerule spawn_mobs false",
-            "gamerule spawn_monsters false",
-            "gamerule advance_weather false",
-            "gamerule advance_time false",
-            "gamerule log_admin_commands false",
+        // 26.x names its game rules in snake case; older versions (1.18 to 1.21) in camel case,
+        // with no separate rule for monsters
+        for (rule, legacy) in [
+            ("spawn_mobs", Some("doMobSpawning")),
+            ("spawn_monsters", None),
+            ("advance_weather", Some("doWeatherCycle")),
+            ("advance_time", Some("doDaylightCycle")),
+            ("log_admin_commands", Some("logAdminCommands")),
         ] {
-            server.cmd_ok(c)?;
+            if let Err(e) = server.cmd_ok(&format!("gamerule {rule} false")) {
+                match legacy {
+                    Some(old) => {
+                        server.cmd_ok(&format!("gamerule {old} false")).map_err(|e2| e2.context(e))?;
+                    }
+                    None if opts.version != crate::DEFAULT_VERSION => {}
+                    None => return Err(e),
+                }
+            }
         }
         if opts.frozen {
             server.cmd_ok("tick freeze")?;

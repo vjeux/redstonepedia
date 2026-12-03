@@ -11,6 +11,7 @@ pub mod density;
 pub mod lake;
 pub mod md5;
 pub mod noise;
+pub mod peak;
 pub mod rng;
 pub mod sea;
 pub mod surface;

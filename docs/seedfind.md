@@ -19,6 +19,27 @@ not surface").
 | 3992514 | bottom sea | /tp 22728676 -54 -3977464 | 441,640 |
 | -6927795221712720884 | bottom sea | /tp 9230178 -54 9122082 | 417,055 (the 1.18 video's record: 411,513) |
 
+**The video's claims on the official servers** ("Finding the Biggest Lava Lake in Minecraft",
+youtube.com/watch?v=0Rf4HvqSmzo), at each of its `/tp`s on every build from 21w43a to 26.3
+(`seedfind verify --version V [--square] [--diameter]`; `surface-verify --version V --gap 1`
+merges bodies at most one block apart). No build gives its numbers. Its spots are real: the sea
+sits at its coordinates with the same extent on every build that has it, and from 26.1 on its
+spot holds its four lakes; so its counts likely come from its own method:
+
+| build | surface lake at its /tp (bodies within a block merged): lava, columns | biggest sea |
+|---|---|---|
+| the video | 4 lakes fused, 371 open lava | 411,513 |
+| 21w43a to 1.18-pre6 | none at its spot (the nearest surface lakes 85+ blocks away) | 417,682 (21w43a); 418,678 to 418,739 (21w44a to pre5); none (pre6) |
+| 1.18-pre7 to rc1 | 232 to 234 lava, 173 to 175 columns | none (its largest body there: 33,440) |
+| 1.18-rc2 to 1.18.1 | 232 to 234, 173 to 175 | 417,304 to 417,309 |
+| 1.18.2 to 1.21.11 | 224 to 228, 168 to 171 | 417,047 to 417,060 |
+| 26.1 to 26.3 | 4 lakes in two pools split by a one-block wall: 419 to 423, 328 to 329 (339 fused at one height) | 417,054 to 417,055 |
+
+On 1.18 its longest sea spans 952 x 408 (farthest columns 988 apart; the video: 1,012), and its
+"315 x 315 square" sea holds at most a 73 x 73 all-lava square (y -55) and spans 435 x 508. The
+26.3 lake model finds none of its lakes at the surface spot before 26.1: surface lakes were
+placed differently until then.
+
 **The 1,000 largest found** (one row per world, its best copy):
 [designs/seedfind/cave-lava-top1000.tsv](../designs/seedfind/cave-lava-top1000.tsv), written by
 `seedfind top-list` from every run's `.exact` and `.real` files. `measured` is `server` for an
@@ -106,10 +127,20 @@ The second search (vjeux 2026-12-02): the largest lava lake **on the surface**.
 | seed | lava sources (official 26.3 server) | where |
 |---|---|---|
 | 1000019 | **587** (3 lakes at y 63, 286 blocks open to the sky) | /tp -24238093 63 1206909 |
-| 135 | 543 (3 lakes at y 72) | /tp -28286543 72 1815191 |
-| 1002778 | 541 | /tp 81904 65 20540303 |
-| 132 | 534 (4 lakes at y 64) | /tp -18243086 64 11611132 |
-| 4 | 521 (3 lakes) | /tp -15813013 63 22664240 |
+| 1046685 | 564 (3 lakes, 323 open) | /tp -27206023 64 -7473016 |
+| 1020092 | 561 (4 lakes, 359 open) | /tp -6455707 64 14796546 |
+| 1005346 | 556 (4 lakes, 351 open) | /tp -8061836 64 7677211 |
+| 1037938 | 554 (4 lakes, 314 open) | /tp -28357769 63 23402087 |
+| 1015499 | 527, the most open to the sky: 377 | /tp 6755848 64 24281353 |
+
+**The 1,000 largest found** (one row per world, its best cluster):
+[designs/seedfind/surface-lava-top1000.tsv](../designs/seedfind/surface-lava-top1000.tsv), written by
+`seedfind surface-top-list` from every run's `.sim` and `.real` files; all 1,000 are the official
+server's counts (`--verify` measured 1,360 clusters: 1,006 equal to stage B's estimate, 354 below
+it, none above). Columns: rank, seed, lava_sources, measured, open_to_sky, lakes and heights
+(stage B's), tp, clusters (the world's clusters simulated). The search covered 52,358 worlds
+before vjeux stopped it (2026-12-02: "unlikely that we'll find dramatically better with the
+current setup").
 
 - **One lake.** `lake_lava_surface`: at most one per chunk, rarity 1/200 (the first float of the
   chunk's feature seed: its decoration seed + 1 + 10000 for the LAKES step's second feature),
@@ -157,3 +188,53 @@ worlds (seeds 1000001 + M + 5 i, resumable per world: `.progress` with the clust
 size), every cluster with a potential >= `--min` in the file, stage B on those >= `--sim-min`
 (`.sim`: seed x z potential lava lakes placed tried heights /tp) and stage C on those >=
 `--real-min` (`.real`: seed x z potential sim sources flowing open /tp secs).
+
+## The highest natural block (`peak-scan`)
+
+The third question (vjeux 2026-12-02): the highest naturally generated block of a default world.
+It is **a snow layer at y 276** on the roof of a pillager outpost's watchtower whose base sits on
+a y-255 peak, and seed 1 alone has it in several places (official 26.3 server):
+
+| seed | the snow at y 276 (x, z) | the outpost's chunk |
+|---|---|---|
+| 1 | -14001565, -23867914 (`/tp -14001565 277 -23867914`) | -875098, -1491744 |
+| 1 | -24489915, 14228151 | -1530619, 889260 |
+| 1 | 25358613, 25831782 | 1584914, 1614486 |
+| 1 | -25900411, 5092198 | -1618775, 318262 |
+| 1 | -8064973, 22272613 | -504061, 1392038 |
+
+Why nothing natural is higher (26.3's code and data):
+- **The terrain stops at y 255.** `overworld/final_density` lerps the terrain's density to
+  -0.078125 (air) as y goes from 240 to 256. A block at y 255 needs the shape near 1.17 at the
+  cell's corners at y 248 (the fade halves it there, the interpolation keeps an eighth of it);
+  extreme peaks reach it.
+- **An outpost stands on a peak.** `#has_structure/pillager_outpost` holds `#is_mountain` (jagged,
+  frozen, stony peaks, snowy slopes, meadow, cherry grove) and grove. `JigsawPlacement.addPieces`
+  puts the 16 x 30 x 16 base plate's bottom on the terrain's top block at the centre of its box
+  (`getFirstFreeHeight` of WORLD_SURFACE_WG, ground level delta 1), and the watchtower joins the
+  plate's `entrance` jigsaw at the same height: its dark oak plank roof is its layer 20, 20 blocks
+  above the plate (`seedfind template`). The overgrown copy laid over it (5% of its blocks kept)
+  has nothing above layer 20. On a y-255 peak the roof is at y 275 (the plate's box ends at 284,
+  inside the world).
+- **Snow tops it.** `freeze_top_layer` puts snow on the highest block where it is cold enough:
+  jagged and frozen peaks at y 276 (not stony peaks).
+- Nothing else gets near: the peaks grow only snow and dead bushes (both seen at y 256), the
+  terrain of tree biomes is lower, and the Nether and the End are 256 blocks tall. Amplified
+  worlds use other terrain and are not covered.
+
+How the scan finds them (`peak` module):
+- **Placement** (as the game: `RandomSpreadStructurePlacement`, `LegacyRandomSource`): one start
+  per 32 x 32-chunk cell (separation 8, salt 165745296), the legacy frequency reducer (one in
+  five), the villages' exclusion zone (no village placement within 10 chunks, biomes not looked
+  at), then the rotation (`setLargeFeatureSeed` of the chunk, `Rotation.getRandom`) and the centre
+  of the rotated plate's box. Checked against the server's `/locate` (4 of 4 found where predicted)
+  and a generated outpost (its box's bottom at the predicted terrain top, y 117).
+- **The terrain**: worldgen26's `sloped_cheese` at the centre at y 248 (one point, ~7 us a thread),
+  then the exact noise fill for those above `--min-shape` (0.5). A whole world in 78 s on one
+  174-core box: seed 1 has 1.73 billion outposts, 7,284 of them above 0.5 and 192 on a y-255
+  column; of 8 of those generated, 5 are outposts with snow at y 276 and 3 sit in badlands (not an
+  outpost biome, so no outpost: the scan leaves biomes to the server).
+
+`seedfind peak-scan --seed S [--min-shape 0.5] [--threads 170] --out F` (lines: seed cx cz
+rotation x z shape top), then `seedfind peak-check --seed S --x X --z Z` on the best (the
+official server: the area's highest blocks and its structures).

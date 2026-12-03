@@ -8,7 +8,10 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
 serde_json.workspace = true
+zip.workspace = true
 mctas = { path = "../mctas" }
 terrain = { path = "../terrain" }
 worldgen26 = { path = "../worldgen26" }

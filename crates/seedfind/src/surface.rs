@@ -1400,6 +1400,242 @@ pub fn surface_bodies(dim: &std::path::Path, x0: i32, x1: i32, y0: i32, y1: i32,
     Ok(out)
 }
 
+/// Lava bodies of a saved world's box grouped when they lie within `gap` blocks of one another:
+/// two lakes with a one-block wall between them are two bodies, one lake to the eye. Per group:
+/// its bodies' lava, the lava open to the sky (its column's highest non-air block), the lava
+/// with air right above it (a lake's surface, under leaves or not) and the columns it covers.
+#[derive(Clone, Debug, Default)]
+pub struct LavaGroup {
+    /// Each body's lava sources, largest first.
+    pub parts: Vec<u32>,
+    pub sources: u32,
+    pub flowing: u32,
+    pub exposed: u32,
+    pub air_above: u32,
+    pub columns: u32,
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+    /// Its highest block open to the sky (or its highest block).
+    pub at: [i32; 3],
+}
+
+/// `lava_groups`' result: the groups, largest by sources first, and the group of each lava block.
+pub struct LavaGroups {
+    pub groups: Vec<LavaGroup>,
+    label: Vec<u32>,
+    origin: [i32; 3],
+    n: [usize; 3],
+}
+
+impl LavaGroups {
+    /// The group holding the lava block at (x, y, z).
+    pub fn group_at(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        let p = [x - self.origin[0], y - self.origin[1], z - self.origin[2]];
+        if p.iter().zip(self.n.iter()).any(|(&v, &n)| v < 0 || v as usize >= n) {
+            return None;
+        }
+        let l = self.label[(p[0] as usize * self.n[2] + p[2] as usize) * self.n[1] + p[1] as usize];
+        (l != u32::MAX).then_some(l as usize)
+    }
+}
+
+/// The lava bodies (6-connected) of a saved world's box, y0..=y1, grouped when blocks of two
+/// bodies are at most `gap` blocks apart (Chebyshev distance `gap + 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn lava_groups(dim: &std::path::Path, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, gap: i32) -> anyhow::Result<LavaGroups> {
+    use terrain::region;
+    let (nx, ny, nz) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize, (z1 - z0 + 1) as usize);
+    // 1 flowing, 2 source; +4 open to the sky; +8 air right above
+    let mut cell = vec![0u8; nx * ny * nz];
+    let idx = |x: usize, y: usize, z: usize| (x * nz + z) * ny + y;
+    let coords = |k: usize| (k / (ny * nz), k % ny, (k / ny) % nz);
+    let air = |s: &str| s == "minecraft:air" || s == "minecraft:cave_air" || s == "minecraft:void_air";
+    let mut cache = HashMap::new();
+    for cx in x0.div_euclid(16)..=x1.div_euclid(16) {
+        for cz in z0.div_euclid(16)..=z1.div_euclid(16) {
+            let Some(ch) = region::read_chunk(dim, cx, cz, &mut cache, crate::verify::HEIGHT)? else {
+                anyhow::bail!("chunk {cx} {cz} is not generated in {}", dim.display());
+            };
+            for bx in (cx * 16).max(x0)..=(cx * 16 + 15).min(x1) {
+                for bz in (cz * 16).max(z0)..=(cz * 16 + 15).min(z1) {
+                    let (mut open, mut above_air) = (true, true);
+                    for by in (y0..=319).rev() {
+                        let s = ch.state(bx, by, bz);
+                        if let Some(rest) = s.strip_prefix("minecraft:lava") {
+                            if by <= y1 {
+                                let v = if rest.is_empty() || rest.contains("level=0]") || rest.contains("level=0,") { 2 } else { 1 };
+                                cell[idx((bx - x0) as usize, (by - y0) as usize, (bz - z0) as usize)] = v + if open { 4 } else { 0 } + if above_air { 8 } else { 0 };
+                            }
+                        }
+                        let a = air(s);
+                        if !a {
+                            open = false;
+                        }
+                        above_air = a;
+                    }
+                }
+            }
+        }
+    }
+    // the bodies
+    let mut body = vec![u32::MAX; cell.len()];
+    let mut nbodies = 0u32;
+    let mut stack = Vec::new();
+    for s in 0..cell.len() {
+        if cell[s] == 0 || body[s] != u32::MAX {
+            continue;
+        }
+        body[s] = nbodies;
+        stack.push(s);
+        while let Some(k) = stack.pop() {
+            let (x, y, z) = coords(k);
+            let mut nbrs = [usize::MAX; 6];
+            if x > 0 {
+                nbrs[0] = idx(x - 1, y, z);
+            }
+            if x + 1 < nx {
+                nbrs[1] = idx(x + 1, y, z);
+            }
+            if y > 0 {
+                nbrs[2] = k - 1;
+            }
+            if y + 1 < ny {
+                nbrs[3] = k + 1;
+            }
+            if z > 0 {
+                nbrs[4] = idx(x, y, z - 1);
+            }
+            if z + 1 < nz {
+                nbrs[5] = idx(x, y, z + 1);
+            }
+            for k2 in nbrs {
+                if k2 != usize::MAX && cell[k2] != 0 && body[k2] == u32::MAX {
+                    body[k2] = nbodies;
+                    stack.push(k2);
+                }
+            }
+        }
+        nbodies += 1;
+    }
+    // bodies within the gap joined
+    fn find(p: &mut [u32], mut i: u32) -> u32 {
+        while p[i as usize] != i {
+            p[i as usize] = p[p[i as usize] as usize];
+            i = p[i as usize];
+        }
+        i
+    }
+    let mut parent: Vec<u32> = (0..nbodies).collect();
+    let r = gap.max(0) + 1;
+    for k in 0..cell.len() {
+        if cell[k] == 0 {
+            continue;
+        }
+        let (x, y, z) = coords(k);
+        for dx in -r..=r {
+            let a = x as i32 + dx;
+            if a < 0 || a as usize >= nx {
+                continue;
+            }
+            for dz in -r..=r {
+                let c = z as i32 + dz;
+                if c < 0 || c as usize >= nz {
+                    continue;
+                }
+                for dy in -r..=r {
+                    let b = y as i32 + dy;
+                    if b < 0 || b as usize >= ny {
+                        continue;
+                    }
+                    let k2 = idx(a as usize, b as usize, c as usize);
+                    if cell[k2] != 0 && body[k2] != body[k] {
+                        let (ra, rb) = (find(&mut parent, body[k]), find(&mut parent, body[k2]));
+                        if ra != rb {
+                            parent[ra as usize] = rb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // the groups
+    let mut gid = vec![u32::MAX; nbodies as usize];
+    let mut groups: Vec<LavaGroup> = Vec::new();
+    let mut best_open: Vec<bool> = Vec::new();
+    let mut body_sources = vec![0u32; nbodies as usize];
+    let mut label = vec![u32::MAX; cell.len()];
+    for k in 0..cell.len() {
+        if cell[k] == 0 {
+            continue;
+        }
+        let root = find(&mut parent, body[k]) as usize;
+        if gid[root] == u32::MAX {
+            gid[root] = groups.len() as u32;
+            groups.push(LavaGroup { min: [i32::MAX; 3], max: [i32::MIN; 3], at: [0, i32::MIN, 0], ..Default::default() });
+            best_open.push(false);
+        }
+        let g = gid[root] as usize;
+        label[k] = g as u32;
+        let (x, y, z) = coords(k);
+        let p = [x0 + x as i32, y0 + y as i32, z0 + z as i32];
+        let c = cell[k];
+        let gr = &mut groups[g];
+        if c & 3 == 2 {
+            gr.sources += 1;
+            body_sources[body[k] as usize] += 1;
+        } else {
+            gr.flowing += 1;
+        }
+        let open = c & 4 != 0;
+        gr.exposed += open as u32;
+        gr.air_above += (c & 8 != 0) as u32;
+        if (open && !best_open[g]) || (open == best_open[g] && p[1] > gr.at[1]) {
+            gr.at = p;
+            best_open[g] = open;
+        }
+        for i in 0..3 {
+            gr.min[i] = gr.min[i].min(p[i]);
+            gr.max[i] = gr.max[i].max(p[i]);
+        }
+    }
+    for b in 0..nbodies {
+        let root = find(&mut parent, b) as usize;
+        groups[gid[root] as usize].parts.push(body_sources[b as usize]);
+    }
+    for gr in groups.iter_mut() {
+        gr.parts.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    let mut present: Vec<u32> = Vec::new();
+    for x in 0..nx {
+        for z in 0..nz {
+            present.clear();
+            for y in 0..ny {
+                let l = label[idx(x, y, z)];
+                if l != u32::MAX && !present.contains(&l) {
+                    present.push(l);
+                }
+            }
+            for &l in &present {
+                groups[l as usize].columns += 1;
+            }
+        }
+    }
+    // largest first
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by(|&a, &b| groups[b].sources.cmp(&groups[a].sources));
+    let mut rank = vec![0u32; groups.len()];
+    for (r, &g) in order.iter().enumerate() {
+        rank[g] = r as u32;
+    }
+    for l in label.iter_mut() {
+        if *l != u32::MAX {
+            *l = rank[*l as usize];
+        }
+    }
+    let groups = order.into_iter().map(|g| groups[g].clone()).collect();
+    Ok(LavaGroups { groups, label, origin: [x0, y0, z0], n: [nx, ny, nz] })
+}
+
 /// Stage C: the official server generates the area around (x, z) (+-`half`); the largest lava
 /// body in y `y0..=y1` that is open to the sky.
 #[allow(clippy::too_many_arguments)]

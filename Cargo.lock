@@ -1807,10 +1807,13 @@ name = "seedfind"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
+ "libc",
  "mctas",
  "serde_json",
  "terrain",
  "worldgen26",
+ "zip",
 ]
 
 [[package]]

@@ -139,7 +139,9 @@ fn structure_of(id: &str, start: &Tag) -> Option<Structure> {
 /// Decode one chunk of a dimension folder (`None`: never saved).
 pub fn read_chunk(dim: &Path, cx: i32, cz: i32, cache: &mut HashMap<(i32, i32), Vec<u8>>, world_height: i32) -> Result<Option<Chunk>> {
     let Some(root) = read_region_root(&dim.join("region"), cx, cz, cache)? else { return Ok(None) };
+    // the namespaced status ("minecraft:full"); 1.18 to 1.20 saved it bare ("full")
     let status = root.get("Status").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let status = if status.is_empty() || status.contains(':') { status } else { format!("minecraft:{status}") };
     let light_on = root.get("isLightOn").and_then(|t| t.as_i64()).unwrap_or(0) != 0;
     let mut sections = HashMap::new();
     for sec in root.get("sections").map(|t| t.as_list()).unwrap_or(&[]) {
