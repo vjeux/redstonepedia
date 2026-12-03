@@ -89,23 +89,28 @@ pub struct Opts {
     pub phi_cap: f32,
     /// The coarse pre-test (0: off): a world is skipped unless its first torus, on the
     /// 1,024-block grid from octaves 0 and 1 alone, has a basin of `pre_area` cells below
-    /// `pre_below` (`pretest`). Calibrated on the islands a record could be: the 155 known worlds
-    /// with a 7m+ island (seeds 1 to 5.4B) have 7 or more cells there (the 46 with 7.3m+, 8 or
-    /// more), and 7 stops 64% of random worlds before the 512-block passes (75% with them,
-    /// against their 72%; `mushroom coarse --octaves 2`, which measures the same field in f32).
+    /// `pre_below` (`pretest`). Calibrated on the islands a record could be, which follow the
+    /// record (8.37m since Dec 3 9:40: the 7.5m+ ones, about as far below it as the 7.3m+ ones
+    /// were below 8.07m): the 35 known 7.5m+ worlds have 6 or more cells below -0.5 there, and 6
+    /// stops 77.5% of random worlds (`mushroom coarse --octaves 2`, which measures the same field
+    /// in f32). (The 7m+ calibration it replaces: 7 cells below -0.45, 64%.)
     pub pre_area: u32,
     pub pre_below: f32,
     /// The second torus's coarse pre-test (0: off), right after the first's and before either
     /// torus's 512-block pass (the tori are independent noise: it stops as many of the worlds the
-    /// first lets through). The 155 known 7m+ worlds have a second-torus basin of 8 or more there
-    /// (the 46 with 7.3m+ too), and 8 stops 75% of random worlds (`mushroom coarse --octaves 2
-    /// --torus 2`).
+    /// first lets through). The 35 known 7.5m+ worlds have a second-torus basin of 8 or more
+    /// cells below -0.45 there (the 155 7m+ ones too), and 8 stops 75% of random worlds
+    /// (`mushroom coarse --octaves 2 --torus 2`); its 8 cells below -0.45 are also where the
+    /// coarse two-torus test looks for this torus's level.
     pub pre_area2: u32,
+    /// The second torus's pre-test bound (`pre_below` is the first's).
+    pub pre_below2: f32,
     /// The coarse two-torus test after the pre-tests (`coarse_two_tori`; 0: none): the levels at
     /// which the two tori's fields on the 1,024-block grid from octaves 0 and 1 first hold a
-    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 8 cells the 7.3m+ islands' worst
-    /// sum is -0.955 (4406741433, 7.466m), the 8m+ ones' -1.052 (the 8.07m record -1.066): -0.95
-    /// stops about 69% of the worlds past both pre-tests (`mushroom coarse-phi`).
+    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 8 cells the 35 known 7.5m+
+    /// islands' worst sum is -0.973 (3257057270, 7.511m; the 7.3m+ ones' -0.955), the 8m+ ones'
+    /// -1.037 (the 8.37m record 9460184691): -0.968 stops about 85% of the worlds past both
+    /// pre-tests (`mushroom coarse-phi`).
     pub cphi_area: u32,
     pub cphi_max: f32,
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
@@ -136,11 +141,12 @@ impl Default for Opts {
             phi_area: 23,
             phi_max: -1.065,
             phi_cap: -0.50,
-            pre_area: 7,
-            pre_below: -0.45,
+            pre_area: 6,
+            pre_below: -0.5,
             pre_area2: 8,
+            pre_below2: -0.45,
             cphi_area: 8,
-            cphi_max: -0.95,
+            cphi_max: -0.968,
             flood8: true,
         }
     }
@@ -1943,7 +1949,7 @@ fn coarse_store(sc: &mut Scratch, second: bool) {
 fn coarse_two_tori(o: &Opts, sc: &mut Scratch) -> bool {
     let g = GUARD as f32 / FX;
     coarse_store(sc, true);
-    let cut2 = if o.pre_area2 >= o.cphi_area { o.pre_below + 2.0 * g } else { 0.5 };
+    let cut2 = if o.pre_area2 >= o.cphi_area { o.pre_below2 + 2.0 * g } else { 0.5 };
     // (no level below the bound: pass, as f32 might)
     let Some(l2) = level_at_n::<9>(&sc.cd, cut2, o.cphi_area, f32::NEG_INFINITY, &mut sc.lc) else {
         return true;
@@ -2244,7 +2250,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         }
         if o.pre_area2 > 0 {
             sc.stage = 2;
-            if pretest(sc, true, o.pre_below, o.pre_area2) < o.pre_area2 {
+            if pretest(sc, true, o.pre_below2, o.pre_area2) < o.pre_area2 {
                 return (0, 0);
             }
             sc.stage = 1;
@@ -2778,7 +2784,7 @@ impl Scratch {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
     pub fn pretests(&mut self, seed: i64, o: &Opts) -> bool {
         self.world.seed_lazy(seed);
-        pretest(self, true, o.pre_below, o.pre_area2) >= o.pre_area2 && pretest(self, false, o.pre_below, o.pre_area) >= o.pre_area
+        pretest(self, true, o.pre_below2, o.pre_area2) >= o.pre_area2 && pretest(self, false, o.pre_below, o.pre_area) >= o.pre_area
     }
 
     /// (no pre-tests without AVX-512 VBMI)

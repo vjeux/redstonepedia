@@ -44,6 +44,7 @@ fn main() {
         pre_area: arg(&args, "--pre-area", d.pre_area),
         pre_below: arg(&args, "--pre-below", d.pre_below),
         pre_area2: arg(&args, "--pre-area2", d.pre_area2),
+        pre_below2: arg(&args, "--pre-below2", d.pre_below2),
         cphi_area: arg(&args, "--cphi-area", d.cphi_area),
         cphi_max: arg(&args, "--cphi-max", d.cphi_max),
         flood8: arg(&args, "--flood8", d.flood8 as u8) != 0,
