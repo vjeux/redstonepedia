@@ -1887,6 +1887,19 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
     largest
 }
 
+/// `unisolated` for rows of `words` words (at most 16) in arrays of 16.
+fn unisolated_n(p: &[u64; 16], r: &[u64; 16], q: &[u64; 16], words: usize) -> [u64; 16] {
+    let mut out = [0u64; 16];
+    let v: [u64; 16] = std::array::from_fn(|i| p[i] | q[i]);
+    for i in 0..words {
+        let (lo, hi) = ((i + words - 1) % words, (i + 1) % words);
+        // a row's cells one either way (cell c - 1 to bit c, c + 1 to bit c)
+        let side = |x: &[u64; 16]| (x[i] << 1) | (x[lo] >> 63) | (x[i] >> 1) | (x[hi] << 63);
+        out[i] = r[i] & (v[i] | side(&v) | side(r));
+    }
+    out
+}
+
 /// The cells of a 512-cell row (8 words, wrapping) with a set 8-neighbor in it or in the rows
 /// `p` above and `q` below: the others are components of one cell, part of no larger one.
 fn unisolated(p: &[u64; 8], r: &[u64; 8], q: &[u64; 8]) -> [u64; 8] {
@@ -2483,13 +2496,22 @@ fn level_at_n<const LN: u32>(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mu
     rparent.clear();
     let tq = qbound(cut);
     rarea.clear();
-    for z in 0..n {
-        row_start.push(runs.len() as u32);
-        let row = &d[z << LN..(z + 1) << LN];
+    // each row's below-cut bits with its cells that have no below-cut 8-neighbor dropped
+    // (`unisolated`: regions of one cell, which reach no area of 2 or more; on the coarse fields
+    // most runs are such cells)
+    let row_bits = |z: usize| -> [u64; 16] {
         let mut bits = [0u64; 16];
-        for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
+        for (w, chunk) in d[z << LN..(z + 1) << LN].as_chunks::<64>().0.iter().enumerate() {
             bits[w] = below_bits16(chunk, tq);
         }
+        bits
+    };
+    let (mut above, mut here) = (row_bits(n - 1), row_bits(0));
+    for z in 0..n {
+        row_start.push(runs.len() as u32);
+        let next = row_bits((z + 1) & (n - 1));
+        let bits = if area >= 2 { unisolated_n(&above, &here, &next, words) } else { here };
+        (above, here) = (here, next);
         let p0 = if z > 0 { row_start[z - 1] as usize } else { 0 };
         let (mut c, mut j) = (0usize, p0);
         'runs: while c < n {

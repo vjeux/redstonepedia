@@ -340,6 +340,11 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   against 0.73-0.82, an idle core 0.327 ms against 0.342; every 7.3m+ world the same, one more of
   the 251 7m+ ones lost. The ~25M worlds a box the 7.5m+ bounds scanned (09:47-09:53) were
   scanned again.
+- **`level_at` drops isolated cells first** (`unisolated_n`): on the coarse fields most runs
+  below the cut are single cells with no below-cut 8-neighbor, which reach no region of 2+
+  cells. The coarse two-torus test 0.025 ms a world against 0.030 (the fine one 0.016 against
+  0.017; 17,854 runs a fine torus against 25,744): 3% in all, the same levels (`mushroom levels`:
+  0 of 502 tori differ from the full merge tree).
 - **Tried and dropped (Dec 3 9:00-9:30):** the isolated-cell drop in the 512-block passes (their
   labeling 18% cheaper, but filtering rows of 16 words costs as much) and in `level_at` (25,744
   runs a torus down to 17,915, the labeling 7% cheaper: the runs left are the ones doing the
@@ -462,9 +467,10 @@ of 300 sampled cells (`seedfind mushroom-check`):
 | 3063967993 | 7,747,552 | 484,222 | /tp -5078718 ~ -7568850 |
 | 2689126295 | 7,684,176 | 480,261 | /tp -25614306 ~ 21300542 |
 
-5 islands of 8m+, 38 of 7.5m+, 251 of 7m+ and 1,000+ of 6.5m+ (seeds 1 to 10.2B). 80 islands have been checked on
+5 islands of 8m+, 38 of 7.5m+, 251 of 7m+ and 1,000+ of 6.5m+ (seeds 1 to 10.2B). 83 islands
+have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
-designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 32 of the 38 7.5m+ ones: every one
+designs/seedfind/mushroom-top1000.tsv --min 7000000`) and 35 of the 38 7.5m+ ones: every one
 agrees in every sampled cell.
 
 ## Running a search
