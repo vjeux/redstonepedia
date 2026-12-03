@@ -73,9 +73,10 @@ pub struct Opts {
     pub region_min: u32,
     /// The two-torus test (0: off): a world is skipped unless the levels at which each torus's
     /// largest low region first reaches `phi_area` 512-block cells sum to at most `phi_max`, each
-    /// at most `phi_cap` (`level_at`). Of the 301 worlds the scan finds a 6m+ island in (every
-    /// finished range), it keeps 300 (all 43 with 6.5m+, all four 7m+), and passes 4.8% of random
-    /// worlds against 12.7% for the basin areas alone.
+    /// at most `phi_cap` (`level_at`). Calibrated on the islands a record could be: the worlds of
+    /// every finished range whose 6.5m+ island the scan finds reach -1.035 at most (6.8m+: -1.076;
+    /// 6m+: -0.997), so -1.03 keeps all of them and all four 7m+, and passes 1.6% of random
+    /// worlds against 4.4% at -1.0 and 12.7% for the basin areas alone (`mushroom lcurve`).
     pub phi_area: u32,
     pub phi_max: f32,
     pub phi_cap: f32,
@@ -102,7 +103,7 @@ impl Default for Opts {
             prescore: 4000,
             region_min: 10,
             phi_area: 23,
-            phi_max: -1.0,
+            phi_max: -1.03,
             phi_cap: -0.45,
         }
     }
@@ -608,6 +609,57 @@ pub fn tick() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+/// The stored tori are fixed point, Q steps a unit (`q`, `dq`): half the bytes of f32 for a
+/// precision of 1.2e-4, far below every bound the scan compares with.
+const Q: f32 = 8192.0;
+
+fn q(x: f32) -> i16 {
+    (x * Q).round() as i16
+}
+
+fn dq(x: i16) -> f32 {
+    x as f32 * (1.0 / Q)
+}
+
+/// The fixed-point bound for `below_bits16`: q(v) < qbound(b) exactly when dq(q(v)) < b.
+fn qbound(b: f32) -> i16 {
+    (b * Q).ceil() as i16
+}
+
+/// A row of the torus into its fixed-point store.
+fn quantize(row: &[f32], out: &mut [i16]) {
+    assert!(row.len() == out.len() && row.len().is_multiple_of(16));
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    // SAFETY: AVX-512F is enabled; 16 values a step within the equal lengths above
+    unsafe {
+        use std::arch::x86_64::*;
+        let s = _mm512_set1_ps(Q);
+        for i in (0..row.len()).step_by(16) {
+            let v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(row.as_ptr().add(i)), s));
+            _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut _, _mm512_cvtsepi32_epi16(v));
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    for (o, &x) in out.iter_mut().zip(row) {
+        *o = q(x);
+    }
+}
+
+/// The cells of 64 fixed-point values below `t` as bits.
+fn below_bits16(chunk: &[i16; 64], t: i16) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    // SAFETY: AVX-512BW is enabled; the two loads read chunk[0..64]
+    unsafe {
+        use std::arch::x86_64::*;
+        let (tv, p) = (_mm512_set1_epi16(t), chunk.as_ptr());
+        let a = _mm512_cmplt_epi16_mask(_mm512_loadu_si512(p as *const _), tv) as u64;
+        let b = _mm512_cmplt_epi16_mask(_mm512_loadu_si512(p.add(32) as *const _), tv) as u64;
+        a | (b << 32)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512bw")))]
+    chunk.iter().enumerate().fold(0u64, |m, (i, &x)| m | (((x < t) as u64) << i))
+}
+
 fn below_bits(chunk: &[f32], below: f32) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     // SAFETY: AVX-512F is enabled; the four loads read chunk[0..64].
@@ -698,8 +750,8 @@ pub struct Scratch {
     abef: Vec<f32>,
     strip: Vec<f32>,
     tiles: [Vec<f32>; 3],
-    d1: Vec<f32>,
-    d2: Vec<f32>,
+    d1: Vec<i16>,
+    d2: Vec<i16>,
     runs: [Vec<Run>; 3],
     runs2: [Vec<Run>; 3],
     o1b: Vec<f32>,
@@ -784,7 +836,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
     // a strip is one of octave 0's lattice rows (2,048 blocks); every dec-th sample is decimated
     let (band, dec) = ((2048 >> LS) as usize, (DS >> LS) as usize);
     strip.resize(band * n, 0.0);
-    d.resize(DN * DN, 0.0);
+    d.resize(DN * DN, 0);
     parent.clear();
     lmin.clear();
     out.clear();
@@ -837,7 +889,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                         let z = (za + h * 512 + r) & (n - 1);
                         let row = &strip[(4 * h + r) * n..][..n];
                         let t3 = tick();
-                        d[z << LDN..][..DN].copy_from_slice(row);
+                        quantize(row, &mut d[z << LDN..][..DN]);
                         let t4 = tick();
                         prof[3] += t4 - t3;
                         ccl_row(row, z, below, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
@@ -880,7 +932,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                 let t4 = tick();
                 if z % dec == 0 {
                     for (c, v) in d[(z / dec) << LDN..][..DN].iter_mut().enumerate() {
-                        *v = row[c * dec];
+                        *v = q(row[c * dec]);
                     }
                 }
                 let t5 = tick();
@@ -928,13 +980,13 @@ fn cell2(x: i64, z: i64) -> usize {
 }
 
 /// The decimated field nearest block (x, z).
-fn at(d1: &[f32], d2: &[f32], x: i64, z: i64) -> f32 {
-    d1[cell1(x, z)] + d2[cell2(x, z)]
+fn at(d1: &[i16], d2: &[i16], x: i64, z: i64) -> f32 {
+    dq(d1[cell1(x, z)]) + dq(d2[cell2(x, z)])
 }
 
 /// The 2^L-block grid cells (L = 9: the decimation's; 10: every other one) of a window below the
 /// mushroom bound, and its deepest one.
-fn window<const L: u32>(d1: &[f32], d2: &[f32], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (f32, i64, i64)) {
+fn window<const L: u32>(d1: &[i16], d2: &[i16], cx: i64, cz: i64, wx: i64, wz: i64) -> (u32, (f32, i64, i64)) {
     let (mut n, mut best) = (0u32, (f32::MAX, 0i64, 0i64));
     let mut gz = ((cz - wz) >> L) << L;
     while gz <= cz + wz {
@@ -1073,7 +1125,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
     let t8 = tick();
     b2s.clear();
-    b2s.extend(b2.iter().map(|b| (b.m, d2[(((b.z + DS / 2) >> LDS) as usize & (DN - 1)) << LDN | (((b.x + DS / 2) >> LDS) as usize & (DN - 1))], b.x as f64, b.z as f64)));
+    b2s.extend(b2.iter().map(|b| (b.m, dq(d2[(((b.z + DS / 2) >> LDS) as usize & (DN - 1)) << LDN | (((b.x + DS / 2) >> LDS) as usize & (DN - 1))]), b.x as f64, b.z as f64)));
     keys.clear();
     pre.clear();
     let (mut pairs, mut rx, mut rz) = (0u64, [(0i64, 0f64); 8], [(0i64, 0f64); 8]);
@@ -1084,7 +1136,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             break;
         }
         pairs += cnt as u64;
-        let (kux, kuz, d1a) = (K * a.x as f64, K * a.z as f64, d1[cell1(a.x, a.z)]);
+        let (kux, kuz, d1a) = (K * a.x as f64, K * a.z as f64, dq(d1[cell1(a.x, a.z)]));
         for &(_, d2b, vx, vz) in &b2s[..cnt] {
             let nx = tab.realize(a.x, offset(vx, kux), &mut rx);
             if nx == 0 {
@@ -1095,7 +1147,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
                 for &(x, ex) in &rx[..nx] {
                     // probes: the first basin's place, the second's, their midpoint
                     let (cx, cz) = (x + (ex * HALF_INV_K) as i64, z + (ez * HALF_INV_K) as i64);
-                    let mut c0 = (d1a + d2[cell2(x, z)]).min(d1[cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64)] + d2b);
+                    let mut c0 = (d1a + dq(d2[cell2(x, z)])).min(dq(d1[cell1(x + (ex * INV_K) as i64, z + (ez * INV_K) as i64)]) + d2b);
                     if c0 >= o.center_below {
                         c0 = at(d1, d2, cx, cz);
                     }
@@ -1212,7 +1264,7 @@ pub struct LCurve {
 /// (the torus pass's own method, reading the torus in order); only the cells of regions of at
 /// least `area` cells are then joined, those below `floor` in any order, the others in value
 /// order, stopping at the first region of `area` cells.
-pub fn level_at(d: &[f32], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> Option<f32> {
+pub fn level_at(d: &[i16], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> Option<f32> {
     const WORDS: usize = DN / 64;
     if area == 0 {
         return None;
@@ -1222,12 +1274,13 @@ pub fn level_at(d: &[f32], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
     runs.clear();
     row_start.clear();
     rparent.clear();
+    let tq = qbound(cut);
     for z in 0..DN {
         row_start.push(runs.len() as u32);
         let row = &d[z << LDN..(z + 1) << LDN];
         let mut bits = [0u64; WORDS];
         for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
-            bits[w] = below_bits(chunk, cut);
+            bits[w] = below_bits16(chunk, tq);
         }
         let mut c = 0usize;
         'runs: while c < DN {
@@ -1279,7 +1332,7 @@ pub fn level_at(d: &[f32], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
             if rarea[find(rparent, r.l) as usize] >= area {
                 for x in r.s as usize..r.e as usize {
                     let i = (z << LDN) | x;
-                    cells.push((d[i], i as u32));
+                    cells.push((dq(d[i]), i as u32));
                 }
             }
         }
@@ -1389,10 +1442,10 @@ pub fn level_at(d: &[f32], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> 
 /// `sizes`: the sublevel sets' merge tree over the cells below `top`, read in value order (an
 /// area not reached below `top` reads `top`).
 #[allow(clippy::too_many_arguments)]
-pub fn lcurve(d: &[f32], top: f32, areas: &[u32], out: &mut [f32], levels: &[f32], sizes: &mut [u32], lc: &mut LCurve) {
+pub fn lcurve(d: &[i16], top: f32, areas: &[u32], out: &mut [f32], levels: &[f32], sizes: &mut [u32], lc: &mut LCurve) {
     let LCurve { cells, parent, size, active, .. } = lc;
     cells.clear();
-    cells.extend(d.iter().enumerate().filter(|&(_, &v)| v < top).map(|(i, &v)| (v, i as u32)));
+    cells.extend(d.iter().enumerate().map(|(i, &v)| (dq(v), i as u32)).filter(|&(v, _)| v < top));
     cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     parent.resize(DN * DN, 0);
     size.resize(DN * DN, 0);
@@ -1442,7 +1495,7 @@ pub fn lcurve(d: &[f32], top: f32, areas: &[u32], out: &mut [f32], levels: &[f32
 impl Scratch {
     /// The last world's two tori on the 512-block grid (after a coarse `scan`; after a fine one,
     /// their 512-block decimations).
-    pub fn tori(&self) -> (&[f32], &[f32]) {
+    pub fn tori(&self) -> (&[i16], &[i16]) {
         (&self.d1, &self.d2)
     }
 
@@ -1508,8 +1561,9 @@ mod tests {
             for second in [false, true] {
                 let (a, b) = (torus::<9>(&mut fast, second, -0.6), torus::<9>(&mut slow, second, -0.6));
                 let (df, ds) = if second { (&fast.d2, &slow.d2) } else { (&fast.d1, &slow.d1) };
-                let worst = df.iter().zip(ds).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-                assert!(worst < 1e-5, "seed {seed}, torus {}: values differ by {worst}", second as u8 + 1);
+                // the stores differ by at most a step where a value sits on a rounding boundary
+                let worst = df.iter().zip(ds).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
+                assert!(worst <= 1, "seed {seed}, torus {}: stored values differ by {worst} steps", second as u8 + 1);
                 assert_eq!(a, b, "seed {seed}, torus {}: the largest basin", second as u8 + 1);
             }
         }

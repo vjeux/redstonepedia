@@ -155,9 +155,17 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   below -0.45 are labeled from runs of below-bound bits (the basin pass's method), only the cells
   of regions of 23 cells or more are joined, those below -0.6 in any order when no -0.6 basin
   has 23 cells (the basin pass says so) and the rest bucket by bucket in value order, stopping at
-  23 cells: ~1.4 ms a torus, only for the 12.7% of worlds past the basin areas. It passes 4.8%
-  of random worlds; of the 301 worlds of every finished range whose 6m+ island the scan finds, it
-  keeps 300 (all 43 with 6.5m+, all four 7m+): 0.0104 s a world against 0.0126.
+  23 cells: ~1.4 ms a torus, only for the 12.7% of worlds past the basin areas. At -1.0 it
+  passes 4.8% of random worlds; of the 301 worlds of every finished range whose 6m+ island the
+  scan finds, it keeps 300 (all 43 with 6.5m+, all four 7m+): 0.0104 s a world against 0.0126.
+- **The cut set by the islands a record could be** (`phi_max` = -1.03): calibrated on 6m+
+  islands the test reached -0.997 at most, on 6.5m+ ones -1.035, on 6.8m+ ones -1.076 (`mushroom
+  lcurve --min-island`). At -1.03 every 6.5m+ world the scan finds is kept (and all four 7m+)
+  while 1.6% of random worlds get to their pairs against 4.4%.
+- **The stored tori in fixed point** (i16, 8,192 steps a unit, 1.2e-4 apart): with every core
+  busy the 4 MB f32 store of every torus slowed 12 times (memory bandwidth: 5 MB a world, most
+  never read), and halving it sped up the parts reading memory too. 70,400 random worlds on 176
+  threads: 3.22 s against 4.62 (and 5.01 at -1.0).
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world on
   an idle core): the octave 1-3 tiles 3.6, the strips (octave 0 and the tiles' sum) 2.8, the
   torus store 0.2, runs 0.6, basins 0.4, the two-torus test 0.3, pairs 1.2, window counts 0.7,
