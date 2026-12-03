@@ -409,11 +409,52 @@ struct Cls {
     h4: Vec<u32>,
     ab: Vec<f32>,
     ab_iz: [i32; 2],
+    /// the fixed-point copies (`FX` steps a unit; the passes for the areas alone, `band0w`):
+    /// tables of 32 (`vpermw` reads 5 bits: the 16 gradients twice), the coefficients in Q15,
+    /// the hashes as u16, the lattice rows' A0, B0 (as `ab`) and the period row
+    tabw: Vec<[i16; 32]>,
+    ktw: Vec<[i16; 32]>,
+    gtw: Vec<[i16; 32]>,
+    coefw: [[i16; 4]; 4],
+    hw: Vec<u16>,
+    h4w: Vec<u16>,
+    abw: Vec<i16>,
+    abw_iz: [i32; 2],
+    bufw: Vec<i16>,
 }
 
 impl Default for Cls {
     fn default() -> Self {
-        Cls { m: 1, cells: 256, zm: 1.0, zo: 0.0, p: vec![0; 256], q: vec![0; 4 * 320], carry: [0; 4], tab: Vec::new(), iz: i32::MIN, h: vec![0; 8 * 320], hz: 0, buf: Vec::new(), ktab: Vec::new(), gtab: Vec::new(), coef: [[0.0; 4]; 4], cbuf: vec![0.0; 16 * 256], h4: vec![0; 4 * 320], ab: vec![0.0; 2 * 2048], ab_iz: [i32::MIN; 2] }
+        Cls {
+            m: 1,
+            cells: 256,
+            zm: 1.0,
+            zo: 0.0,
+            p: vec![0; 256],
+            q: vec![0; 4 * 320],
+            carry: [0; 4],
+            tab: Vec::new(),
+            iz: i32::MIN,
+            h: vec![0; 8 * 320],
+            hz: 0,
+            buf: Vec::new(),
+            ktab: Vec::new(),
+            gtab: Vec::new(),
+            coef: [[0.0; 4]; 4],
+            cbuf: vec![0.0; 16 * 256],
+            h4: vec![0; 4 * 320],
+            ab: vec![0.0; 2 * 2048],
+            ab_iz: [i32::MIN; 2],
+            tabw: Vec::new(),
+            ktw: Vec::new(),
+            gtw: Vec::new(),
+            coefw: [[0; 4]; 4],
+            hw: vec![0; 8 * 320],
+            h4w: vec![0; 4 * 320],
+            abw: vec![0; 2 * 2048],
+            abw_iz: [i32::MIN; 2],
+            bufw: Vec::new(),
+        }
     }
 }
 
@@ -476,31 +517,50 @@ impl Cls {
                 self.coef[k] = [1.0 - sz, (1.0 - sz) * fz, sz, sz * fz - sz];
             }
         }
+        // the fixed-point copies: each entry rounded (twice over: `vpermw` reads 5 bits), the
+        // coefficients in Q15 (1 just below it)
+        let fix = |t: &[f32; 16]| -> [i16; 32] { std::array::from_fn(|i| (t[i & 15] * FX).round() as i16) };
+        self.tabw.clear();
+        self.tabw.extend(self.tab.iter().map(fix));
+        self.ktw.clear();
+        self.ktw.extend(self.ktab.iter().map(fix));
+        self.gtw.clear();
+        self.gtw.extend(self.gtab.iter().map(fix));
+        self.coefw = self.coef.map(|c| c.map(|x| (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
+        self.bufw.resize(m * self.cells, 0);
+        self.abw_iz = [i32::MIN; 2];
         self.buf.resize(m * self.cells, 0.0);
         self.iz = i32::MIN;
         self.ab_iz = [i32::MIN; 2];
     }
 
-    /// The corner hashes of lattice row `iz` (0..256) for every cell a period row reads.
+    /// The corner hashes of lattice row `iz` (0..256) for every cell a period row reads (`WD`:
+    /// as u16, into `hw`).
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-    fn hash_row(&mut self, iz: i32) {
+    fn hash_row<const WD: bool>(&mut self, iz: i32) {
         // the row right after the previous one: its dz = 0 corners are that row's dz = 1
         let next = self.iz >= 0 && ((self.iz + 1) & 255) == iz;
         if next {
             self.hz ^= 4;
         }
-        // SAFETY: every load and store is within its Vec (q, h: 320 per corner; p: 256)
+        // SAFETY: every load and store is within its Vec (q, h, hw: 320 per corner; p: 256)
         unsafe {
             let p = [0, 1, 2, 3].map(|k| _mm512_loadu_si512(self.p.as_ptr().add(64 * k) as *const _));
             for c in 0..4 {
                 for dz in next as i32..2 {
                     let add = _mm512_set1_epi8((iz + dz) as u8 as i8);
-                    let h = self.h.as_mut_ptr().add(((c + 4 * dz as usize) ^ self.hz) * 320);
+                    let slot = ((c + 4 * dz as usize) ^ self.hz) * 320;
                     for b in 0..self.cells.div_ceil(64) + 1 {
                         let idx = _mm512_add_epi8(_mm512_loadu_si512(self.q.as_ptr().add(c * 320 + 64 * b) as *const _), add);
                         let (lo, hi) = (_mm512_permutex2var_epi8(p[0], idx, p[1]), _mm512_permutex2var_epi8(p[2], idx, p[3]));
                         let v = _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
-                        let o = h.add(64 * b);
+                        if WD {
+                            let o = self.hw.as_mut_ptr().add(slot + 64 * b);
+                            _mm512_storeu_si512(o as *mut _, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(v)));
+                            _mm512_storeu_si512(o.add(32) as *mut _, _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(v)));
+                            continue;
+                        }
+                        let o = self.h.as_mut_ptr().add(slot + 64 * b);
                         _mm512_storeu_si512(o as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<0>(v)));
                         _mm512_storeu_si512(o.add(16) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(v)));
                         _mm512_storeu_si512(o.add(32) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<2>(v)));
@@ -530,7 +590,7 @@ impl Cls {
         let v = z as f64 * self.zm + self.zo;
         let iz = (v.floor() as i64 & 255) as i32;
         if iz != self.iz {
-            self.hash_row(iz);
+            self.hash_row::<false>(iz);
         }
         debug_assert_eq!(self.m, 1);
         // SAFETY: tab holds 8 tables; buf cells floats, written 16 at a time
@@ -547,24 +607,177 @@ impl Cls {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 impl Cls {
     /// The hashes of lattice row `iz`'s dz = 0 corners for every cell a period row reads, into
-    /// `h4` (stride 320).
-    fn hash4(&mut self, iz: i32) {
-        // SAFETY: every load and store is within its Vec (q, h4: 320 per corner; p: 256)
+    /// `h4` (stride 320; `WD`: as u16, into `h4w`).
+    fn hash4<const WD: bool>(&mut self, iz: i32) {
+        // SAFETY: every load and store is within its Vec (q, h4, h4w: 320 per corner; p: 256)
         unsafe {
             let p = [0, 1, 2, 3].map(|k| _mm512_loadu_si512(self.p.as_ptr().add(64 * k) as *const _));
             let add = _mm512_set1_epi8(iz as u8 as i8);
             for c in 0..4 {
-                let h = self.h4.as_mut_ptr().add(c * 320);
                 for b in 0..self.cells.div_ceil(64) + 1 {
                     let idx = _mm512_add_epi8(_mm512_loadu_si512(self.q.as_ptr().add(c * 320 + 64 * b) as *const _), add);
                     let (lo, hi) = (_mm512_permutex2var_epi8(p[0], idx, p[1]), _mm512_permutex2var_epi8(p[2], idx, p[3]));
                     let v = _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
-                    let o = h.add(64 * b);
+                    if WD {
+                        let o = self.h4w.as_mut_ptr().add(c * 320 + 64 * b);
+                        _mm512_storeu_si512(o as *mut _, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(v)));
+                        _mm512_storeu_si512(o.add(32) as *mut _, _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(v)));
+                        continue;
+                    }
+                    let o = self.h4.as_mut_ptr().add(c * 320 + 64 * b);
                     _mm512_storeu_si512(o as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<0>(v)));
                     _mm512_storeu_si512(o.add(16) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(v)));
                     _mm512_storeu_si512(o.add(32) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<2>(v)));
                     _mm512_storeu_si512(o.add(48) as *mut _, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<3>(v)));
                 }
+            }
+        }
+    }
+
+    /// `ab16` in fixed point (`h4w`, the tables `ktw`, `gtw`) at the 32 cells from `t`.
+    #[inline(always)]
+    fn ab32(&self, kt: &[__m512i; 4], gt: &[__m512i; 4], kx: usize, t: usize) -> (__m512i, __m512i) {
+        // SAFETY: t + carry + 32 <= 260 <= 320 per corner
+        unsafe {
+            let h = self.h4w.as_ptr().add(t + self.carry[kx]);
+            let hv: [__m512i; 4] = std::array::from_fn(|c| _mm512_loadu_si512(h.add(c * 320) as *const _));
+            let sum = |tab: &[__m512i; 4]| {
+                let p = |c: usize| _mm512_permutexvar_epi16(hv[c], tab[c]);
+                _mm512_add_epi16(_mm512_add_epi16(p(0), p(1)), _mm512_add_epi16(p(2), p(3)))
+            };
+            (sum(kt), sum(gt))
+        }
+    }
+
+    /// The fixed-point tables of x class `kx` (`ktw`, `gtw`).
+    #[inline(always)]
+    fn tabsw(&self, kx: usize) -> ([__m512i; 4], [__m512i; 4]) {
+        // SAFETY: ktw, gtw hold 4 tables of 32 a class
+        unsafe { (std::array::from_fn(|c| _mm512_loadu_si512(self.ktw[kx * 4 + c].as_ptr() as *const _)), std::array::from_fn(|c| _mm512_loadu_si512(self.gtw[kx * 4 + c].as_ptr() as *const _))) }
+    }
+
+    /// `band0::<true>` in fixed point (`FX` steps a unit): the band's 4 rows plus `rest` (the 4
+    /// rows' other octaves by x class, `restcw`) as below-`below` bits (`below` in steps, the
+    /// guard added: `GUARD`), from the lattice rows' sums `abw` (as `ab`).
+    fn band0w(&mut self, iz: i32, zs: [usize; 4], half: usize, rest: &[i16], below: i16, bits: &mut [[u64; 16]; 4]) {
+        assert!(rest.len() == 4 * 512);
+        let base = half * 2048;
+        if self.abw_iz[half] != iz {
+            // A0, B0 of this lattice row (the half's first band)
+            self.hash4::<true>(iz);
+            for kx in 0..4 {
+                let (kt, gt) = self.tabsw(kx);
+                for t in (0..256).step_by(32) {
+                    let (a, b) = self.ab32(&kt, &gt, kx, t);
+                    // SAFETY: abw holds 2 halves of 4 classes of (A, B) by 256 cells
+                    unsafe {
+                        _mm512_storeu_si512(self.abw.as_mut_ptr().add(base + kx * 512 + t) as *mut _, a);
+                        _mm512_storeu_si512(self.abw.as_mut_ptr().add(base + kx * 512 + 256 + t) as *mut _, b);
+                    }
+                }
+            }
+        }
+        let next = (iz + 1) & 255;
+        self.hash4::<true>(next);
+        *bits = [[0; 16]; 4];
+        // SAFETY: abw as above; rest holds 4 rows of 4 classes by 128 cells (period 128)
+        unsafe {
+            let lim = _mm512_set1_epi16(below);
+            for kx in 0..4 {
+                let (kt, gt) = self.tabsw(kx);
+                let co = zs.map(|z| self.coefw[z % 4].map(|x| _mm512_set1_epi16(x)));
+                let dep = 0x1111_1111_1111_1111u64 << kx;
+                for t in (0..256).step_by(32) {
+                    let (pa, pb) = (self.abw.as_mut_ptr().add(base + kx * 512 + t), self.abw.as_mut_ptr().add(base + kx * 512 + 256 + t));
+                    let (a0, b0) = (_mm512_loadu_si512(pa as *const _), _mm512_loadu_si512(pb as *const _));
+                    let (a1, b1) = self.ab32(&kt, &gt, kx, t);
+                    for (r, c) in co.iter().enumerate() {
+                        let v = _mm512_add_epi16(_mm512_add_epi16(_mm512_mulhrs_epi16(c[0], a0), _mm512_mulhrs_epi16(c[1], b0)), _mm512_add_epi16(_mm512_mulhrs_epi16(c[2], a1), _mm512_mulhrs_epi16(c[3], b1)));
+                        let s = _mm512_add_epi16(v, _mm512_loadu_si512(rest.as_ptr().add(r * 512 + kx * 128 + (t & 127)) as *const _));
+                        let m = _mm512_cmplt_epi16_mask(s, lim) as u64;
+                        bits[r][t / 16] |= _pdep_u64(m & 0xFFFF, dep);
+                        bits[r][t / 16 + 1] |= _pdep_u64(m >> 16, dep);
+                    }
+                    _mm512_storeu_si512(pa as *mut _, a1);
+                    _mm512_storeu_si512(pb as *mut _, b1);
+                }
+            }
+        }
+        self.abw_iz[half] = next;
+    }
+
+    /// `row_ab::<true>` in fixed point: octave 1's period row of grid row `z` by octave 0's x
+    /// classes into `bufw`.
+    fn row_abw(&mut self, z: usize) {
+        let iz = ((z as f64 * self.zm + self.zo).floor() as i64 & 255) as i32;
+        let next = (iz + 1) & 255;
+        let fill = |s: &mut Self, slot: usize, row: i32| {
+            s.hash4::<true>(row);
+            for kx in 0..2 {
+                let (kt, gt) = s.tabsw(kx);
+                for t in (0..256).step_by(32) {
+                    let (a, b) = s.ab32(&kt, &gt, kx, t);
+                    // SAFETY: abw holds 2 slots of 4 classes of (A, B) by 256 cells
+                    unsafe {
+                        _mm512_storeu_si512(s.abw.as_mut_ptr().add(slot * 2048 + kx * 512 + t) as *mut _, a);
+                        _mm512_storeu_si512(s.abw.as_mut_ptr().add(slot * 2048 + kx * 512 + 256 + t) as *mut _, b);
+                    }
+                }
+            }
+            s.abw_iz[slot] = row;
+        };
+        let cur = if self.abw_iz[0] == iz {
+            0
+        } else if self.abw_iz[1] == iz {
+            1
+        } else {
+            fill(self, 0, iz);
+            0
+        };
+        if self.abw_iz[1 - cur] != next {
+            fill(self, 1 - cur, next);
+        }
+        let c = self.coefw[z % 2].map(|x| {
+            // SAFETY: no preconditions
+            unsafe { _mm512_set1_epi16(x) }
+        });
+        // SAFETY: abw as above; bufw holds 4 classes of 128 cells
+        unsafe {
+            let (p0, p1) = (self.abw.as_ptr().add(cur * 2048), self.abw.as_ptr().add((1 - cur) * 2048));
+            let ld = |p: *const i16| _mm512_loadu_si512(p as *const _);
+            let class = |kx: usize, t: usize| {
+                let (a0, b0, a1, b1) = (ld(p0.add(kx * 512 + t)), ld(p0.add(kx * 512 + 256 + t)), ld(p1.add(kx * 512 + t)), ld(p1.add(kx * 512 + 256 + t)));
+                _mm512_add_epi16(_mm512_add_epi16(_mm512_mulhrs_epi16(c[0], a0), _mm512_mulhrs_epi16(c[1], b0)), _mm512_add_epi16(_mm512_mulhrs_epi16(c[2], a1), _mm512_mulhrs_epi16(c[3], b1)))
+            };
+            let (ev, od) = (_mm512_loadu_si512(EVEN16.as_ptr() as *const _), _mm512_loadu_si512(ODD16.as_ptr() as *const _));
+            let out = self.bufw.as_mut_ptr();
+            for kx in 0..2 {
+                for t in (0..256).step_by(64) {
+                    let (a, b) = (class(kx, t), class(kx, t + 32));
+                    _mm512_storeu_si512(out.add(kx * 128 + t / 2) as *mut _, _mm512_permutex2var_epi16(a, ev, b));
+                    _mm512_storeu_si512(out.add((kx + 2) * 128 + t / 2) as *mut _, _mm512_permutex2var_epi16(a, od, b));
+                }
+            }
+        }
+    }
+
+    /// `row` in fixed point (`hw`, `tabw`): octave 2 or 3's period row of grid row `z` into
+    /// `bufw`.
+    fn roww(&mut self, z: usize) {
+        let v = z as f64 * self.zm + self.zo;
+        let iz = (v.floor() as i64 & 255) as i32;
+        if iz != self.iz {
+            self.hash_row::<true>(iz);
+        }
+        // SAFETY: tabw holds 8 tables of 32; hw 8 corners of 320; bufw cells, written 32 at a time
+        unsafe {
+            let tab: [__m512i; 8] = std::array::from_fn(|c| _mm512_loadu_si512(self.tabw[c].as_ptr() as *const _));
+            let h = self.hw.as_ptr().add(self.carry[0]);
+            let out = self.bufw.as_mut_ptr();
+            for t in (0..self.cells).step_by(32) {
+                let term = |c: usize| _mm512_permutexvar_epi16(_mm512_loadu_si512(h.add((c ^ self.hz) * 320 + t) as *const _), tab[c]);
+                let v = _mm512_add_epi16(_mm512_add_epi16(_mm512_add_epi16(term(0), term(1)), _mm512_add_epi16(term(2), term(3))), _mm512_add_epi16(_mm512_add_epi16(term(4), term(5)), _mm512_add_epi16(term(6), term(7))));
+                _mm512_storeu_si512(out.add(t) as *mut _, v);
             }
         }
     }
@@ -604,7 +817,7 @@ impl Cls {
         };
         if self.ab_iz[half] != iz {
             // A0, B0 of this lattice row (the half's first band)
-            self.hash4(iz);
+            self.hash4::<false>(iz);
             for kx in 0..4 {
                 let (kt, gt) = tabs(self, kx);
                 for t in (0..256).step_by(16) {
@@ -618,7 +831,7 @@ impl Cls {
             }
         }
         let next = (iz + 1) & 255;
-        self.hash4(next);
+        self.hash4::<false>(next);
         if BITS {
             assert!(rest.len() == 4 * 512);
             *bits = [[0; 16]; 4];
@@ -664,7 +877,7 @@ impl Cls {
         let iz = ((z as f64 * self.zm + self.zo).floor() as i64 & 255) as i32;
         let next = (iz + 1) & 255;
         let fill = |s: &mut Self, slot: usize, row: i32| {
-            s.hash4(row);
+            s.hash4::<false>(row);
             for kx in 0..2 {
                 // SAFETY: ktab, gtab hold 4 tables a class; ab holds 2 slots of 4 classes of
                 // (A, B) by 256 cells
@@ -762,6 +975,65 @@ fn restc_row(o1: &[f32], t2: &[f32], t3: &[f32], rest: &mut [f32]) {
     }
 }
 
+/// The even and odd lanes of two vectors of 32 (`_mm512_permutex2var_epi16`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+static EVEN16: [u16; 32] = {
+    let mut a = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        a[i] = 2 * i as u16;
+        i += 1;
+    }
+    a
+};
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+static ODD16: [u16; 32] = {
+    let mut a = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        a[i] = 2 * i as u16 + 1;
+        i += 1;
+    }
+    a
+};
+
+/// `deint4` in fixed point: `src` (whole steps of 128 samples) by octave 0's x classes into
+/// `dst` (sample 4 j + k to `dst[k n / 4 + j]`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn deint4w(src: &[i16], dst: &mut [i16]) {
+    let n = src.len();
+    assert!(n.is_multiple_of(128) && dst.len() == n);
+    // SAFETY: the lengths above
+    unsafe {
+        let (ev, od) = (_mm512_loadu_si512(EVEN16.as_ptr() as *const _), _mm512_loadu_si512(ODD16.as_ptr() as *const _));
+        for c in (0..n).step_by(128) {
+            let [v0, v1, v2, v3] = [0, 1, 2, 3].map(|i| _mm512_loadu_si512(src.as_ptr().add(c + 32 * i) as *const _));
+            let (e01, o01, e23, o23) = (_mm512_permutex2var_epi16(v0, ev, v1), _mm512_permutex2var_epi16(v0, od, v1), _mm512_permutex2var_epi16(v2, ev, v3), _mm512_permutex2var_epi16(v2, od, v3));
+            let (q, j, p) = (n / 4, c / 4, dst.as_mut_ptr());
+            _mm512_storeu_si512(p.add(j) as *mut _, _mm512_permutex2var_epi16(e01, ev, e23));
+            _mm512_storeu_si512(p.add(q + j) as *mut _, _mm512_permutex2var_epi16(o01, ev, o23));
+            _mm512_storeu_si512(p.add(2 * q + j) as *mut _, _mm512_permutex2var_epi16(e01, od, e23));
+            _mm512_storeu_si512(p.add(3 * q + j) as *mut _, _mm512_permutex2var_epi16(o01, od, o23));
+        }
+    }
+}
+
+/// `restc_row` in fixed point.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn restcw(o1: &[i16], t2: &[i16], t3: &[i16], rest: &mut [i16]) {
+    assert!(o1.len() == 512 && t2.len() == 256 && t3.len() == 128 && rest.len() == 512);
+    // SAFETY: the lengths above; every index below is masked into its class
+    unsafe {
+        let ld = |p: *const i16| _mm512_loadu_si512(p as *const _);
+        for k in 0..4 {
+            for j in (0..128).step_by(32) {
+                let v = _mm512_add_epi16(ld(o1.as_ptr().add(k * 128 + j)), _mm512_add_epi16(ld(t2.as_ptr().add(k * 64 + (j & 63))), ld(t3.as_ptr().add(k * 32))));
+                _mm512_storeu_si512(rest.as_mut_ptr().add(k * 128 + j) as *mut _, v);
+            }
+        }
+    }
+}
+
 /// Row r of octave 0's band (`cbuf`, its x classes interleaved: sample 4 j + k is class k at
 /// cell j) plus `rest`, the other octaves' sum (period 512), into `row`, its fixed-point store
 /// (streamed into the 32-byte aligned `d`) and its below-`below` bits (`bits`: each step of 16
@@ -823,6 +1095,17 @@ pub fn tick() -> u64 {
 /// The stored tori are fixed point, Q steps a unit (`q`, `dq`): half the bytes of f32 for a
 /// precision of 1.2e-4, far below every bound the scan compares with.
 const Q: f32 = 8192.0;
+
+/// The fixed-point noise of the passes for the basins' areas alone (`Cls::band0w`): FX steps a
+/// unit (a torus is at most 1.8 in size, so no sum leaves i16), and GUARD steps more than a
+/// sample's fixed-point value can sit above its f32 value: a table entry 1/2 step, a sum of 4
+/// entries 2, a Q15 product c A at most 2 |c| + 0.9 (A's error, the coefficient's rounding 0.4,
+/// the product's 1/2), a row's 4 products 7.5 (the 4 coefficients' sizes sum to at most 2),
+/// octave 1's the same, octaves 2 and 3's 8 entries 4 each: 23 in all. A pass compares with its
+/// bound GUARD steps up, so its below-bound cells hold every one of f32's (at 0 the tests' worlds
+/// already miss some; at 8 none do).
+const FX: f32 = 8192.0;
+const GUARD: i32 = 24;
 
 fn q(x: f32) -> i16 {
     (x * Q).round() as i16
@@ -1009,16 +1292,20 @@ pub struct Scratch {
     pub prof: [u64; 12],
     /// The 512-block tori strip by strip as on other grids (the tests compare the two).
     pub slow: bool,
+    /// The passes for the basins' areas alone in f32, not fixed point (the tests compare them).
+    pub float_bits: bool,
     cls: Vec<Cls>,
     octs: Vec<Oct>,
     abef: Vec<f32>,
     strip: Vec<f32>,
     tiles: [Vec<f32>; 3],
+    tilesw: [Vec<i16>; 3],
     d1: Tor,
     d2: Tor,
     runs: [Vec<Run>; 3],
     runs2: [Vec<Run>; 3],
     o1b: Vec<f32>,
+    o1bw: Vec<i16>,
     parent: Vec<u32>,
     lmin: Vec<(f32, u32, u32)>,
     lc: LCurve,
@@ -1131,6 +1418,13 @@ fn ccl_row<const MIN: bool>(row: &[f32], bits: &[u64], z: usize, first_row: bool
     top
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Each row's below-bound bits of the last pass for the areas alone (tests: fixed point
+    /// against f32).
+    static ROWS: std::cell::RefCell<Vec<[u64; 16]>> = std::cell::RefCell::new(vec![[0; 16]; 1024]);
+}
+
 /// Union of the components of labels `a` and `b`, the higher root's area and minimum merged
 /// into the lower (its own area then 0, so the final pass adds nothing twice); returns the root.
 fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32) -> u32 {
@@ -1158,7 +1452,7 @@ fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32)
 /// always stores and labels, with minima). A pass for the areas alone (no store, no minima)
 /// stops once a component has `stop` cells, returning u32::MAX (its basins are then unfinished).
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool, basins: bool, minima: bool, stop: u32) -> u32 {
-    let Scratch { world, octs, cls, abef, strip, tiles, d1, d2, runs, runs2, o1b, parent, lmin, b1, b2, prof, slow, .. } = sc;
+    let Scratch { world, octs, cls, abef, strip, tiles, tilesw, d1, d2, runs, runs2, o1b, o1bw, parent, lmin, b1, b2, prof, slow, float_bits, .. } = sc;
     let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
     let (s, n) = (1i64 << LS, (P >> LS) as usize);
@@ -1181,13 +1475,26 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
         let t1 = tick();
         prof[0] += t1 - t0;
         // octaves 2 and 3 repeat every 256 and 128 rows: their period tiles (by octave 0's x
-        // classes for a pass that keeps only the basins' areas: `restc_row`)
+        // classes for a pass that keeps only the basins' areas: `restc_row`; in fixed point
+        // unless `float_bits`: `band0w`)
         let bits_only = basins && !store && !minima;
-        tiles[1].resize(256 * 256, 0.0);
-        tiles[2].resize(128 * 128, 0.0);
+        let fixed = bits_only && !*float_bits;
+        let below16 = ((below * FX).floor() as i32 + GUARD).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        if fixed {
+            tilesw[1].resize(256 * 256, 0);
+            tilesw[2].resize(128 * 128, 0);
+        } else {
+            tiles[1].resize(256 * 256, 0.0);
+            tiles[2].resize(128 * 128, 0.0);
+        }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
         for (k, rows) in [(2, 256), (3, 128)] {
             for z in 0..rows {
+                if fixed {
+                    cls[k].roww(z);
+                    deint4w(&cls[k].bufw, &mut tilesw[k - 1][z * rows..][..rows]);
+                    continue;
+                }
                 cls[k].row(z);
                 if bits_only {
                     deint4(&cls[k].buf, &mut tiles[k - 1][z * rows..][..rows]);
@@ -1206,6 +1513,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
             let r0 = (0..4).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
             strip.resize(8 * n, 0.0);
             o1b.resize(4 * 512, 0.0);
+            o1bw.resize(4 * 512, 0);
             let mut wb = [[0u64; 16]; 4];
             for b in 0..n / 8 {
                 let t2 = tick();
@@ -1213,6 +1521,11 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                 for r in 0..4 {
                     let z = (za + r) & (n - 1);
                     // half B's row z + 512 has the same octave 1, 2 and 3 rows
+                    if fixed {
+                        cls[1].row_abw(z);
+                        restcw(&cls[1].bufw, &tilesw[1][(z & 255) * 256..][..256], &tilesw[2][(z & 127) * 128..][..128], &mut o1bw[r * 512..][..512]);
+                        continue;
+                    }
                     let (t2r, t3r) = (&tiles[1][(z & 255) * 256..][..256], &tiles[2][(z & 127) * 128..][..128]);
                     if bits_only {
                         cls[1].row_ab::<true>(z);
@@ -1231,12 +1544,18 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                     let t3 = tick();
                     if bits_only {
                         // the band's 4 rows as bits alone, then their runs
-                        cls[0].band0::<true>(iz, zs, h, o1b, below, &mut wb);
+                        if fixed {
+                            cls[0].band0w(iz, zs, h, o1bw, below16, &mut wb);
+                        } else {
+                            cls[0].band0::<true>(iz, zs, h, o1b, below, &mut wb);
+                        }
                         let t5 = tick();
                         prof[2] += t5 - t3;
                         let runs = if h == 0 { &mut *runs } else { &mut *runs2 };
                         let mut top = 0;
                         for (r, rb) in wb.iter().enumerate() {
+                            #[cfg(test)]
+                            ROWS.with(|v| v.borrow_mut()[zs[r]] = *rb);
                             top = top.max(ccl_row::<false>(&strip[..n], rb, zs[r], b == 0 && r == 0, runs, parent, lmin));
                         }
                         prof[4] += tick() - t5;
@@ -1511,7 +1830,11 @@ fn two_tori(o: &Opts, a1: u32, a2: u32, stored2: bool, sc: &mut Scratch) -> bool
     };
     let cut = (o.phi_max - l1).min(o.phi_cap);
     if !stored2 {
-        return torus::<9>(sc, true, cut + 1.0 / Q, false, true, false, o.phi_area) >= o.phi_area;
+        // (in f32: fixed point's guard would move the cut 0.005, beyond the calibration's margin)
+        let fb = std::mem::replace(&mut sc.float_bits, true);
+        let a = torus::<9>(sc, true, cut + 1.0 / Q, false, true, false, o.phi_area);
+        sc.float_bits = fb;
+        return a >= o.phi_area;
     }
     let t = tick();
     let l2 = level_at(&sc.d2, cut, o.phi_area, floor(a2), &mut sc.lc);
@@ -2051,7 +2374,9 @@ mod tests {
 
     #[test]
     fn the_class_tori_match_the_strip_tori() {
-        let (mut fast, mut slow) = (Scratch::default(), Scratch { slow: true, ..Scratch::default() });
+        // (the passes for the areas alone in f32 here: `the_fixed_point_bits_hold_the_f32_ones`
+        // checks fixed point against them)
+        let (mut fast, mut slow) = (Scratch { float_bits: true, ..Scratch::default() }, Scratch { slow: true, ..Scratch::default() });
         for seed in [1, 4025, 300122200, 239916953] {
             fast.world.seed(seed);
             slow.world.seed(seed);
@@ -2081,6 +2406,36 @@ mod tests {
                 assert!(s == u32::MAX || s == a, "seed {seed}, torus {}: the stop at {a} cells gave {s}", second as u8 + 1);
             }
         }
+    }
+
+    #[test]
+    fn the_fixed_point_bits_hold_the_f32_ones() {
+        // the passes for the areas alone in fixed point (`band0w`, the bound GUARD steps up)
+        // against f32: every f32 cell below the bound is one in fixed point, so no world the f32
+        // pass lets through is stopped, and the guard adds few cells
+        let (mut fixed, mut float) = (Scratch::default(), Scratch { float_bits: true, ..Scratch::default() });
+        let (mut extra, mut cells) = (0u64, 0u64);
+        for seed in [1, 4025, 300122200, 239916953, 2653270166] {
+            fixed.world.seed(seed);
+            float.world.seed(seed);
+            for second in [false, true] {
+                for below in [-0.6f32, -0.5] {
+                    let a = torus::<9>(&mut float, second, below, false, true, false, u32::MAX);
+                    let f: Vec<[u64; 16]> = ROWS.with(|v| v.borrow().clone());
+                    let b = torus::<9>(&mut fixed, second, below, false, true, false, u32::MAX);
+                    let w: Vec<[u64; 16]> = ROWS.with(|v| v.borrow().clone());
+                    for (z, (rf, rw)) in f.iter().zip(&w).enumerate() {
+                        for (x, (bf, bw)) in rf.iter().zip(rw).enumerate() {
+                            assert_eq!(bf & !bw, 0, "seed {seed}, torus {}, below {below}: row {z} word {x}: f32 cells fixed point misses", second as u8 + 1);
+                            extra += (bw & !bf).count_ones() as u64;
+                            cells += bf.count_ones() as u64;
+                        }
+                    }
+                    assert!(b >= a, "seed {seed}, torus {}, below {below}: the fixed-point largest basin {b} under f32's {a}", second as u8 + 1);
+                }
+            }
+        }
+        assert!(cells > 0 && extra * 20 < cells, "the guard added {extra} cells to f32's {cells}");
     }
 
     #[test]

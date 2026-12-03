@@ -140,9 +140,10 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
   After the filters, the class noise and the store below (Dec 3): 0.0021 s a world on an idle
   core; a shared 176-thread Zen 4 box scans ~105M worlds an hour, a 160-thread Zen 5 one ~170M
-  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 7:30, with the
-  filters set by the 7.3m+ islands and both tori's main passes by x classes with early stops:
-  0.0008 s a world on an idle core, 139,200 random worlds on a 174-thread box 1.86-1.90 s.
+  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 7:55, with the
+  filters set by the 7.3m+ islands and both tori's main passes by x classes in fixed point with
+  early stops: 0.00072 s a world on an idle core, 139,200 random worlds on a 174-thread box
+  1.55-1.59 s.
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -259,6 +260,21 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   pairs label it again with its store and minima. 1.11x in all: 139,200 random worlds on 174
   threads 1.86-1.90 s against 2.07-2.11, an idle core 0.82 ms a world against 0.88-0.89; 334
   worlds past the filters against 333, the 890 known worlds with a 6.5m+ island the same.
+- **The passes for the basins' areas alone in fixed point** (`Cls::band0w`, `row_abw`, `roww`,
+  `ab32`, `deint4w`, `restcw`; both tori's main passes): the same sums in i16 at 8,192 steps a
+  unit (a torus is under 1.8, so no sum overflows) with `vpermw` table lookups (32 lanes, as
+  fast as `vpermps`'s 16), `vpmulhrsw` products with Q15 coefficients and `vpaddw` sums (2 a
+  cycle). A sample's fixed-point value is at most 23 steps from f32's (a table entry 1/2, a sum
+  of 4 entries 2, a product c A 2 |c| + 0.9, a row's 4 products 7.5 since the coefficients'
+  sizes sum to at most 2, octave 1 the same, octaves 2 and 3's 8 entries 4 each), so the passes
+  compare with their bound 24 steps (0.003) up: their below-bound cells hold every one of f32's
+  (a test checks it cell by cell on 5 worlds, both tori, two bounds; with no guard the cells
+  differ, with 8 steps they already agree), so no world f32 lets through is stopped. The
+  two-torus test's pass for the second torus stays f32 (the guard would move its cut beyond the
+  calibration's margin). 1.18x in all: 139,200 random worlds on 174 threads 1.55-1.59 s against
+  1.84-1.86, an idle core 0.72 ms a world against 0.80; 342 worlds past the filters against 334
+  (the 11-cell tests a little looser), the 39 known 7.3m+ worlds the same, 2 more of the 954
+  6.5m+ ones found.
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
   Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
   noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17
@@ -298,9 +314,9 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   s against 3.66-3.71 (1.04x), the same largest islands. On this Zen 4 the noise
   runs at ~80% of the vector units (`vpermps` and `vfmadd` zmm one a cycle each, competing; the
   cores at 2.38 GHz), so it is near what its operation count allows. `vpermw` and `vpermb` run
-  one a cycle too and `vpaddw` two: a 16-bit noise would read 32 samples a lookup, but the
-  lookups are ~40% of its time and its rounding (~3e-4 a sample) is as large as the two-torus
-  test's margin, so it was not done.
+  one a cycle too and `vpaddw` two: a 16-bit noise reads 32 samples a lookup. Its rounding is
+  too large for the two-torus test, so only the passes for the basins' areas alone are fixed
+  point, guarded so they never stop a world f32 would let through (below, Dec 3 7:55).
 - **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
   smaller island; 6+ cells keep 16 of 22), or only basins in a 10+ cell region below -0.45 (15%
   faster, one 6.5m+ world of 43 lost: a big island's basin can be a lone dip of one torus where
