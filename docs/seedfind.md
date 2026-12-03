@@ -345,6 +345,12 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   cells. The coarse two-torus test 0.025 ms a world against 0.030 (the fine one 0.016 against
   0.017; 17,854 runs a fine torus against 25,744): 3% in all, the same levels (`mushroom levels`:
   0 of 502 tori differ from the full merge tree).
+- **The pre-tests label areas alone** (`ccl_area_row`: a label's area, no row values or minima
+  read): the pre-tests 0.149-0.153 ms a world against 0.154-0.157, ~2% in all, the same areas.
+- **Tried and dropped (Dec 3 9:55-10:00):** a deeper `pair_below` (-1.8 loses 29 of the 80
+  7.3m+ worlds) or `center_below` (-1.45 loses 13); octave 0 alone as a pre-test before the
+  pre-tests (at its 7.3m+ worlds' minimum, 8 cells below -0.40, it stops 68% but costs 0.076 ms a
+  pass against 0.105, and the pre-test still runs on most of what it lets through).
 - **Tried and dropped (Dec 3 9:00-9:30):** the isolated-cell drop in the 512-block passes (their
   labeling 18% cheaper, but filtering rows of 16 words costs as much) and in `level_at` (25,744
   runs a torus down to 17,915, the labeling 7% cheaper: the runs left are the ones doing the

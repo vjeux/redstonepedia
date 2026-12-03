@@ -1518,6 +1518,8 @@ pub struct Scratch {
     o1bw: Vec<i16>,
     /// The coarse two-torus test's field (`coarse_store`)
     cd: Vec<i16>,
+    /// The pre-tests' labels' areas (`ccl_area_row`)
+    parea: Vec<u32>,
     parent: Vec<u32>,
     lmin: Vec<(f32, u32, u32)>,
     lc: LCurve,
@@ -1620,6 +1622,84 @@ fn ccl_row<const MIN: bool>(row: &[f32], bits: &[u64], z: usize, first_row: bool
                 && pa.s == 0
             {
                 union_merge(parent, lmin, b.l, pa.l);
+            }
+        }
+    }
+    if first_row {
+        first.clone_from(cur);
+    }
+    std::mem::swap(prev, cur);
+    top
+}
+
+/// `ccl_row` for the areas alone (`pretest`): each label's area in `area` (a root holds its
+/// component's, `union_area`), no row values or minima read. Returns the largest area so far of
+/// the components the row's runs joined, as `ccl_row`.
+fn ccl_area_row(bits: &[u64], n: usize, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, area: &mut Vec<u32>) -> u32 {
+    let [prev, cur, first] = runs;
+    let words = n / 64;
+    assert!(bits.len() == words);
+    cur.clear();
+    let (mut c, mut j, mut top) = (0, 0, 0);
+    'runs: while c < n {
+        let mut w = c >> 6;
+        let mut m = bits[w] & (u64::MAX << (c & 63));
+        while m == 0 {
+            w += 1;
+            if w == words {
+                break 'runs;
+            }
+            m = bits[w];
+        }
+        let s0 = (w << 6) | m.trailing_zeros() as usize;
+        let mut w2 = s0 >> 6;
+        let mut zr = !bits[w2] & (u64::MAX << (s0 & 63));
+        while zr == 0 && w2 + 1 < words {
+            w2 += 1;
+            zr = !bits[w2];
+        }
+        c = if zr == 0 { n } else { (w2 << 6) | zr.trailing_zeros() as usize };
+        let len = (c - s0) as u32;
+        // the previous row's runs this one touches (8-connected: columns s0 - 1 ..= c)
+        let mut lab = u32::MAX;
+        if !first_row {
+            while j < prev.len() && prev[j].e < s0 as u32 {
+                j += 1;
+            }
+            for q in prev[j..].iter().take_while(|q| q.s <= c as u32) {
+                let r = find(parent, q.l);
+                lab = if lab == u32::MAX { r } else { union_area(parent, area, lab, r) };
+            }
+        }
+        if lab == u32::MAX {
+            lab = parent.len() as u32;
+            parent.push(lab);
+            area.push(len);
+            top = top.max(len);
+        } else {
+            let a = &mut area[lab as usize];
+            *a += len;
+            top = top.max(*a);
+        }
+        cur.push(Run { s: s0 as u32, e: c as u32, l: lab });
+    }
+    if let (Some(&a), Some(&b)) = (cur.first(), cur.last()) {
+        // the row wraps around; so do its diagonals to the previous row
+        if a.s == 0 && b.e == n as u32 {
+            union_area(parent, area, a.l, b.l);
+        }
+        if !first_row {
+            if let Some(&pb) = prev.last()
+                && a.s == 0
+                && pb.e == n as u32
+            {
+                union_area(parent, area, a.l, pb.l);
+            }
+            if let Some(&pa) = prev.first()
+                && b.e == n as u32
+                && pa.s == 0
+            {
+                union_area(parent, area, b.l, pa.l);
             }
         }
     }
@@ -1981,10 +2061,10 @@ fn coarse_two_tori(o: &Opts, sc: &mut Scratch) -> bool {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
     const NC: usize = 512;
-    let Scratch { world, cls, strip, runs, runs2, o1bw, parent, lmin, prof, .. } = sc;
+    let Scratch { world, cls, runs, runs2, o1bw, parent, parea, prof, .. } = sc;
     let t0 = tick();
     parent.clear();
-    lmin.clear();
+    parea.clear();
     cls.resize_with(4, Cls::default);
     // its sum's octaves 0 and 1 (`World::seed_lazy`)
     world.need(0b101 << second as u32);
@@ -1999,7 +2079,6 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
     // bands of octave 0's lattice rows from r0 (as `torus`); their even grid rows
     let r0 = (0..4).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
     let e = r0 & 1;
-    strip.resize(n, 0.0);
     o1bw.resize(2 * 256, 0);
     let mut wb = [[0u64; 8]; 2];
     // each half's rows go to the labeling one row late, so a row's next is known: its cells with
@@ -2037,7 +2116,7 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
                 };
                 seen[h] += 1;
                 if let Some(row) = row
-                    && ccl_row::<false>(&strip[..NC], &row, 0, seen[h] == 1, runs, parent, lmin) >= stop
+                    && ccl_area_row(&row, NC, seen[h] == 1, runs, parent, parea) >= stop
                 {
                     prof[12] += tick() - t0;
                     return u32::MAX;
@@ -2047,7 +2126,7 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
     }
     // each half's last row, whole
     for (h, runs) in [&mut *runs, &mut *runs2].into_iter().enumerate() {
-        if ccl_row::<false>(&strip[..NC], &pend[h], 0, false, runs, parent, lmin) >= stop {
+        if ccl_area_row(&pend[h], NC, false, runs, parent, parea) >= stop {
             prof[12] += tick() - t0;
             return u32::MAX;
         }
@@ -2058,11 +2137,11 @@ fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
     for l in 0..parent.len() as u32 {
         let r = find(parent, l);
         if r != l {
-            let a = lmin[l as usize].2;
-            lmin[r as usize].2 += a;
+            let a = parea[l as usize];
+            parea[r as usize] += a;
         }
     }
-    let largest = (0..parent.len()).filter(|&l| parent[l] == l as u32).map(|l| lmin[l].2).max().unwrap_or(0);
+    let largest = (0..parent.len()).filter(|&l| parent[l] == l as u32).map(|l| parea[l]).max().unwrap_or(0);
     prof[12] += tick() - t0;
     largest
 }
