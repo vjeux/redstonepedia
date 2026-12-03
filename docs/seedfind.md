@@ -184,6 +184,14 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   of the registers (one bits word a step), so no row is read back for them: with every core busy
   140,800 worlds 4.69-5.05 s against 4.97-5.57 (the basin pass 0.79-0.84 ms a world against
   1.01-1.14; on an idle core 2% slower, the streaming stores crowding the permutes).
+- **The first torus stored only when needed.** With every core busy, streaming a torus's 2 MB
+  to memory costs 17% of computing it (every world stopped after the first torus: 2.11-2.21 s
+  against 2.57-2.60 for 140,800 worlds), and only the 12.7% of worlds both tori's basins let
+  through ever read the first torus's values. So it is computed without its store (its basins
+  only) and, for those worlds, again as a store-only pass after the second torus: 140,800
+  random worlds on 176 threads 4.01-4.10 s against 4.55-4.62 (1.12x; idle unchanged), every
+  line of `mushroom world` identical. The second torus keeps its store: deferring it would
+  recompute it for 12.7% of worlds to save the store on 23%.
 - **Tried and dropped (filters):** a first-torus basin of 11 cells instead of 10 (6% faster,
   every 6.5m+ world kept, but at 12 a 7m+ record is lost: one sits at 11); ranking places for
   the window counts by their probe's depth (6 of 44 6.5m+ worlds kept); labeling below -0.6

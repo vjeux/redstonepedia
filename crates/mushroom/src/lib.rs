@@ -594,7 +594,7 @@ impl Cls {
 /// (streamed into the 32-byte aligned `d`) and its below-`below` bits (`bits`: each step of 16
 /// cells makes one 64-bit word), so the row is not read back for either.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
-fn band_row(cbuf: &[f32], r: usize, rest: &[f32], row: &mut [f32], below: f32, bits: &mut [u64], d: &mut [i16]) {
+fn band_row<const STORE: bool>(cbuf: &[f32], r: usize, rest: &[f32], row: &mut [f32], below: f32, bits: &mut [u64], d: &mut [i16]) {
     assert!(cbuf.len() >= 16 * 256 && rest.len() == 512 && row.len() == 1024 && bits.len() == 16 && d.len() == 1024 && (d.as_ptr() as usize).is_multiple_of(32));
     // SAFETY: the lengths and alignment above; every index below is masked into its row
     unsafe {
@@ -618,7 +618,9 @@ fn band_row(cbuf: &[f32], r: usize, rest: &[f32], row: &mut [f32], below: f32, b
                 let s = _mm512_add_ps(_mm512_castpd_ps(v), _mm512_loadu_ps(rest.as_ptr().add(x & 511)));
                 _mm512_storeu_ps(row.as_mut_ptr().add(x), s);
                 m |= (_mm512_cmp_ps_mask::<_CMP_LT_OQ>(s, lim) as u64) << (16 * j);
-                _mm256_stream_si256(d.as_mut_ptr().add(x) as *mut _, _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(s, q))));
+                if STORE {
+                    _mm256_stream_si256(d.as_mut_ptr().add(x) as *mut _, _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(s, q))));
+                }
             }
             bits[t / 16] = m;
         }
@@ -969,10 +971,11 @@ fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32)
 }
 
 /// One torus (`second`: the continentalness' second Perlin sum, read at k x) on a 2^LS-block
-/// grid: its 512-block decimation into `d`, its basins below `below` into `out`;
-/// returns the largest basin's area (cells of the grid). On the 512-block grid the octaves come
-/// by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise strip by strip.
-fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
+/// grid: its 512-block decimation into `d` (`store`), its basins below `below` into `out`
+/// (`basins`); returns the largest basin's area (cells of the grid; 0 without `basins`). On the
+/// 512-block grid the octaves come by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise
+/// strip by strip (which always stores and labels).
+fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool, basins: bool) -> u32 {
     let Scratch { world, octs, cls, abef, strip, tiles, d1, d2, runs, runs2, o1b, parent, lmin, b1, b2, prof, slow, .. } = sc;
     let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
@@ -983,8 +986,11 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
     d.alloc();
     parent.clear();
     lmin.clear();
-    out.clear();
-    if LS == 9 && !*slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi")) {
+    let fast = LS == 9 && !*slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
+    if basins || !fast {
+        out.clear();
+    }
+    if fast {
         cls.resize_with(4, Cls::default);
         for (i, c) in cls.iter_mut().enumerate() {
             let (a, b, f, w) = world.cont.octave(i);
@@ -1027,25 +1033,37 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
                     let zs = [0, 1, 2, 3].map(|r| (z0 + r) & (n - 1));
                     cls[0].band0((zz(z0).floor() as i64 & 255) as i32, zs);
                     for r in 0..4 {
-                        band_row(&cls[0].cbuf, r, &o1b[r * 512..][..512], &mut strip[(4 * h + r) * n..][..n], below, &mut rb[4 * h + r], &mut d[zs[r] << LDN..][..DN]);
+                        let (cb, rest, row, d) = (&cls[0].cbuf, &o1b[r * 512..][..512], &mut strip[(4 * h + r) * n..][..n], &mut d[zs[r] << LDN..][..DN]);
+                        if store {
+                            band_row::<true>(cb, r, rest, row, below, &mut rb[4 * h + r], d);
+                        } else {
+                            band_row::<false>(cb, r, rest, row, below, &mut rb[4 * h + r], d);
+                        }
                     }
                 }
                 prof[2] += tick() - t2;
-                for h in 0..2 {
-                    for r in 0..4 {
-                        let z = (za + h * 512 + r) & (n - 1);
-                        let row = &strip[(4 * h + r) * n..][..n];
-                        let t4 = tick();
-                        ccl_row(row, &rb[4 * h + r], z, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
-                        prof[4] += tick() - t4;
+                if basins {
+                    for h in 0..2 {
+                        for r in 0..4 {
+                            let z = (za + h * 512 + r) & (n - 1);
+                            let row = &strip[(4 * h + r) * n..][..n];
+                            let t4 = tick();
+                            ccl_row(row, &rb[4 * h + r], z, b == 0 && r == 0, if h == 0 { &mut *runs } else { &mut *runs2 }, parent, lmin);
+                            prof[4] += tick() - t4;
+                        }
                     }
                 }
+            }
+            if store {
+                // SAFETY: sfence has no preconditions; it orders the streaming stores before reads
+                unsafe { _mm_sfence() };
+            }
+            if !basins {
+                return 0;
             }
             // the halves meet: rows r0 + 511 | r0 + 512 and r0 + 1023 | r0
             join_rows(&runs2[2], &runs[0], parent, n as u32);
             join_rows(&runs[2], &runs2[0], parent, n as u32);
-            // SAFETY: sfence has no preconditions; it orders the streaming stores before reads
-            unsafe { _mm_sfence() };
         }
     } else {
         octs.resize_with(4, Oct::default);
@@ -1277,14 +1295,21 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // the basin area each torus needs, in cells of its grid
     sc.stage = 1;
     let need = if o.coarse { o.region_min } else { o.region_min << (2 * (LDS - LS)) };
-    let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below) } else { torus::<7>(sc, false, o.basin_below) };
+    // on the fast path the first torus is stored only once both tori's basins let the world
+    // through (12.7% of worlds): with every core busy, streaming its 2 MB to memory cost 17% of
+    // the torus, and storing it again costs only its noise
+    let defer = o.coarse && !sc.slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
+    let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below, !defer, true) } else { torus::<7>(sc, false, o.basin_below, true, true) };
     if a1 < need {
         return (0, 0);
     }
     sc.stage = 2;
-    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below) } else { torus::<7>(sc, true, o.basin_below) };
+    let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below, true, true) } else { torus::<7>(sc, true, o.basin_below, true, true) };
     if a2 < need {
         return (0, 0);
+    }
+    if defer {
+        torus::<9>(sc, false, o.basin_below, true, false);
     }
     // the two-torus test: the first torus's level is cut where even the second's lowest possible
     // level for the area could not bring the sum to `phi_max` (at least -0.6 when its -0.6 basins
@@ -1793,7 +1818,7 @@ mod tests {
             fast.world.seed(seed);
             slow.world.seed(seed);
             for second in [false, true] {
-                let (a, b) = (torus::<9>(&mut fast, second, -0.6), torus::<9>(&mut slow, second, -0.6));
+                let (a, b) = (torus::<9>(&mut fast, second, -0.6, true, true), torus::<9>(&mut slow, second, -0.6, true, true));
                 let (df, ds) = if second { (&fast.d2, &slow.d2) } else { (&fast.d1, &slow.d1) };
                 // the stores differ by at most a step where a value sits on a rounding boundary
                 let worst = df.iter().zip(ds.iter()).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
