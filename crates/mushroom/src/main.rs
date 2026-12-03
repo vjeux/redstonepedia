@@ -5,7 +5,7 @@
 //! exact island holding a block. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
-use mushroom::{island, lcurve, scan, Flood, Island, LCurve, Opts, Scratch, World};
+use mushroom::{island, lcurve, level_at, scan, tick, Flood, Island, LCurve, Opts, Scratch, World, PROF};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -37,6 +37,9 @@ fn main() {
         coarse: arg(&args, "--coarse", d.coarse as u8) != 0,
         prescore: arg(&args, "--prescore", d.prescore),
         region_min: arg(&args, "--region-min", d.region_min),
+        phi_area: arg(&args, "--phi-area", d.phi_area),
+        phi_max: arg(&args, "--phi-max", d.phi_max),
+        phi_cap: arg(&args, "--phi-cap", d.phi_cap),
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {
@@ -44,13 +47,24 @@ fn main() {
             // single worlds, one per thread (the files' seeds with an island of --min-island),
             // then how many have one
             let min_island: u64 = arg(&args, "--min-island", 6_000_000);
-            let seeds: Vec<i64> = match args.iter().any(|a| a == "--seeds-from") {
-                true => file_seeds(&arg(&args, "--seeds-from", String::new()), min_island),
-                false => arg(&args, "--seed", String::from("1")).split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect(),
+            let seeds: Vec<i64> = match (args.iter().any(|a| a == "--seeds-from"), args.iter().any(|a| a == "--base")) {
+                (true, _) => file_seeds(&arg(&args, "--seeds-from", String::new()), min_island),
+                // --base B --worlds N: seeds B..B+N (too many for one argument)
+                (_, true) => {
+                    let b: i64 = arg(&args, "--base", 1);
+                    (b..b + arg::<i64>(&args, "--worlds", 1000)).collect()
+                }
+                _ => arg(&args, "--seed", String::from("1")).split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect(),
             };
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
+            let quiet = arg(&args, "--quiet", 0u8) != 0;
             // one world per thread at a time, printed in the given order
-            let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![(String::new(), false, 0f64); seeds.len()]));
+            let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![WorldRow::default(); seeds.len()]));
+            let prof = Mutex::new([0u64; 12]);
+            // the time stamp counter's rate
+            let (c0, i0) = (tick(), Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let rate = (tick() - c0) as f64 / i0.elapsed().as_secs_f64();
             let t0 = Instant::now();
             std::thread::scope(|s| {
                 for _ in 0..threads {
@@ -62,25 +76,63 @@ fn main() {
                             let t = Instant::now();
                             let (places, pairs) = scan(seed, &o, &mut sc);
                             let secs = t.elapsed().as_secs_f64();
-                            let tops: Vec<String> = sc.islands.iter().take(3).map(|i| format!("{:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1])).collect();
-                            let found = sc.islands.first().is_some_and(|i| i.area() >= min_island);
-                            out.lock().unwrap()[k] = (format!("seed {seed}: {secs:.3} s, {pairs} pairs, {places} places; {}", tops.join(", ")), found, secs);
+                            let tops: Vec<String> = sc.islands.iter().take(3).map(|i| format!("{:.3}m (est {:.3}m) at {} {}", i.area() as f64 / 1e6, i.est as f64 / 1e6, i.at[0], i.at[1])).collect();
+                            let first = sc.islands.first();
+                            out.lock().unwrap()[k] = WorldRow {
+                                line: format!("seed {seed}: {secs:.3} s, {pairs} pairs, {places} places; {}", tops.join(", ")),
+                                secs,
+                                passed: sc.stage == 4,
+                                stage: sc.stage,
+                                area: first.map_or(0, |i| i.area()),
+                                est: first.map_or(0, |i| i.est),
+                                top_est: sc.islands.iter().map(|i| i.est).max().unwrap_or(0),
+                            };
+                        }
+                        let mut p = prof.lock().unwrap();
+                        for (t, v) in p.iter_mut().zip(sc.prof) {
+                            *t += v;
                         }
                     });
                 }
             });
             let out = out.into_inner().unwrap();
-            for (l, _, _) in &out {
-                println!("{l}");
+            if !quiet {
+                for r in &out {
+                    println!("{}", r.line);
+                }
             }
-            let (wall, busy) = (t0.elapsed().as_secs_f64(), out.iter().map(|r| r.2).sum::<f64>());
-            let found = out.iter().filter(|r| r.1).count();
+            let (wall, busy) = (t0.elapsed().as_secs_f64(), out.iter().map(|r| r.secs).sum::<f64>());
+            let big: Vec<&WorldRow> = out.iter().filter(|r| r.area >= min_island).collect();
+            let passed = out.iter().filter(|r| r.passed).count();
+            let stopped: Vec<usize> = (1..4u8).map(|s| out.iter().filter(|r| r.stage == s).count()).collect();
             println!(
-                "{} worlds in {wall:.2} s on {threads} threads ({:.4} s a world per thread), {found} with a {:.1}m+ island",
+                "{} worlds in {wall:.2} s on {threads} threads ({:.4} s a world per thread), {passed} past the filters (stopped by the first torus {}, the second {}, the two-torus test {}), {} with a {:.1}m+ island",
                 seeds.len(),
                 busy / seeds.len() as f64,
+                stopped[0],
+                stopped[1],
+                stopped[2],
+                big.len(),
                 min_island as f64 / 1e6
             );
+            // where the time went (ms a world per thread)
+            let p = prof.into_inner().unwrap();
+            let ms = |v: u64| 1e3 * v as f64 / rate / seeds.len() as f64;
+            let parts: Vec<String> = PROF.iter().zip(p).map(|(name, v)| format!("{name} {:.3}", ms(v))).collect();
+            println!("  ms a world: {} (total {:.3})", parts.join(", "), ms(p.iter().sum()));
+            if !big.is_empty() {
+                // how the coarse estimates of those islands compare with their exact areas
+                let q: Vec<f64> = big.iter().map(|r| r.est as f64 / r.area as f64).collect();
+                let smallest = big.iter().map(|r| r.est).min().unwrap();
+                let not_top = big.iter().filter(|r| r.est < r.top_est).count();
+                println!(
+                    "  their estimates: {:.3} to {:.3} of the exact area (mean {:.3}), the smallest {:.3}m; {not_top} not the largest estimate measured",
+                    q.iter().cloned().fold(f64::MAX, f64::min),
+                    q.iter().cloned().fold(0.0, f64::max),
+                    q.iter().sum::<f64>() / q.len() as f64,
+                    smallest as f64 / 1e6
+                );
+            }
         }
         Some("island") => {
             let mut w = World::default();
@@ -137,6 +189,83 @@ fn main() {
             });
             println!("done: {} worlds; best {}", count.load(Ordering::Relaxed), best.lock().unwrap().1);
         }
+        Some("levels") => {
+            // levels --seed S1,... | --seeds-from F1,F2 [--min-island 6000000] [--area 23]
+            // [--cut -0.45] [--threads T]: each torus's level at which its largest low region
+            // reaches --area cells, by `level_at` (the scan's two-torus test) against the full
+            // merge tree (`lcurve`), and `level_at`'s time
+            let min_island: u64 = arg(&args, "--min-island", 6_000_000);
+            let seeds: Vec<i64> = match args.iter().any(|a| a == "--seeds-from") {
+                true => file_seeds(&arg(&args, "--seeds-from", String::new()), min_island),
+                false => arg(&args, "--seed", String::from("1")).split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect(),
+            };
+            let (area, cut): (u32, f32) = (arg(&args, "--area", 23), arg(&args, "--cut", -0.45));
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
+            // both tori of every world, nothing after them
+            let o = Opts { region_min: 0, phi_area: 0, pair_below: -99.0, ..o.clone() };
+            // per world: level_at's seconds for both tori, tori where it differs from lcurve,
+            // tori where both reached the area
+            let (next, out, work) = (AtomicUsize::new(0), Mutex::new((0f64, 0usize, 0usize, 0f32)), Mutex::new([0u64; 7]));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let (mut sc, mut lc, mut lc2, mut l, mut sz) = (Scratch::default(), LCurve::default(), LCurve::default(), [0f32], [0u32; 0]);
+                        while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            scan(seed, &o, &mut sc);
+                            let (a1, a2) = sc.basin_areas();
+                            let (d1, d2) = sc.tori();
+                            let floor = |a: u32| if a < area { o.basin_below } else { f32::NEG_INFINITY };
+                            let t = Instant::now();
+                            let fast = [level_at(d1, cut, area, floor(a1), &mut lc), level_at(d2, cut, area, floor(a2), &mut lc)];
+                            let secs = t.elapsed().as_secs_f64();
+                            let (mut differ, mut reached, mut worst) = (0, 0, 0f32);
+                            for (d, f) in [d1, d2].into_iter().zip(fast) {
+                                lcurve(d, cut, &[area], &mut l, &[], &mut sz, &mut lc2);
+                                // lcurve reads `cut` for an area not reached below it
+                                let exact = (l[0] < cut).then_some(l[0]);
+                                match (f, exact) {
+                                    (Some(f), Some(e)) => {
+                                        reached += 1;
+                                        worst = worst.max((f - e).abs());
+                                        differ += (f != e) as usize;
+                                    }
+                                    (None, None) => {}
+                                    _ => differ += 1,
+                                }
+                            }
+                            let mut g = out.lock().unwrap();
+                            g.0 += secs;
+                            g.1 += differ;
+                            g.2 += reached;
+                            g.3 = g.3.max(worst);
+                        }
+                        let mut w = work.lock().unwrap();
+                        for (t, v) in w.iter_mut().zip(lc.work) {
+                            *t += v;
+                        }
+                    });
+                }
+            });
+            let (secs, differ, reached, worst) = out.into_inner().unwrap();
+            let w = work.into_inner().unwrap();
+            let per = |v: u64| v as f64 / (2 * seeds.len()) as f64;
+            println!(
+                "{} worlds: level_at {:.3} ms a world (both tori), {differ} of {} tori differ from the full merge tree (largest difference {worst}), {reached} reach {area} cells below {cut}",
+                seeds.len(),
+                1e3 * secs / seeds.len() as f64,
+                2 * seeds.len()
+            );
+            println!(
+                "  a torus: {:.0} runs, {:.0} cells gathered, {:.0} joined; ms in runs {:.3}, gathering {:.3}, sorting {:.3}, joining {:.3}",
+                per(w[0]),
+                per(w[1]),
+                per(w[2]),
+                per(w[3]) / 1e6,
+                per(w[4]) / 1e6,
+                per(w[5]) / 1e6,
+                per(w[6]) / 1e6
+            );
+        }
         Some("lcurve") => {
             // lcurve --seeds-from F1,F2 [--min-island 6000000] [--random-base 9100001 --random 3000]
             // [--areas 1,4,9,16,23,27,36] [--top -0.2] [--threads T] [--out lcurve.tsv]: each world's
@@ -154,7 +283,7 @@ fn main() {
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);
             // both tori of every world: no world skipped for its basins
-            let o = Opts { region_min: 0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, ..o.clone() };
             let (rows, next) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
             let t0 = Instant::now();
             std::thread::scope(|s| {
@@ -187,6 +316,19 @@ fn main() {
     }
 }
 
+/// One world of `world`: its printed line, scan time, whether it got past the filters, its
+/// largest island's area and coarse estimate, and the largest estimate measured.
+#[derive(Clone, Default)]
+struct WorldRow {
+    line: String,
+    secs: f64,
+    passed: bool,
+    stage: u8,
+    area: u64,
+    est: u64,
+    top_est: u64,
+}
+
 /// The seeds (deduplicated, in file order) of the scan files `files` (comma-separated) with an
 /// island of at least `min` blocks.
 fn file_seeds(files: &str, min: u64) -> Vec<i64> {
@@ -194,10 +336,11 @@ fn file_seeds(files: &str, min: u64) -> Vec<i64> {
     for f in files.split(',').filter(|f| !f.is_empty()) {
         for l in std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}")).lines() {
             let mut c = l.split('\t');
-            if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>)) {
-                if a >= min && seen.insert(s) {
-                    seeds.push(s);
-                }
+            if let (Some(Ok(s)), Some(Ok(a))) = (c.next().map(str::parse::<i64>), c.next().map(str::parse::<u64>))
+                && a >= min
+                && seen.insert(s)
+            {
+                seeds.push(s);
             }
         }
     }
@@ -294,7 +437,7 @@ fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64) {
         println!("  one cutoff for both tori (S1 alone / either): {}", cuts.join(", "));
     }
     let mut top: Vec<&&Row> = pos.iter().collect();
-    top.sort_by(|a, b| b.best.cmp(&a.best));
+    top.sort_by_key(|r| std::cmp::Reverse(r.best));
     for r in top.iter().take(8) {
         println!("  {:.3}m seed {}: S1 {:?} S2 {:?} phi({}) {:.3}", r.best as f64 / 1e6, r.seed, r.s1, r.s2, areas[k6], phi6(r));
     }

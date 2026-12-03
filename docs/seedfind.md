@@ -122,7 +122,7 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   `overworld/continents` (the `continentalness` noise at x/4 with the game's `offset` shift,
   quantized as `Climate.quantizeCoord`) is below -1.05, and an island is a 4-connected set of
   such cells.
-- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~1,100 lines, a 560 KB
+- **The scan** is its own crate with no dependencies (`crates/mushroom`, ~1,900 lines, a 710 KB
   stripped binary that builds in 2 s): the game's Xoroshiro, MD5 name seeds and 26.3 noise
   (bit-exact against worldgen26's density function: `seedfind/tests/mushroom_exact.rs`), and the
   method in its `lib.rs` header: the continentalness as two tori (t1(x mod P) + t2(k x mod P),
@@ -149,6 +149,27 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   basin is skipped before the second torus is computed (64% of random worlds), then one whose
   second has none (87% in all). All 132 positives and both records are still found; 0.0132 s a
   world on an idle core against 0.0272 (1,000 random worlds).
+- **The two-torus test** (`Opts::phi_area` = 23, `phi_max` = -1.0): L1(23) + L2(23) itself, for
+  the worlds both basin areas let through. `level_at` gets each level exactly (0 of 1,300 tori
+  differ from the full merge tree, `mushroom levels`) without sorting the torus: the regions
+  below -0.45 are labeled from runs of below-bound bits (the basin pass's method), only the cells
+  of regions of 23 cells or more are joined, those below -0.6 in any order when no -0.6 basin
+  has 23 cells (the basin pass says so) and the rest bucket by bucket in value order, stopping at
+  23 cells: ~1.4 ms a torus, only for the 12.7% of worlds past the basin areas. It passes 4.8%
+  of random worlds; of the 301 worlds of every finished range whose 6m+ island the scan finds, it
+  keeps 300 (all 43 with 6.5m+, all four 7m+): 0.0104 s a world against 0.0126.
+- **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world on
+  an idle core): the octave 1-3 tiles 3.6, the strips (octave 0 and the tiles' sum) 2.8, the
+  torus store 0.2, runs 0.6, basins 0.4, the two-torus test 0.3, pairs 1.2, window counts 0.7,
+  rough floods 0.3, exact 0.9. The noise is ~60% of it. With every core busy each part slows by
+  the same factor (1 thread to 88: x1.2, the all-core clock; 88 to 176: x1.8, two threads to a
+  core, 13% more worlds in all), memory-heavy or not: the contention is the cores, not memory.
+  The scan boxes are shared hosts (load 220-336 on 176 threads) and one has 252 threads.
+- **Tried and dropped:** pairing only basins of 2+ cells (one 6.5m+ world of 22 then finds a
+  smaller island; 6+ cells keep 16 of 22); screening the first torus on a 1,024- or 2,048-block
+  grid first (kept every positive only where it stopped 12-15% of worlds, against 64% for the
+  512-block basin areas); measuring only islands estimated at 6.5m+ (one 6.643m island's rough
+  flood said 4.456m: its 128-block flood split at a neck).
 - **What it keeps.** Of 15 worlds with a 6m+ island, the 512-block scan keeps 14 (seed 3090744's
   6.24m is the one missed), as does the 128-block scan with pairs below -1.9 at 2.3 times the
   cost (below -1.8: all 15 at 3.5 times). Looser pairs on the 512-block grid do not help: the
@@ -163,16 +184,18 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~17M worlds (seeds 1.., 100000001.., ..., 500000001.., Dec 2):
+The largest islands after ~170M worlds (seeds 1.., 100000001.. to 700000001.., Dec 2-3):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
-| 300122200 | **7,132,384** (300 of 300 cells agree with the server) | 445,774 | /tp 14646586 ~ 1051406 |
-| 103500606 | 6,678,480 | 417,405 | /tp -10219022 ~ 17009910 |
-| 500289480 | 6,628,400 | 414,275 | /tp -3960670 ~ -23997970 |
-| 400967925 | 6,372,768 | 398,298 | /tp 19582450 ~ -28498330 |
-| 102433778 | 6,328,784 | 395,549 | /tp -26904030 ~ -15528314 |
-| 300906419 | 6,328,752 | 395,547 | /tp 6830430 ~ 20483062 |
+| 239916953 | **7,339,520** (300 of 300 cells agree with the server) | 458,720 | /tp 15737818 ~ 29679082 |
+| 300122200 | 7,132,384 (300 of 300 cells agree with the server) | 445,774 | /tp 14646586 ~ 1051406 |
+| 539705226 | 7,039,664 | 439,979 | /tp 4526930 ~ -3108206 |
+| 512121952 | 7,022,208 | 438,888 | /tp -26072410 ~ -10963070 |
+| 501412960 | 6,999,440 | 437,465 | /tp 27462694 ~ 1087894 |
+| 505495641 | 6,920,976 | 432,561 | /tp -19848206 ~ 22361478 |
+| 415193153 | 6,920,288 | 432,518 | /tp -11349302 ~ 1757290 |
+| 10854063 | 6,912,448 | 432,028 | /tp 19166870 ~ 6991486 |
 
 ## Running a search
 

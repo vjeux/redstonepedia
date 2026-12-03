@@ -63,6 +63,14 @@ pub struct Opts {
     /// A world is skipped unless each torus has a basin of at least this many 512-block cells
     /// (the first torus is tested before the second is computed).
     pub region_min: u32,
+    /// The two-torus test (0: off): a world is skipped unless the levels at which each torus's
+    /// largest low region first reaches `phi_area` 512-block cells sum to at most `phi_max`, each
+    /// at most `phi_cap` (`level_at`). Of the 301 worlds the scan finds a 6m+ island in (every
+    /// finished range), it keeps 300 (all 43 with 6.5m+, all four 7m+), and passes 4.8% of random
+    /// worlds against 12.7% for the basin areas alone.
+    pub phi_area: u32,
+    pub phi_max: f32,
+    pub phi_cap: f32,
 }
 
 impl Default for Opts {
@@ -73,7 +81,22 @@ impl Default for Opts {
     /// 10 cells or more, a second of 11 or more (the 6.8m+ ones 11 and more); a 10-cell minimum
     /// skips 64% of random worlds after the first torus, 87% after the second (`lcurve`).
     fn default() -> Self {
-        Opts { basin_below: -0.6, pair_below: -1.7, tol: 2000.0, center_below: -1.4, keep: 100, measure: 3, est_min: 4_000_000, cap: 50_000_000, coarse: true, prescore: 4000, region_min: 10 }
+        Opts {
+            basin_below: -0.6,
+            pair_below: -1.7,
+            tol: 2000.0,
+            center_below: -1.4,
+            keep: 100,
+            measure: 3,
+            est_min: 4_000_000,
+            cap: 50_000_000,
+            coarse: true,
+            prescore: 4000,
+            region_min: 10,
+            phi_area: 23,
+            phi_max: -1.0,
+            phi_cap: -0.45,
+        }
     }
 }
 
@@ -87,6 +110,8 @@ pub struct Island {
     pub at: [i32; 2],
     pub bbox: [i32; 4],
     pub capped: bool,
+    /// The coarse flood's estimate that led to it (blocks).
+    pub est: u64,
 }
 
 impl Island {
@@ -316,6 +341,16 @@ impl Oct {
 }
 
 /// Bit i set when chunk[i] < below, for 64 values.
+/// The parts `Scratch::prof` times.
+pub const PROF: [&str; 12] = ["octave tables", "octave tiles", "strips", "torus store", "runs", "basins", "seeding", "two-torus test", "pairs", "window counts", "rough floods", "exact"];
+
+/// The time stamp counter.
+#[inline(always)]
+pub fn tick() -> u64 {
+    // SAFETY: rdtsc has no preconditions
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 fn below_bits(chunk: &[f32], below: f32) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     // SAFETY: AVX-512F is enabled; the four loads read chunk[0..64].
@@ -366,15 +401,17 @@ fn join_rows(a: &[Run], b: &[Run], parent: &mut [u32], n: u32) {
             union(parent, r.l, q.l);
         }
     }
-    if let (Some(fa), Some(lb)) = (a.first(), b.last()) {
-        if fa.s == 0 && lb.e == n {
-            union(parent, fa.l, lb.l);
-        }
+    if let (Some(fa), Some(lb)) = (a.first(), b.last())
+        && fa.s == 0
+        && lb.e == n
+    {
+        union(parent, fa.l, lb.l);
     }
-    if let (Some(la), Some(fb)) = (a.last(), b.first()) {
-        if la.e == n && fb.s == 0 {
-            union(parent, la.l, fb.l);
-        }
+    if let (Some(la), Some(fb)) = (a.last(), b.first())
+        && la.e == n
+        && fb.s == 0
+    {
+        union(parent, la.l, fb.l);
     }
 }
 
@@ -384,12 +421,19 @@ pub struct Basin {
     pub m: f32,
     pub x: i64,
     pub z: i64,
+    /// Its cells (of the basin grid).
+    pub area: u32,
 }
 
 /// A thread's buffers.
 #[derive(Default)]
 pub struct Scratch {
     pub world: World,
+    /// How far the last world got: 1 the first torus, 2 the second, 3 the two-torus test, 4 past
+    /// every filter.
+    pub stage: u8,
+    /// Time stamp counts spent in each part (`PROF`), over all worlds so far.
+    pub prof: [u64; 12],
     octs: Vec<Oct>,
     abef: Vec<f32>,
     strip: Vec<f32>,
@@ -399,6 +443,7 @@ pub struct Scratch {
     runs: [Vec<Run>; 3],
     parent: Vec<u32>,
     lmin: Vec<(f32, u32, u32)>,
+    lc: LCurve,
     b1: Vec<Basin>,
     b2: Vec<Basin>,
     b2s: Vec<(f32, f32, f64, f64)>,
@@ -418,7 +463,8 @@ pub struct Scratch {
 /// grid: its 512-block decimation into `d`, its basins below `below` (lowest first) into `out`;
 /// returns the largest basin's area (cells of the grid).
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
-    let Scratch { world, octs, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, .. } = sc;
+    let Scratch { world, octs, abef, strip, tiles, d1, d2, runs, parent, lmin, b1, b2, prof, .. } = sc;
+    let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
     let (s, n) = (1i64 << LS, (P >> LS) as usize);
     // a strip is one of octave 0's lattice rows (2,048 blocks); every dec-th sample is decimated
@@ -431,12 +477,15 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
         let (a, b, f, w) = world.cont.octave(i);
         o.prepare(if second { b } else { a }, f, w, s, n >> i);
     }
+    let t1 = tick();
+    prof[0] += t1 - t0;
     // octaves 1, 2, 3 on one period each (n/2, n/4, n/8 samples)
     for i in 1..4 {
         let tn = n >> i;
         tiles[i - 1].resize(tn * tn, 0.0);
         octs[i].rows(0, tn, tn, &mut tiles[i - 1], abef, None, n);
     }
+    prof[1] += tick() - t1;
     // the first row of one of octave 0's lattice rows
     let o0 = &octs[0];
     let zz = |r: usize| (r as i64 * s) as f64 * o0.f + o0.zo;
@@ -447,19 +496,24 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
     out.clear();
     for b in 0..n / band {
         let rs = r0 + b * band;
+        let t2 = tick();
         o0.rows(rs, band, n, strip, abef, Some(&*tiles), n);
+        prof[2] += tick() - t2;
         for r in 0..band {
             let z = (rs + r) & (n - 1);
             let row = &strip[r * n..(r + 1) * n];
+            let t4 = tick();
             if z % dec == 0 {
                 for (c, v) in d[(z / dec) << LDN..][..DN].iter_mut().enumerate() {
                     *v = row[c * dec];
                 }
             }
+            let t5 = tick();
+            prof[3] += t5 - t4;
             // the row's runs below the bound, read off its bits, each with its lowest cell
             let words = n / 64;
             let mut bits = [0u64; N / 64];
-            for (w, chunk) in row.chunks_exact(64).enumerate() {
+            for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
                 bits[w] = below_bits(chunk, below);
             }
             cur.clear();
@@ -491,17 +545,20 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
             if b + r > 0 {
                 join_rows(cur, prev, parent, n as u32);
             }
-            if let (Some(a), Some(z)) = (cur.first(), cur.last()) {
-                if a.s == 0 && z.e == n as u32 {
-                    union(parent, a.l, z.l);
-                }
+            if let (Some(a), Some(z)) = (cur.first(), cur.last())
+                && a.s == 0
+                && z.e == n as u32
+            {
+                union(parent, a.l, z.l);
             }
             if b + r == 0 {
                 first.clone_from(cur);
             }
             std::mem::swap(prev, cur);
+            prof[4] += tick() - t5;
         }
     }
+    let t6 = tick();
     join_rows(prev, first, parent, n as u32);
     for l in 0..parent.len() as u32 {
         let r = find(parent, l);
@@ -519,10 +576,11 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32) -> u32 {
         if parent[l as usize] == l {
             let (m, i, a) = lmin[l as usize];
             largest = largest.max(a);
-            out.push(Basin { m, x: (i as usize % n) as i64 * s, z: (i as usize / n) as i64 * s });
+            out.push(Basin { m, x: (i as usize % n) as i64 * s, z: (i as usize / n) as i64 * s, area: a });
         }
     }
     out.sort_unstable_by(|a, b| a.m.partial_cmp(&b.m).unwrap());
+    prof[5] += tick() - t6;
     largest
 }
 
@@ -624,26 +682,59 @@ fn coarse_at(w: &World, x: i64, z: i64) -> f32 {
     (0..4).map(|i| w.cont.octave(i)).fold(0.0f32, |v, (a, b, f, wt)| v + wt * a.get(x * f, 0.0, z * f) + wt * b.get(x * (f * K), 0.0, z * (f * K)))
 }
 
+/// The two-torus test (`Opts::phi_area`), given each torus's largest -0.6 basin: whether the
+/// levels at which their largest low regions reach the area sum to at most `phi_max`.
+fn two_tori(o: &Opts, a1: u32, a2: u32, sc: &mut Scratch) -> bool {
+    // a torus whose -0.6 basins are all smaller than the area reaches it above -0.6
+    let floor = |a: u32| if a < o.phi_area { o.basin_below } else { f32::NEG_INFINITY };
+    let l2_lo = if a2 < o.phi_area { o.basin_below } else { sc.b2[0].m };
+    let Some(l1) = level_at(&sc.d1, (o.phi_max - l2_lo).min(o.phi_cap), o.phi_area, floor(a1), &mut sc.lc) else {
+        return false;
+    };
+    let Some(l2) = level_at(&sc.d2, (o.phi_max - l1).min(o.phi_cap), o.phi_area, floor(a2), &mut sc.lc) else {
+        return false;
+    };
+    l1 + l2 <= o.phi_max
+}
+
 /// One world: its islands into `sc.islands`, largest first; returns (places, pairs), (0, 0) for
 /// a world skipped for its basins' areas (`Opts::region_min`).
 pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
+    let t = tick();
     sc.world.seed(seed);
     sc.islands.clear();
+    sc.prof[6] += tick() - t;
     // the basin area each torus needs, in cells of its grid
+    sc.stage = 1;
     let need = if o.coarse { o.region_min } else { o.region_min << (2 * (LDS - LS)) };
     let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below) } else { torus::<7>(sc, false, o.basin_below) };
     if a1 < need {
         return (0, 0);
     }
+    sc.stage = 2;
     let a2 = if o.coarse { torus::<9>(sc, true, o.basin_below) } else { torus::<7>(sc, true, o.basin_below) };
     if a2 < need {
         return (0, 0);
     }
+    // the two-torus test: the first torus's level is cut where even the second's lowest possible
+    // level for the area could not bring the sum to `phi_max` (at least -0.6 when its -0.6 basins
+    // are all smaller than the area, else at least its minimum)
+    sc.stage = 3;
+    if o.phi_area > 0 && o.coarse {
+        let t = tick();
+        let pass = two_tori(o, a1, a2, sc);
+        sc.prof[7] += tick() - t;
+        if !pass {
+            return (0, 0);
+        }
+    }
+    sc.stage = 4;
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
-    let Scratch { d1, d2, b1, b2, b2s, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, .. } = sc;
+    let Scratch { d1, d2, b1, b2, b2s, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
+    let t8 = tick();
     b2s.clear();
     b2s.extend(b2.iter().map(|b| (b.m, d2[(((b.z + DS / 2) >> LDS) as usize & (DN - 1)) << LDN | (((b.x + DS / 2) >> LDS) as usize & (DN - 1))], b.x as f64, b.z as f64)));
     keys.clear();
@@ -679,6 +770,8 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         }
     }
     let places = pre.len();
+    let t9 = tick();
+    prof[8] += t9 - t8;
     // the window counts, on the 1,024-block grid first (a quarter of the cells) when there are
     // more places than `prescore`, then on the 512-block grid for the best `prescore`
     if o.prescore > 0 && pre.len() > o.prescore {
@@ -693,6 +786,8 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     }
     pre.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
     // the best places' coarse islands, each once
+    let t10 = tick();
+    prof[9] += t10 - t9;
     claimed.clear();
     cand.clear();
     for &(_, _, cx, cz, wx, wz) in pre.iter() {
@@ -738,24 +833,217 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     }
     cand.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
     // the largest measured exactly
+    let t11 = tick();
+    prof[10] += t11 - t10;
     islands.clear();
     flood.owned.clear();
     for c in cand.iter().filter(|c| c.0 as u64 * (S * S) as u64 >= o.est_min).take(o.measure) {
-        if let Some(i) = island(world, c.2 as i32, c.3 as i32, (S / 4) as i32, o.cap, flood) {
+        if let Some(mut i) = island(world, c.2 as i32, c.3 as i32, (S / 4) as i32, o.cap, flood) {
+            i.est = c.0 as u64 * (S * S) as u64;
             islands.push(i);
         }
     }
-    islands.sort_unstable_by(|a, b| b.cells.cmp(&a.cells));
+    islands.sort_unstable_by_key(|i| std::cmp::Reverse(i.cells));
+    prof[11] += tick() - t11;
     (places, pairs)
 }
 
-/// A torus's sublevel sets read in value order (`lcurve`): the buffers.
+/// A torus's sublevel sets read in value order (`lcurve`, `level_at`): the buffers.
 #[derive(Default)]
 pub struct LCurve {
     cells: Vec<(f32, u32)>,
     parent: Vec<u32>,
     size: Vec<u32>,
     active: Vec<u64>,
+    runs: Vec<Run>,
+    row_start: Vec<u32>,
+    rparent: Vec<u32>,
+    rarea: Vec<u32>,
+    slot: Vec<u32>,
+    lp: Vec<u32>,
+    ls: Vec<u32>,
+    tmp: Vec<(f32, u32)>,
+    /// `level_at`'s work so far: runs, cells gathered, cells joined, and nanoseconds in its
+    /// phases (runs, gathering, sorting, joining).
+    pub work: [u64; 7],
+}
+
+/// The level at which the largest low region (8-connected, wrapping) of a 512-block torus
+/// (`Scratch::tori`) first reaches `area` cells, if it does below `cut` (else None); `floor` is
+/// at most that level (no region below it has `area` cells: the torus pass's basins say so), or
+/// minus infinity. The regions below `cut` are labeled from runs of below-`cut` bits row by row
+/// (the torus pass's own method, reading the torus in order); only the cells of regions of at
+/// least `area` cells are then joined, those below `floor` in any order, the others in value
+/// order, stopping at the first region of `area` cells.
+pub fn level_at(d: &[f32], cut: f32, area: u32, floor: f32, lc: &mut LCurve) -> Option<f32> {
+    const WORDS: usize = DN / 64;
+    if area == 0 {
+        return None;
+    }
+    let LCurve { cells, runs, row_start, rparent, rarea, slot, lp, ls, tmp, work, .. } = lc;
+    let t0 = std::time::Instant::now();
+    runs.clear();
+    row_start.clear();
+    rparent.clear();
+    for z in 0..DN {
+        row_start.push(runs.len() as u32);
+        let row = &d[z << LDN..(z + 1) << LDN];
+        let mut bits = [0u64; WORDS];
+        for (w, chunk) in row.as_chunks::<64>().0.iter().enumerate() {
+            bits[w] = below_bits(chunk, cut);
+        }
+        let mut c = 0usize;
+        'runs: while c < DN {
+            let mut w = c >> 6;
+            let mut m = bits[w] & (u64::MAX << (c & 63));
+            while m == 0 {
+                w += 1;
+                if w == WORDS {
+                    break 'runs;
+                }
+                m = bits[w];
+            }
+            let s0 = (w << 6) | m.trailing_zeros() as usize;
+            let mut w2 = s0 >> 6;
+            let mut zr = !bits[w2] & (u64::MAX << (s0 & 63));
+            while zr == 0 && w2 + 1 < WORDS {
+                w2 += 1;
+                zr = !bits[w2];
+            }
+            c = if zr == 0 { DN } else { (w2 << 6) | zr.trailing_zeros() as usize };
+            let l = runs.len() as u32;
+            rparent.push(l);
+            runs.push(Run { s: s0 as u32, e: c as u32, l });
+        }
+        let (a, b) = (row_start[z] as usize, runs.len());
+        if b > a && runs[a].s == 0 && runs[b - 1].e == DN as u32 {
+            union(rparent, runs[a].l, runs[b - 1].l);
+        }
+        if z > 0 {
+            let p = row_start[z - 1] as usize;
+            join_rows(&runs[a..b], &runs[p..a], rparent, DN as u32);
+        }
+    }
+    row_start.push(runs.len() as u32);
+    // the last row meets the first
+    let (f0, f1, l0, l1) = (row_start[0] as usize, row_start[1] as usize, row_start[DN - 1] as usize, row_start[DN] as usize);
+    join_rows(&runs[l0..l1], &runs[f0..f1], rparent, DN as u32);
+    rarea.clear();
+    rarea.resize(runs.len(), 0);
+    for r in runs.iter() {
+        let root = find(rparent, r.l);
+        rarea[root as usize] += r.e - r.s;
+    }
+    // the cells of the regions that can reach `area`
+    let t1 = std::time::Instant::now();
+    cells.clear();
+    for z in 0..DN {
+        for &r in &runs[row_start[z] as usize..row_start[z + 1] as usize] {
+            if rarea[find(rparent, r.l) as usize] >= area {
+                for x in r.s as usize..r.e as usize {
+                    let i = (z << LDN) | x;
+                    cells.push((d[i], i as u32));
+                }
+            }
+        }
+    }
+    let t2 = std::time::Instant::now();
+    work[0] += runs.len() as u64;
+    work[1] += cells.len() as u64;
+    if cells.is_empty() {
+        return None;
+    }
+    // the cells below `floor` (at most the level: every region there is smaller than `area`)
+    // first, joined in any order; the others counting-sorted into value buckets, each sorted
+    // when it is reached
+    let mut below = 0;
+    for t in 0..cells.len() {
+        if cells[t].0 < floor {
+            cells.swap(below, t);
+            below += 1;
+        }
+    }
+    const NB: usize = 64;
+    let mut start = [0u32; NB + 1];
+    if below < cells.len() {
+        let lo = cells[below..].iter().map(|c| c.0).fold(f32::MAX, f32::min);
+        let scale = NB as f32 / (cut - lo).max(1e-6);
+        let key = |v: f32| (((v - lo) * scale) as usize).min(NB - 1);
+        for c in cells[below..].iter() {
+            start[key(c.0) + 1] += 1;
+        }
+        for b in 0..NB {
+            start[b + 1] += start[b];
+        }
+        tmp.clear();
+        tmp.resize(cells.len() - below, (0.0, 0));
+        let mut fill = start;
+        for &c in cells[below..].iter() {
+            let b = key(c.0);
+            tmp[fill[b] as usize] = c;
+            fill[b] += 1;
+        }
+        cells[below..].copy_from_slice(tmp);
+    }
+    let t3 = std::time::Instant::now();
+    slot.resize(DN * DN, u32::MAX);
+    lp.clear();
+    ls.clear();
+    let m = DN - 1;
+    // a cell's region after joining it (the k-th cell, at i)
+    let join = |k: usize, i: usize, slot: &mut [u32], lp: &mut Vec<u32>, ls: &mut Vec<u32>| -> u32 {
+        slot[i] = k as u32;
+        lp.push(k as u32);
+        ls.push(1);
+        let (x, z) = (i & m, i >> LDN);
+        let mut root = k as u32;
+        for (dx, dz) in [(m, m), (0, m), (1, m), (m, 0), (1, 0), (m, 1), (0, 1), (1, 1)] {
+            let j = slot[(((z + dz) & m) << LDN) | ((x + dx) & m)];
+            if j == u32::MAX {
+                continue;
+            }
+            let rj = find(lp, j);
+            if rj != root {
+                let (big, small) = if ls[root as usize] >= ls[rj as usize] { (root, rj) } else { (rj, root) };
+                lp[small as usize] = big;
+                ls[big as usize] += ls[small as usize];
+                root = big;
+            }
+        }
+        ls[root as usize]
+    };
+    let mut largest = 0;
+    for (k, c) in cells[..below].iter().enumerate() {
+        largest = largest.max(join(k, c.1 as usize, slot, lp, ls));
+    }
+    let mut level = None;
+    let mut joined = below;
+    if largest < area {
+        'buckets: for b in 0..NB {
+            let (b0, b1) = (below + start[b] as usize, below + start[b + 1] as usize);
+            cells[b0..b1].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            for (t, c) in cells.iter().enumerate().take(b1).skip(b0) {
+                joined += 1;
+                if join(t, c.1 as usize, slot, lp, ls) >= area {
+                    level = Some(c.0);
+                    break 'buckets;
+                }
+            }
+        }
+    }
+    for &(_, i) in cells.iter() {
+        slot[i as usize] = u32::MAX;
+    }
+    let t4 = std::time::Instant::now();
+    work[2] += joined as u64;
+    for (k, (a, b)) in [(t0, t1), (t1, t2), (t2, t3), (t3, t4)].into_iter().enumerate() {
+        work[3 + k] += (b - a).as_nanos() as u64;
+    }
+    if largest >= area {
+        // `floor` was not below the level after all: every cell in value order
+        return level_at(d, cut, area, f32::NEG_INFINITY, lc);
+    }
+    level
 }
 
 /// The level at which the largest low region (8-connected, wrapping) of a 512-block torus
@@ -765,7 +1053,7 @@ pub struct LCurve {
 /// area not reached below `top` reads `top`).
 #[allow(clippy::too_many_arguments)]
 pub fn lcurve(d: &[f32], top: f32, areas: &[u32], out: &mut [f32], levels: &[f32], sizes: &mut [u32], lc: &mut LCurve) {
-    let LCurve { cells, parent, size, active } = lc;
+    let LCurve { cells, parent, size, active, .. } = lc;
     cells.clear();
     cells.extend(d.iter().enumerate().filter(|&(_, &v)| v < top).map(|(i, &v)| (v, i as u32)));
     cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -819,6 +1107,12 @@ impl Scratch {
     /// their 512-block decimations).
     pub fn tori(&self) -> (&[f32], &[f32]) {
         (&self.d1, &self.d2)
+    }
+
+    /// The last world's largest basin in each torus (cells of the basin grid).
+    pub fn basin_areas(&self) -> (u32, u32) {
+        let max = |b: &[Basin]| b.iter().map(|b| b.area).max().unwrap_or(0);
+        (max(&self.b1), max(&self.b2))
     }
 }
 
