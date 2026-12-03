@@ -401,6 +401,12 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   known 7.3m+ world keeps its island (all 91 the same), the 8m+ ones with 2 cells or more to
   spare; an idle core 0.320 ms a world against 0.307. The fine two-torus bound keeps the 8m+
   islands 0.025 or more inside (-1.090 to -1.144 against -1.065); -1.055 would cost 13%.
+- **150 rough floods a world, not 100** (`keep`, Dec 3 11:00): 2761570128's 7.523m island has
+  its place at a window-count rank of 91 to 95 (a `keep` of 90 loses it, 95 keeps it), 8282389272's
+  7.304m one at 86 to 90: 100 had 5 ranks to spare. 150 costs ~1% (rough floods 0.011 ms a world
+  against 0.008); every known world the same. The rough estimates themselves are safe: with
+  8-connected floods every 6.5m+ island's is 0.986 to 1.052 of its area, so `est_min` 6M measures
+  every island a record could be.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

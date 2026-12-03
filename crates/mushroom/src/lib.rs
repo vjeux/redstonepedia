@@ -56,6 +56,10 @@ pub struct Opts {
     /// (-1.4 lost seed 404107302's 6.579m island, off its basins' line; -1.35 keeps it for 1%
     /// more time; -1.3 costs 5% and its extra places crowd out a 6m+ island).
     pub center_below: f32,
+    /// The places (by window count) whose coarse islands get a rough flood. 150: of the 91 known
+    /// 7.3m+ worlds, 2761570128 (7.523m) has its island's place at a rank of 91 to 95 and
+    /// 8282389272 (7.304m) at 86 to 90 (100, the value before Dec 3 11:00, kept both with 5 ranks
+    /// to spare); 150 costs ~1%.
     pub keep: usize,
     pub measure: usize,
     /// Islands are measured exactly when their rough flood says this many blocks or more: with
@@ -133,7 +137,7 @@ impl Default for Opts {
             pair_below: -1.7,
             tol: 2000.0,
             center_below: -1.35,
-            keep: 100,
+            keep: 150,
             measure: 3,
             est_min: 6_000_000,
             cap: 50_000_000,
