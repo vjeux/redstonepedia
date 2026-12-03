@@ -107,11 +107,12 @@ pub struct Opts {
     pub pre_below2: f32,
     /// The coarse two-torus test after the pre-tests (`coarse_two_tori`; 0: none): the levels at
     /// which the two tori's fields on the 1,024-block grid from octaves 0 and 1 first hold a
-    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 8 cells the 80 known 7.3m+
-    /// islands' worst sum is -0.955 (4406741433, 7.466m; then 10081419073, 7.563m, -0.957), the
-    /// 8m+ ones' -1.037 (the 8.37m record 9460184691): -0.95 stops about 69% of the worlds past
-    /// both pre-tests (`mushroom coarse-phi`; -0.968, the first 35 7.5m+ ones' worst, lost
-    /// 10081419073).
+    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 7 cells the 91 known 7.3m+
+    /// islands' worst sum is -0.984 (4271620683, 7.354m), the 7 8m+ ones' -1.041 (14494097947,
+    /// 8.040m; the 8.37m record 9460184691 -1.102): -0.979 stops about 50% of the worlds past both
+    /// pre-tests (`mushroom coarse-phi`). At 8 cells (-0.95 from 9:30 to 10:46 Dec 3) more stop,
+    /// but that 8.040m island sits at -0.951 there: a bound one step from losing an island a
+    /// record's size.
     pub cphi_area: u32,
     pub cphi_max: f32,
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
@@ -146,8 +147,8 @@ impl Default for Opts {
             pre_below: -0.45,
             pre_area2: 8,
             pre_below2: -0.45,
-            cphi_area: 8,
-            cphi_max: -0.95,
+            cphi_area: 7,
+            cphi_max: -0.979,
             flood8: true,
         }
     }

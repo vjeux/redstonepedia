@@ -386,6 +386,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   the scan. A pre-test on the 2,048-block grid before everything (the second torus 3 cells below
   -0.5 stops 44% at a quarter of the cost) sits exactly at the cutoff for 4 of the 7 8m+ islands:
   dropped.
+- **The coarse two-torus test at 7 cells, not 8** (Dec 3 10:46). The two new 8m+ islands
+  include 14494097947 (8.040m), whose coarse sum at 8 cells is -0.951: 0.001 inside the -0.95
+  bound, where the other six 8m+ islands sit at -1.037 or below. At 7 cells it is -1.041 and the
+  7.3m+ worlds' worst is -0.984 (4271620683, 7.354m): a bound of -0.979 keeps every known 8m+
+  island 0.062 inside it (`mushroom coarse --list`, `coarse-phi`). It stops ~50% of the worlds
+  past the pre-tests against ~57%: an idle core 0.308 ms a world against 0.297 (no coarse test:
+  0.317); every 7.3m+ world the same, 3 more 7.0-7.3m ones kept. The pre-tests' cutoffs hold for
+  the biggest islands: every 8m+ one has 10 or more cells below -0.45 in either torus against
+  their 8.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

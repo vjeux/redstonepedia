@@ -267,6 +267,15 @@ fn main() {
                 let least = p.first().copied().unwrap_or(0);
                 let stopped = |c: u32| r.iter().filter(|&&a| a < c).count() as f64 / r.len().max(1) as f64 * 100.0;
                 println!("level {l:.2}: {} positives' largest {}-block basin from {least} (then {:?}); a cutoff of {least} stops {:.1}% of {} random worlds ({}: {:.1}%, {}: {:.1}%)", p.len(), 1u32 << ls, &p[1..p.len().min(6)], stopped(least), r.len(), least + 1, stopped(least + 1), least + 2, stopped(least + 2));
+                // --list N: the N positives with the fewest cells there, with their islands
+                let list: usize = arg(&args, "--list", 0);
+                if list > 0 {
+                    let best = best_by_seed(&arg(&args, "--seeds-from", String::new()), min_island);
+                    let mut pv: Vec<(u32, i64)> = seeds.iter().enumerate().filter(|(_, s)| s.1).map(|(k, s)| (out[k][j], s.0)).collect();
+                    pv.sort_unstable_by_key(|&(v, s)| (v, std::cmp::Reverse(best.get(&s).map_or(0, |b| b.0))));
+                    let shown: Vec<String> = pv.iter().take(list).map(|&(v, s)| format!("{s} {:.3}m: {v}", best.get(&s).map_or(0, |b| b.0) as f64 / 1e6)).collect();
+                    println!("  the fewest: {}", shown.join(", "));
+                }
                 // with the full first torus's 11 cells below -0.6: how many either test stops
                 let full = levels.len();
                 for c in [least.saturating_sub(1), least] {
