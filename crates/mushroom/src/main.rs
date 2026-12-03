@@ -44,6 +44,8 @@ fn main() {
         pre_area: arg(&args, "--pre-area", d.pre_area),
         pre_below: arg(&args, "--pre-below", d.pre_below),
         pre_area2: arg(&args, "--pre-area2", d.pre_area2),
+        cphi_area: arg(&args, "--cphi-area", d.cphi_area),
+        cphi_max: arg(&args, "--cphi-max", d.cphi_max),
         flood8: arg(&args, "--flood8", d.flood8 as u8) != 0,
     };
     match args.get(1).map(String::as_str) {
@@ -65,7 +67,7 @@ fn main() {
             let quiet = arg(&args, "--quiet", 0u8) != 0;
             // one world per thread at a time, printed in the given order
             let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![WorldRow::default(); seeds.len()]));
-            let prof = Mutex::new([0u64; 13]);
+            let prof = Mutex::new([0u64; 14]);
             // the time stamp counter's rate
             let (c0, i0) = (tick(), Instant::now());
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -187,7 +189,7 @@ fn main() {
             let (base, worlds): (i64, i64) = (arg(&args, "--base", 1), arg(&args, "--worlds", 1000));
             let (below, float): (f32, bool) = (arg(&args, "--below", -0.6), arg(&args, "--float", 0u8) != 0);
             let threads: usize = arg(&args, "--threads", 1);
-            let (next, prof, sum) = (AtomicUsize::new(0), Mutex::new([0u64; 13]), Mutex::new(0u64));
+            let (next, prof, sum) = (AtomicUsize::new(0), Mutex::new([0u64; 14]), Mutex::new(0u64));
             let (c0, i0) = (tick(), Instant::now());
             std::thread::sleep(std::time::Duration::from_millis(50));
             let rate = (tick() - c0) as f64 / i0.elapsed().as_secs_f64();
@@ -270,6 +272,72 @@ fn main() {
                     let either = seeds.iter().enumerate().filter(|&(k, &(_, positive))| !positive && (out[k][j] < c || out[k][full] < 11)).count();
                     println!("  cutoff {c} or the full test: {:.1}% stopped (the full test alone {:.1}%)", either as f64 / r.len().max(1) as f64 * 100.0, seeds.iter().enumerate().filter(|&(k, &(_, positive))| !positive && out[k][full] < 11).count() as f64 / r.len().max(1) as f64 * 100.0);
                 }
+            }
+        }
+        Some("coarse-phi") => {
+            // coarse-phi --seeds-from F1,D2 [--min-island 7300000] [--random-base 9400001]
+            // [--random 20000] [--areas 4,6,8,10,12] [--show 16]: each world's tori on the
+            // 1,024-block grid from octaves 0 and 1 (f32 strip passes), the level at which each
+            // torus's largest basin first reaches each area (`Scratch::coarse_level`); the
+            // positives' (an island of --min-island) worst level sum, and how many of the random
+            // worlds that pass both coarse pre-tests (the worlds a test there would see) are above
+            // it; the --show largest positives' sums
+            let min_island: u64 = arg(&args, "--min-island", 7_300_000);
+            let files = arg(&args, "--seeds-from", String::new());
+            let best = best_by_seed(&files, min_island);
+            let (rb, rn): (i64, i64) = (arg(&args, "--random-base", 9_400_001), arg(&args, "--random", 20_000));
+            let areas: Vec<u32> = arg(&args, "--areas", String::from("4,6,8,10,12")).split(',').map(|a| a.parse().unwrap()).collect();
+            let show: usize = arg(&args, "--show", 16);
+            // the random worlds passing both pre-tests, then every world's levels
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let (next, kept) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut sc = Scratch::default();
+                        while let i @ 0.. = next.fetch_add(1, Ordering::Relaxed) as i64 {
+                            if i >= rn {
+                                break;
+                            }
+                            if sc.pretests(rb + i, &o) {
+                                kept.lock().unwrap().push(rb + i);
+                            }
+                        }
+                    });
+                }
+            });
+            let kept = kept.into_inner().unwrap();
+            let seeds: Vec<(i64, bool)> = best.keys().map(|&s| (s, true)).chain(kept.iter().map(|&s| (s, false))).collect();
+            let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![Vec::new(); seeds.len()]));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut sc = Scratch::default();
+                        sc.coarse_octaves = 2;
+                        while let Some(k) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&k| k < seeds.len()) {
+                            let v: Vec<(f32, f32)> = areas.iter().map(|&a| (sc.coarse_level(seeds[k].0, false, a), sc.coarse_level(seeds[k].0, true, a))).collect();
+                            out.lock().unwrap()[k] = v;
+                        }
+                    });
+                }
+            });
+            let out = out.into_inner().unwrap();
+            println!("{} positives (a {:.1}m+ island), {} of {rn} random worlds pass both pre-tests", best.len(), min_island as f64 / 1e6, kept.len());
+            for (j, &a) in areas.iter().enumerate() {
+                let sum = |k: usize| out[k][j].0 + out[k][j].1;
+                let pk: Vec<usize> = (0..seeds.len()).filter(|&k| seeds[k].1).collect();
+                let worst = pk.iter().map(|&k| sum(k)).fold(f32::MIN, f32::max);
+                let rk: Vec<usize> = (0..seeds.len()).filter(|&k| !seeds[k].1).collect();
+                let stopped = |m: f32| 100.0 * rk.iter().filter(|&&k| sum(k) > m).count() as f64 / rk.len().max(1) as f64;
+                println!("area {a:2}: positives' worst sum {worst:.3}; of the random worlds past the pre-tests a bound there stops {:.1}% (+0.01: {:.1}%, +0.02: {:.1}%, +0.05: {:.1}%)", stopped(worst), stopped(worst + 0.01), stopped(worst + 0.02), stopped(worst + 0.05));
+                let mut by_size = pk.clone();
+                by_size.sort_unstable_by_key(|&k| std::cmp::Reverse(best[&seeds[k].0].0));
+                let top: Vec<String> = by_size.iter().take(show).map(|&k| format!("{:.3}m {:.3}", best[&seeds[k].0].0 as f64 / 1e6, sum(k))).collect();
+                println!("  the largest: {}", top.join(", "));
+                let mut by_sum = pk.clone();
+                by_sum.sort_unstable_by(|&x, &y| sum(y).total_cmp(&sum(x)));
+                let low: Vec<String> = by_sum.iter().take(8).map(|&k| format!("{} {:.3}m {:.3}", seeds[k].0, best[&seeds[k].0].0 as f64 / 1e6, sum(k))).collect();
+                println!("  the worst: {}", low.join(", "));
             }
         }
         Some("island") => {
@@ -371,7 +439,7 @@ fn main() {
             let (area, cut): (u32, f32) = (arg(&args, "--area", 23), arg(&args, "--cut", -0.45));
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
             // both tori of every world, nothing after them
-            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, pair_below: -99.0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, cphi_area: 0, pair_below: -99.0, ..o.clone() };
             // per world: level_at's seconds for both tori, tori where it differs from lcurve,
             // tori where both reached the area
             let (next, out, work) = (AtomicUsize::new(0), Mutex::new((0f64, 0usize, 0usize, 0f32)), Mutex::new([0u64; 7]));
@@ -457,7 +525,7 @@ fn main() {
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);
             // both tori of every world: no world skipped for its basins
-            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pre_area2: 0, cphi_area: 0, ..o.clone() };
             let (rows, next) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
             let t0 = Instant::now();
             std::thread::scope(|s| {

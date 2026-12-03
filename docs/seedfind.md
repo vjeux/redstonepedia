@@ -143,7 +143,8 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 9:00, with the
   filters set by the 7.3m+ islands, both tori's main passes by x classes in fixed point with
   early stops, both tori's coarse pre-tests and lazy seeding: 0.000375 s a world on an idle core,
-  139,200 random worlds on a 174-thread box 0.88-0.90 s.
+  139,200 random worlds on a 174-thread box 0.88-0.90 s. By 9:30, with the coarse two-torus
+  test: 0.000342 s, 0.75-0.80 s.
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -310,6 +311,32 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   cells. The pre-tests 0.143 ms a world against 0.200; 139,200 random worlds on 174 threads
   0.88-0.90 s against 0.97-0.98, an idle core 0.375 ms against 0.436; every known world and
   20,000 random ones the same.
+- **A coarse two-torus test after the pre-tests** (`Opts::cphi_area`, `cphi_max`;
+  `coarse_two_tori`). The worlds both pre-tests let through (9.1%) are 97.5% stopped later, by
+  the 512-block passes and the two-torus test, at ~1.8 ms each. The same test on the coarse
+  fields (the 1,024-block grid from octaves 0 and 1) separates them at about the islands' own
+  size: at 8 cells (8.4M blocks) the level sums of the 65 known 7.3m+ worlds reach -0.955 at
+  worst (4406741433, 7.466m), the four 8m+ ones -1.052 to -1.079 (the 8.258m record 8677882667
+  -1.062, 2653270166 -1.066), and a bound of -0.95 stops ~69% of the worlds past the pre-tests
+  (`mushroom coarse-phi`, f32 strip passes). Unlike area 30 on the 512-block grid (below), the
+  biggest islands sit far inside it: their low-frequency fields are deep where the island is.
+  The second torus's field is stored (`coarse_store`: the pre-test's fixed-point samples as
+  values) and its level found below the pre-test's bound (`level_at_n`, `level_at` for any torus
+  size); the first's is then one pre-test pass below the level the sum leaves. Both take each
+  value GUARD steps lower, so the test never stops a world whose f32 sum passes (a test against
+  the f32 levels). 139,200 random worlds on 174 threads 0.75-0.80 s against 0.87-0.88, an idle
+  core 0.342 ms against 0.373; the 7.3m+ worlds the same, 3 of the 220 7m+ ones lost (7.0-7.2m:
+  14 against 11) and 43 more of the 6.5-7m ones.
+- **Tried and dropped (Dec 3 9:00-9:30):** the isolated-cell drop in the 512-block passes (their
+  labeling 18% cheaper, but filtering rows of 16 words costs as much) and in `level_at` (25,744
+  runs a torus down to 17,915, the labeling 7% cheaper: the runs left are the ones doing the
+  unions); pre-tests on octave 0 alone (as selective at -0.30 / 19 cells, but at that level the
+  labeling costs 0.230 ms a world against 0.141; at -0.40 / 7 cells 2.7%), at -0.475 or -0.5 (the
+  same within the runs' spread); the second torus's pre-test first (it stops more worlds but costs
+  more a pass: 0.39 ms a world against 0.38); skipping the 512-block tests after the pre-tests
+  (`region_min` 0: 1.22 s against 0.89); the coarse test's levels joined in value order from the
+  deepest cell with no labeling first (the first 8-cell region forms late: 0.066 ms a world
+  against 0.044).
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
   Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
   noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17
