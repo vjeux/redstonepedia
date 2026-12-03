@@ -211,14 +211,17 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~170M worlds (seeds 1.., 100000001.. to 700000001.., Dec 2-3):
+The largest islands after ~450M worlds (seeds 1.., 100000001.. to 800000001.., Dec 2-3):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
 | 239916953 | **7,339,520** (300 of 300 cells agree with the server) | 458,720 | /tp 15737818 ~ 29679082 |
 | 300122200 | 7,132,384 (300 of 300 cells agree with the server) | 445,774 | /tp 14646586 ~ 1051406 |
+| 173572776 | 7,121,872 | 445,117 | /tp 1949558 ~ 11375818 |
+| 576129943 | 7,066,176 | 441,636 | /tp -1379738 ~ 16455890 |
 | 539705226 | 7,039,664 | 439,979 | /tp 4526930 ~ -3108206 |
 | 512121952 | 7,022,208 | 438,888 | /tp -26072410 ~ -10963070 |
+| 272182498 | 7,011,072 | 438,192 | /tp 3966550 ~ 21037606 |
 | 501412960 | 6,999,440 | 437,465 | /tp 27462694 ~ 1087894 |
 | 505495641 | 6,920,976 | 432,561 | /tp -19848206 ~ 22361478 |
 | 415193153 | 6,920,288 | 432,518 | /tp -11349302 ~ 1757290 |

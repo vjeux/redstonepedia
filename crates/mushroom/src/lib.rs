@@ -16,7 +16,7 @@
 //! 2. Every pair of basins whose minima sum below -1.7 (-1.8 on the fine grid, whose minima are
 //!    deeper), placed where the world realizes it (per axis, X = u + m P with k X within 2,000
 //!    blocks of the second basin: a table of D m mod P).
-//! 3. A place is kept when the field is below -1.4 at one of the basins or their midpoint, once
+//! 3. A place is kept when the field is below -1.35 at one of the basins or their midpoint, once
 //!    per 1,024-block cell, and scored by its 512-grid cells below the bound.
 //! 4. The 100 best are flooded on the 128-block grid; the 3 largest estimated at 5M+ blocks are
 //!    measured exactly (the game's own continentalness, bit for bit).
@@ -52,6 +52,9 @@ pub struct Opts {
     pub basin_below: f32,
     pub pair_below: f32,
     pub tol: f64,
+    /// A pair's place is kept when the field is below this at one of its basins or their midpoint
+    /// (-1.4 lost seed 404107302's 6.579m island, off its basins' line; -1.35 keeps it for 1%
+    /// more time; -1.3 costs 5% and its extra places crowd out a 6m+ island).
     pub center_below: f32,
     pub keep: usize,
     pub measure: usize,
@@ -94,7 +97,7 @@ impl Default for Opts {
             basin_below: -0.6,
             pair_below: -1.7,
             tol: 2000.0,
-            center_below: -1.4,
+            center_below: -1.35,
             keep: 100,
             measure: 3,
             est_min: 5_000_000,
@@ -803,7 +806,12 @@ fn ccl_row(row: &[f32], z: usize, below: f32, first_row: bool, runs: &mut [Vec<R
             zr = !bits[w2];
         }
         c = if zr == 0 { n } else { (w2 << 6) | zr.trailing_zeros() as usize };
-        let mi = (s0..c).min_by(|&i, &j| row[i].partial_cmp(&row[j]).unwrap()).unwrap();
+        let mut mi = s0;
+        for i in s0 + 1..c {
+            if row[i] < row[mi] {
+                mi = i;
+            }
+        }
         let l = parent.len() as u32;
         parent.push(l);
         lmin.push((row[mi], (z * n + mi) as u32, (c - s0) as u32));
