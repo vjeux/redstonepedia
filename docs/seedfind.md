@@ -561,7 +561,7 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~34B worlds (seeds 1 to 32,700,000,000, parts of the rest to 35.2B;
+The largest islands after ~37B worlds (seeds 1 to 36,200,000,000, parts of the rest to 38.7B;
 Dec 2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
 `mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
 the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
@@ -571,6 +571,7 @@ the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
 | 19751426931 | **8,735,344** | 545,959 | /tp -24386614 ~ -24882210 |
 | 9460184691 | 8,369,360 | 523,085 | /tp -2090450 ~ 27014878 |
 | 26192018135 | 8,357,296 | 522,331 | /tp 28939330 ~ -5752754 |
+| 35461517798 | 8,342,224 | 521,389 | /tp -13238478 ~ -24282882 |
 | 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
 | 29774708272 | 8,243,120 | 515,195 | /tp -19105174 ~ 2271378 |
@@ -582,9 +583,8 @@ the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
 | 32682860357 | 8,082,752 | 505,172 | /tp -21067358 ~ 15008670 |
 | 10707331616 | 8,078,720 | 504,920 | /tp 15263138 ~ 28770458 |
 | 2653270166 | 8,072,416 | 504,526 | /tp -3654070 ~ 19299090 |
-| 17032266663 | 8,050,928 | 503,183 | /tp 4956466 ~ 15894286 |
 
-18 islands of 8m+, 94 of 7.5m+, 711 of 7m+ and 5,298 of 6.5m+. 142 islands have been checked on
+20 islands of 8m+, 104 of 7.5m+, 789 of 7m+ and 5,867 of 6.5m+. 152 islands have been checked on
 the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check --list
 designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees in
 every sampled cell. The record sits well inside every filter: 12 and 13 cells below -0.45 in the
