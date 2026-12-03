@@ -1,7 +1,7 @@
 //! `mushroom scan --base B --worlds W [--step 1] [--threads T] --out F [--min-area 2000000]`:
 //! worlds B, B + step, ... (resumable: F.progress holds seed, largest island, islands measured,
 //! seconds; F every island of at least --min-area: seed area cells chunks x0 x1 z0 z1 lowest x z).
-//! `mushroom world --seed S1,S2,...`: single worlds. `mushroom island --seed S --x X --z Z`: the
+//! `mushroom world --seed S1,S2,...`: single worlds, one per thread. `mushroom island --seed S --x X --z Z`: the
 //! exact island holding a block. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
@@ -40,24 +40,47 @@ fn main() {
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {
-            // world --seed S1,S2,... | --seeds-from F1,F2 [--min-island 6000000]: single worlds
-            // (the files' seeds with an island of --min-island), then how many have one
+            // world --seed S1,S2,... | --seeds-from F1,F2 [--min-island 6000000] [--threads T]:
+            // single worlds, one per thread (the files' seeds with an island of --min-island),
+            // then how many have one
             let min_island: u64 = arg(&args, "--min-island", 6_000_000);
             let seeds: Vec<i64> = match args.iter().any(|a| a == "--seeds-from") {
                 true => file_seeds(&arg(&args, "--seeds-from", String::new()), min_island),
                 false => arg(&args, "--seed", String::from("1")).split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect(),
             };
-            let mut sc = Scratch::default();
-            let (t0, mut found) = (Instant::now(), 0);
-            for &seed in &seeds {
-                let t = Instant::now();
-                let (places, pairs) = scan(seed, &o, &mut sc);
-                let tops: Vec<String> = sc.islands.iter().take(3).map(|i| format!("{:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1])).collect();
-                found += sc.islands.first().is_some_and(|i| i.area() >= min_island) as usize;
-                println!("seed {seed}: {:.3} s, {pairs} pairs, {places} places; {}", t.elapsed().as_secs_f64(), tops.join(", "));
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
+            // one world per thread at a time, printed in the given order
+            let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![(String::new(), false, 0f64); seeds.len()]));
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut sc = Scratch::default();
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&seed) = seeds.get(k) else { break };
+                            let t = Instant::now();
+                            let (places, pairs) = scan(seed, &o, &mut sc);
+                            let secs = t.elapsed().as_secs_f64();
+                            let tops: Vec<String> = sc.islands.iter().take(3).map(|i| format!("{:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1])).collect();
+                            let found = sc.islands.first().is_some_and(|i| i.area() >= min_island);
+                            out.lock().unwrap()[k] = (format!("seed {seed}: {secs:.3} s, {pairs} pairs, {places} places; {}", tops.join(", ")), found, secs);
+                        }
+                    });
+                }
+            });
+            let out = out.into_inner().unwrap();
+            for (l, _, _) in &out {
+                println!("{l}");
             }
-            let secs = t0.elapsed().as_secs_f64();
-            println!("{} worlds in {secs:.2} s ({:.4} s a world), {found} with a {:.1}m+ island", seeds.len(), secs / seeds.len() as f64, min_island as f64 / 1e6);
+            let (wall, busy) = (t0.elapsed().as_secs_f64(), out.iter().map(|r| r.2).sum::<f64>());
+            let found = out.iter().filter(|r| r.1).count();
+            println!(
+                "{} worlds in {wall:.2} s on {threads} threads ({:.4} s a world per thread), {found} with a {:.1}m+ island",
+                seeds.len(),
+                busy / seeds.len() as f64,
+                min_island as f64 / 1e6
+            );
         }
         Some("island") => {
             let mut w = World::default();
