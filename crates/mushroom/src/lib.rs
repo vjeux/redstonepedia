@@ -87,6 +87,14 @@ pub struct Opts {
     pub phi_area: u32,
     pub phi_max: f32,
     pub phi_cap: f32,
+    /// The coarse pre-test (0: off): a world is skipped unless its first torus, on the
+    /// 1,024-block grid from octaves 0 and 1 alone, has a basin of `pre_area` cells below
+    /// `pre_below` (`pretest`). Calibrated on the islands a record could be: the 155 known worlds
+    /// with a 7m+ island (seeds 1 to 5.4B) have 7 or more cells there (the 46 with 7.3m+, 8 or
+    /// more), and 7 stops 64% of random worlds before the 512-block passes (75% with them,
+    /// against their 72%; `mushroom coarse --octaves 2`, which measures the same field in f32).
+    pub pre_area: u32,
+    pub pre_below: f32,
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
     /// 4-connected flood).
     pub flood8: bool,
@@ -115,6 +123,8 @@ impl Default for Opts {
             phi_area: 23,
             phi_max: -1.065,
             phi_cap: -0.50,
+            pre_area: 7,
+            pre_below: -0.45,
             flood8: true,
         }
     }
@@ -362,7 +372,7 @@ impl Oct {
 
 /// Bit i set when chunk[i] < below, for 64 values.
 /// The parts `Scratch::prof` times.
-pub const PROF: [&str; 12] = ["octave tables", "octave tiles", "strips", "torus store", "runs", "basins", "seeding", "two-torus test", "pairs", "window counts", "rough floods", "exact"];
+pub const PROF: [&str; 13] = ["octave tables", "octave tiles", "strips", "torus store", "runs", "basins", "seeding", "two-torus test", "pairs", "window counts", "rough floods", "exact", "pre-test"];
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 use core::arch::x86_64::*;
@@ -757,6 +767,104 @@ impl Cls {
                     _mm512_storeu_si512(out.add(kx * 128 + t / 2) as *mut _, _mm512_permutex2var_epi16(a, ev, b));
                     _mm512_storeu_si512(out.add((kx + 2) * 128 + t / 2) as *mut _, _mm512_permutex2var_epi16(a, od, b));
                 }
+            }
+        }
+    }
+
+    /// `band0w` on the 1,024-block grid (`pretest`): octave 0's x classes 0 and 2 (the even
+    /// samples) of lattice row `iz`'s grid rows `zs` (two of its 4, both even), plus `rest`
+    /// (octave 1 alone at those classes: 2 rows of 2 classes by 128 cells, `row_abw1`), as
+    /// below-`below` bits of the 512-cell rows (8 words; class 2 k at cell j is coarse cell
+    /// 2 j + k), for the torus half `half` (`abw`'s slots, classes 0 and 2 only).
+    fn band0c(&mut self, iz: i32, zs: [usize; 2], half: usize, rest: &[i16], below: i16, bits: &mut [[u64; 8]; 2]) {
+        assert!(rest.len() == 2 * 256);
+        let base = half * 2048;
+        if self.abw_iz[half] != iz {
+            self.hash4::<true>(iz);
+            for kx in [0, 2] {
+                let (kt, gt) = self.tabsw(kx);
+                for t in (0..256).step_by(32) {
+                    let (a, b) = self.ab32(&kt, &gt, kx, t);
+                    // SAFETY: abw holds 2 halves of 4 classes of (A, B) by 256 cells
+                    unsafe {
+                        _mm512_storeu_si512(self.abw.as_mut_ptr().add(base + kx * 512 + t) as *mut _, a);
+                        _mm512_storeu_si512(self.abw.as_mut_ptr().add(base + kx * 512 + 256 + t) as *mut _, b);
+                    }
+                }
+            }
+        }
+        let next = (iz + 1) & 255;
+        self.hash4::<true>(next);
+        *bits = [[0; 8]; 2];
+        // SAFETY: abw as above; rest holds 2 rows of 2 classes by 128 cells (period 128)
+        unsafe {
+            let lim = _mm512_set1_epi16(below);
+            for (ci, kx) in [0usize, 2].into_iter().enumerate() {
+                let (kt, gt) = self.tabsw(kx);
+                let co = zs.map(|z| self.coefw[z % 4].map(|x| _mm512_set1_epi16(x)));
+                let dep = 0x5555_5555_5555_5555u64 << ci;
+                for t in (0..256).step_by(32) {
+                    let (pa, pb) = (self.abw.as_mut_ptr().add(base + kx * 512 + t), self.abw.as_mut_ptr().add(base + kx * 512 + 256 + t));
+                    let (a0, b0) = (_mm512_loadu_si512(pa as *const _), _mm512_loadu_si512(pb as *const _));
+                    let (a1, b1) = self.ab32(&kt, &gt, kx, t);
+                    for (r, c) in co.iter().enumerate() {
+                        let v = _mm512_add_epi16(_mm512_add_epi16(_mm512_mulhrs_epi16(c[0], a0), _mm512_mulhrs_epi16(c[1], b0)), _mm512_add_epi16(_mm512_mulhrs_epi16(c[2], a1), _mm512_mulhrs_epi16(c[3], b1)));
+                        let s = _mm512_add_epi16(v, _mm512_loadu_si512(rest.as_ptr().add(r * 256 + ci * 128 + (t & 127)) as *const _));
+                        bits[r][t / 32] |= _pdep_u64(_mm512_cmplt_epi16_mask(s, lim) as u64, dep);
+                    }
+                    _mm512_storeu_si512(pa as *mut _, a1);
+                    _mm512_storeu_si512(pb as *mut _, b1);
+                }
+            }
+        }
+        self.abw_iz[half] = next;
+    }
+
+    /// Octave 1's row of an even grid row `z` on the 1,024-block grid (`pretest`): its x class 0
+    /// alone (the even samples), split into even and odd cells (octave 0's classes 0 and 2) into
+    /// `out` (2 classes by 128 cells); its slots hold class 0 only.
+    fn row_abw1(&mut self, z: usize, out: &mut [i16]) {
+        assert!(out.len() == 256);
+        let iz = ((z as f64 * self.zm + self.zo).floor() as i64 & 255) as i32;
+        let next = (iz + 1) & 255;
+        let fill = |s: &mut Self, slot: usize, row: i32| {
+            s.hash4::<true>(row);
+            let (kt, gt) = s.tabsw(0);
+            for t in (0..256).step_by(32) {
+                let (a, b) = s.ab32(&kt, &gt, 0, t);
+                // SAFETY: abw holds 2 slots of 4 classes of (A, B) by 256 cells
+                unsafe {
+                    _mm512_storeu_si512(s.abw.as_mut_ptr().add(slot * 2048 + t) as *mut _, a);
+                    _mm512_storeu_si512(s.abw.as_mut_ptr().add(slot * 2048 + 256 + t) as *mut _, b);
+                }
+            }
+            s.abw_iz[slot] = row;
+        };
+        let cur = if self.abw_iz[0] == iz {
+            0
+        } else if self.abw_iz[1] == iz {
+            1
+        } else {
+            fill(self, 0, iz);
+            0
+        };
+        if self.abw_iz[1 - cur] != next {
+            fill(self, 1 - cur, next);
+        }
+        let c = self.coefw[z % 2].map(|x| {
+            // SAFETY: no preconditions
+            unsafe { _mm512_set1_epi16(x) }
+        });
+        // SAFETY: abw as above; out holds 2 classes of 128 cells
+        unsafe {
+            let (p0, p1) = (self.abw.as_ptr().add(cur * 2048), self.abw.as_ptr().add((1 - cur) * 2048));
+            let ld = |p: *const i16| _mm512_loadu_si512(p as *const _);
+            let class = |t: usize| _mm512_add_epi16(_mm512_add_epi16(_mm512_mulhrs_epi16(c[0], ld(p0.add(t))), _mm512_mulhrs_epi16(c[1], ld(p0.add(256 + t)))), _mm512_add_epi16(_mm512_mulhrs_epi16(c[2], ld(p1.add(t))), _mm512_mulhrs_epi16(c[3], ld(p1.add(256 + t)))));
+            let (ev, od) = (_mm512_loadu_si512(EVEN16.as_ptr() as *const _), _mm512_loadu_si512(ODD16.as_ptr() as *const _));
+            for t in (0..256).step_by(64) {
+                let (a, b) = (class(t), class(t + 32));
+                _mm512_storeu_si512(out.as_mut_ptr().add(t / 2) as *mut _, _mm512_permutex2var_epi16(a, ev, b));
+                _mm512_storeu_si512(out.as_mut_ptr().add(128 + t / 2) as *mut _, _mm512_permutex2var_epi16(a, od, b));
             }
         }
     }
@@ -1289,11 +1397,13 @@ pub struct Scratch {
     /// every filter.
     pub stage: u8,
     /// Time stamp counts spent in each part (`PROF`), over all worlds so far.
-    pub prof: [u64; 12],
+    pub prof: [u64; 13],
     /// The 512-block tori strip by strip as on other grids (the tests compare the two).
     pub slow: bool,
     /// The passes for the basins' areas alone in f32, not fixed point (the tests compare them).
     pub float_bits: bool,
+    /// The strip passes' octaves (0: all four; `mushroom coarse`).
+    pub coarse_octaves: usize,
     cls: Vec<Cls>,
     octs: Vec<Oct>,
     abef: Vec<f32>,
@@ -1452,7 +1562,7 @@ fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32)
 /// always stores and labels, with minima). A pass for the areas alone (no store, no minima)
 /// stops once a component has `stop` cells, returning u32::MAX (its basins are then unfinished).
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool, basins: bool, minima: bool, stop: u32) -> u32 {
-    let Scratch { world, octs, cls, abef, strip, tiles, tilesw, d1, d2, runs, runs2, o1b, o1bw, parent, lmin, b1, b2, prof, slow, float_bits, .. } = sc;
+    let Scratch { world, octs, cls, abef, strip, tiles, tilesw, d1, d2, runs, runs2, o1b, o1bw, parent, lmin, b1, b2, prof, slow, float_bits, coarse_octaves, .. } = sc;
     let t0 = tick();
     let (d, out) = if second { (d2, b2) } else { (d1, b1) };
     let (s, n) = (1i64 << LS, (P >> LS) as usize);
@@ -1605,7 +1715,7 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
         abef.resize(4 * n, 0.0);
         for (i, o) in octs.iter_mut().enumerate() {
             let (a, b, f, w) = world.cont.octave(i);
-            o.prepare(if second { b } else { a }, f, w, s, n >> i);
+            o.prepare(if second { b } else { a }, f, w * (*coarse_octaves == 0 || i < *coarse_octaves) as u8 as f32, s, n >> i);
         }
         let t1 = tick();
         prof[0] += t1 - t0;
@@ -1629,7 +1739,8 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
                 let z = (rs + r) & (n - 1);
                 let row = &strip[r * n..(r + 1) * n];
                 let t4 = tick();
-                if z % dec == 0 {
+                // (a grid coarser than the store's has none: `coarse_basins`)
+                if dec > 0 && z % dec == 0 {
                     for (c, v) in d[(z / dec) << LDN..][..DN].iter_mut().enumerate() {
                         *v = q(row[c * dec]);
                     }
@@ -1669,6 +1780,70 @@ fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool,
     }
     // (sorted by depth only for a world that gets to its pairs: `scan`)
     prof[5] += tick() - t6;
+    largest
+}
+
+/// The coarse pre-test of a torus (`Opts::pre_area`): its largest basin below `below` on the
+/// 1,024-block grid, from octaves 0 and 1 alone, in cells of that grid; u32::MAX once one reaches
+/// `stop` (the pass then ends). The grid's samples are the 512-block grid's even rows and
+/// columns, so the passes are the fixed-point ones (`Cls::band0c`, `row_abw1`) on those samples
+/// alone, the halves side by side as in `torus`, the bound GUARD steps up: never fewer cells below
+/// it than in f32, so never a smaller basin than the f32 field the calibration measured
+/// (`mushroom coarse --octaves 2`; the tests compare the two).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+fn pretest(sc: &mut Scratch, second: bool, below: f32, stop: u32) -> u32 {
+    const NC: usize = 512;
+    let Scratch { world, cls, strip, runs, runs2, o1bw, parent, lmin, prof, .. } = sc;
+    let t0 = tick();
+    parent.clear();
+    lmin.clear();
+    cls.resize_with(4, Cls::default);
+    for (i, c) in cls.iter_mut().enumerate().take(2) {
+        let (a, b, f, w) = world.cont.octave(i);
+        c.prepare(if second { b } else { a }, f, w);
+    }
+    let below16 = ((below * FX).floor() as i32 + GUARD).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let n = (P >> 9) as usize;
+    let (zm, zo) = (cls[0].zm, cls[0].zo);
+    let zz = |z: usize| z as f64 * zm + zo;
+    // bands of octave 0's lattice rows from r0 (as `torus`); their even grid rows
+    let r0 = (0..4).find(|&r| zz(r).floor() != zz(0).floor()).unwrap_or(0);
+    let e = r0 & 1;
+    strip.resize(n, 0.0);
+    o1bw.resize(2 * 256, 0);
+    let mut wb = [[0u64; 8]; 2];
+    for b in 0..n / 8 {
+        let za = r0 + 4 * b;
+        let zs = [(za + e) & (n - 1), (za + e + 2) & (n - 1)];
+        // octave 1 repeats every 512 grid rows: its rows serve both halves
+        for (r, &z) in zs.iter().enumerate() {
+            cls[1].row_abw1(z, &mut o1bw[r * 256..][..256]);
+        }
+        for h in 0..2 {
+            let zh = zs.map(|z| (z + h * 512) & (n - 1));
+            let iz = (zz((za + h * 512) & (n - 1)).floor() as i64 & 255) as i32;
+            cls[0].band0c(iz, zh, h, o1bw, below16, &mut wb);
+            let runs = if h == 0 { &mut *runs } else { &mut *runs2 };
+            for (r, rb) in wb.iter().enumerate() {
+                if ccl_row::<false>(&strip[..NC], rb, zh[r] / 2, b == 0 && r == 0, runs, parent, lmin) >= stop {
+                    prof[12] += tick() - t0;
+                    return u32::MAX;
+                }
+            }
+        }
+    }
+    // the halves meet (as in `torus`)
+    join_rows(&runs2[2], &runs[0], parent, NC as u32);
+    join_rows(&runs[2], &runs2[0], parent, NC as u32);
+    for l in 0..parent.len() as u32 {
+        let r = find(parent, l);
+        if r != l {
+            let a = lmin[l as usize].2;
+            lmin[r as usize].2 += a;
+        }
+    }
+    let largest = (0..parent.len()).filter(|&l| parent[l] == l as u32).map(|l| lmin[l].2).max().unwrap_or(0);
+    prof[12] += tick() - t0;
     largest
 }
 
@@ -1860,6 +2035,11 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // cells (the area then unknown: u32::MAX)
     let defer = o.coarse && !sc.slow && cfg!(all(target_arch = "x86_64", target_feature = "avx512vbmi"));
     let stop = if defer && need > 0 { need } else { u32::MAX };
+    // the coarse pre-test of the first torus (`Opts::pre_area`)
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
+    if defer && o.pre_area > 0 && pretest(sc, false, o.pre_below, o.pre_area) < o.pre_area {
+        return (0, 0);
+    }
     let a1 = if o.coarse { torus::<9>(sc, false, o.basin_below, !defer, true, !defer, stop) } else { torus::<7>(sc, false, o.basin_below, true, true, true, u32::MAX) };
     if a1 < need {
         return (0, 0);
@@ -2324,6 +2504,21 @@ impl Scratch {
         let max = |b: &[Basin]| b.iter().map(|b| b.area).max().unwrap_or(0);
         (max(&self.b1), max(&self.b2))
     }
+
+    /// World `seed`'s two tori as the passes for the basins' areas alone make them (no early
+    /// stop: every row; fixed point unless `float_bits`), for timing them (`mushroom tori`):
+    /// each torus's largest basin below `below`.
+    pub fn area_passes(&mut self, seed: i64, below: f32) -> (u32, u32) {
+        self.world.seed(seed);
+        (torus::<9>(self, false, below, false, true, false, u32::MAX), torus::<9>(self, true, below, false, true, false, u32::MAX))
+    }
+
+    /// World `seed`'s two tori on the 1,024-block grid (strip by strip): each one's largest basin
+    /// below `below`, in 1,024-block cells (`mushroom coarse`).
+    pub fn coarse_basins(&mut self, seed: i64, below: f32) -> (u32, u32) {
+        self.world.seed(seed);
+        (torus::<10>(self, false, below, true, true, true, u32::MAX), torus::<10>(self, true, below, true, true, true, u32::MAX))
+    }
 }
 
 #[cfg(test)]
@@ -2436,6 +2631,27 @@ mod tests {
             }
         }
         assert!(cells > 0 && extra * 20 < cells, "the guard added {extra} cells to f32's {cells}");
+    }
+
+    #[test]
+    fn the_pretest_holds_the_f32_coarse_basins() {
+        // the fast pre-test (fixed point, the 512-block grid's even samples, its bound GUARD
+        // steps up) against the f32 strip passes on the 1,024-block grid that calibrated it: never
+        // a smaller largest basin, and a stop at that basin's area always reached
+        let mut sc = Scratch::default();
+        let mut strip = Scratch { coarse_octaves: 2, ..Scratch::default() };
+        for seed in [1, 4025, 300122200, 239916953, 2653270166, 5191938938] {
+            sc.world.seed(seed);
+            strip.world.seed(seed);
+            for second in [false, true] {
+                for below in [-0.45f32, -0.6] {
+                    let a = torus::<10>(&mut strip, second, below, true, true, true, u32::MAX);
+                    let b = pretest(&mut sc, second, below, u32::MAX);
+                    assert!(b >= a && b <= a + a / 4 + 2, "seed {seed}, torus {}, below {below}: the pre-test's largest basin {b}, f32's {a}", second as u8 + 1);
+                    assert_eq!(pretest(&mut sc, second, below, a.max(1)), u32::MAX, "seed {seed}, torus {}, below {below}: no stop at {a} cells", second as u8 + 1);
+                }
+            }
+        }
     }
 
     #[test]

@@ -140,10 +140,10 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   idle core against 0.096 before; the first window counts on the 1,024-block grid: 0.025 s.
   After the filters, the class noise and the store below (Dec 3): 0.0021 s a world on an idle
   core; a shared 176-thread Zen 4 box scans ~105M worlds an hour, a 160-thread Zen 5 one ~170M
-  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 7:55, with the
-  filters set by the 7.3m+ islands and both tori's main passes by x classes in fixed point with
-  early stops: 0.00072 s a world on an idle core, 139,200 random worlds on a 174-thread box
-  1.55-1.59 s.
+  (140,800 random worlds on the dev box's 176 threads: 4.7-5.0 s). By Dec 3 8:20, with the
+  filters set by the 7.3m+ islands, both tori's main passes by x classes in fixed point with
+  early stops and a coarse pre-test: 0.00058 s a world on an idle core, 139,200 random worlds on
+  a 174-thread box 1.21-1.28 s (the five scan boxes ~2.2B worlds an hour in all).
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -232,7 +232,9 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   with no shuffles (the noise 15% slower: each row then reads its 4 sums, 16 KB, where the 4 rows
   of a band share them in registers); labeling the tori just above the cap (-0.499, 23 cells,
   which the two-torus test implies: 85% of worlds stop at the first torus against 74%, but the
-  basin pass at -0.5 has twice the runs and labels, 10% slower in all).
+  basin pass at -0.5 has twice the runs and labels, 10% slower in all); a run that starts a
+  component waiting for the next row to touch it before it takes a label (82% of runs start one,
+  most never touched: no gain, the run loop's branches cost more than the labels).
 - **The first torus without its runs' lowest cells**: only the 0.24% of worlds that reach their
   pairs need the first torus's basin minima, so its main pass skips them (`ccl_row::<false>`) and
   those worlds label it again: the basin pass 8% faster, 2% in all.
@@ -275,6 +277,20 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   1.84-1.86, an idle core 0.72 ms a world against 0.80; 342 worlds past the filters against 334
   (the 11-cell tests a little looser), the 39 known 7.3m+ worlds the same, 2 more of the 954
   6.5m+ ones found.
+- **A coarse pre-test** (`Opts::pre_area`, `pretest`): a big island needs its first torus low
+  over a broad area, and the 1,024-block grid from octaves 0 and 1 alone (octaves 2 and 3 are a
+  third of the field's weight, detail a 1,024-block cell averages out) says so for a quarter of
+  the samples. `mushroom coarse --octaves 2` measured it (f32, the strip passes): the 155 known
+  worlds with a 7m+ island (seeds 1 to 5.4B) have a basin of 7 or more of its cells below -0.45
+  (the 46 with 7.3m+, 8 or more), and 7 stops 64% of random worlds before any 512-block pass
+  (75% with those passes, against their 72%; -0.5 or -0.4 stop fewer, octaves 0-2 fewer too).
+  The pre-test makes those samples as the main passes do (fixed point, the 512-block grid's even
+  rows and columns: `Cls::band0c`, `row_abw1` for octave 1's even class alone, the halves side by
+  side sharing octave 1's rows), its bound GUARD steps up, so its basins are never smaller than
+  f32's (a test compares the two on 6 worlds, both tori, two bounds), and stops at the first
+  component of 7 cells. 1.23x in all: 139,200 random worlds on 174 threads 1.21-1.28 s against
+  1.52-1.57, an idle core 0.584 ms a world against 0.71 (the pre-test 0.135); the 1,121 known
+  worlds with a 6.5m+ island (155 with 7m+) come out exactly as before.
 - **Where the time goes** (`mushroom world` prints it, from the time stamp counter; ms a world,
   Dec 3, 4,000 random worlds on an idle core / 139,200 on 174 threads, with `region_min` 11): the
   noise 0.62 / 1.75 (octave 0's band sums 0.22 / 0.63, octave 1 and the other octaves' sum 0.17

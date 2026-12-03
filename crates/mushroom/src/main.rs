@@ -41,6 +41,8 @@ fn main() {
         phi_area: arg(&args, "--phi-area", d.phi_area),
         phi_max: arg(&args, "--phi-max", d.phi_max),
         phi_cap: arg(&args, "--phi-cap", d.phi_cap),
+        pre_area: arg(&args, "--pre-area", d.pre_area),
+        pre_below: arg(&args, "--pre-below", d.pre_below),
         flood8: arg(&args, "--flood8", d.flood8 as u8) != 0,
     };
     match args.get(1).map(String::as_str) {
@@ -62,7 +64,7 @@ fn main() {
             let quiet = arg(&args, "--quiet", 0u8) != 0;
             // one world per thread at a time, printed in the given order
             let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![WorldRow::default(); seeds.len()]));
-            let prof = Mutex::new([0u64; 12]);
+            let prof = Mutex::new([0u64; 13]);
             // the time stamp counter's rate
             let (c0, i0) = (tick(), Instant::now());
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -177,6 +179,93 @@ fn main() {
                 }
             }
         }
+        Some("tori") => {
+            // tori --base B --worlds N [--below -0.6] [--float 1] [--threads T]: both tori of
+            // each world as the passes for the basins' areas alone make them, every row (no
+            // early stop), fixed point unless --float: their time, by part (`Scratch::prof`)
+            let (base, worlds): (i64, i64) = (arg(&args, "--base", 1), arg(&args, "--worlds", 1000));
+            let (below, float): (f32, bool) = (arg(&args, "--below", -0.6), arg(&args, "--float", 0u8) != 0);
+            let threads: usize = arg(&args, "--threads", 1);
+            let (next, prof, sum) = (AtomicUsize::new(0), Mutex::new([0u64; 13]), Mutex::new(0u64));
+            let (c0, i0) = (tick(), Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let rate = (tick() - c0) as f64 / i0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut sc = Scratch::default();
+                        sc.float_bits = float;
+                        let mut areas = 0u64;
+                        while let i @ 0.. = next.fetch_add(1, Ordering::Relaxed) as i64 {
+                            if i >= worlds {
+                                break;
+                            }
+                            let (a, b) = sc.area_passes(base + i, below);
+                            areas += (a + b) as u64;
+                        }
+                        *sum.lock().unwrap() += areas;
+                        let mut p = prof.lock().unwrap();
+                        for (t, v) in p.iter_mut().zip(sc.prof) {
+                            *t += v;
+                        }
+                    });
+                }
+            });
+            let secs = t0.elapsed().as_secs_f64();
+            let p = prof.into_inner().unwrap();
+            let ms = |c: u64| c as f64 / rate * 1e3 / worlds as f64;
+            let parts: Vec<String> = PROF.iter().zip(p).filter(|(_, c)| *c > 0).map(|(n, c)| format!("{n} {:.3}", ms(c))).collect();
+            println!("{worlds} worlds' tori in {secs:.2} s on {threads} threads ({}; largest basins summed {})", if float { "f32" } else { "fixed point" }, sum.into_inner().unwrap());
+            println!("  ms a world: {} (total {:.3})", parts.join(", "), ms(p.iter().sum()));
+        }
+        Some("coarse") => {
+            // coarse --seeds-from F1,D2 [--min-island 7300000] [--random-base B] [--random N]
+            // [--levels -0.7,-0.6,-0.5]: each world's first torus on the 1,024-block grid, its
+            // largest basin below each level: the positives' (worlds with an island of
+            // --min-island) least against the random worlds' (how many a cutoff there stops)
+            let min_island: u64 = arg(&args, "--min-island", 7_300_000);
+            let pos = file_seeds(&arg(&args, "--seeds-from", String::new()), min_island);
+            let (rb, rn): (i64, i64) = (arg(&args, "--random-base", 9_400_001), arg(&args, "--random", 5000));
+            let levels: Vec<f32> = arg(&args, "--levels", String::from("-0.7,-0.6,-0.5")).split(',').map(|a| a.parse().unwrap()).collect();
+            // --octaves K: the first K octaves only (0: all four)
+            let octaves: usize = arg(&args, "--octaves", 0);
+            let seeds: Vec<(i64, bool)> = pos.iter().map(|&s| (s, true)).chain((rb..rb + rn).map(|s| (s, false))).collect();
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(seeds.len());
+            let (next, out) = (AtomicUsize::new(0), Mutex::new(vec![Vec::new(); seeds.len()]));
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut sc = Scratch::default();
+                        sc.coarse_octaves = octaves;
+                        while let Some(&(seed, _)) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let k = seeds.iter().position(|&(t, _)| t == seed).unwrap();
+                            let mut v: Vec<u32> = levels.iter().map(|&l| sc.coarse_basins(seed, l).0).collect();
+                            // and the full first torus's largest -0.6 basin (512-block cells)
+                            v.push(sc.area_passes(seed, -0.6).0);
+                            out.lock().unwrap()[k] = v;
+                        }
+                    });
+                }
+            });
+            let out = out.into_inner().unwrap();
+            for (j, l) in levels.iter().enumerate() {
+                let (mut p, mut r): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+                for (k, &(_, positive)) in seeds.iter().enumerate() {
+                    if positive { &mut p } else { &mut r }.push(out[k][j]);
+                }
+                p.sort_unstable();
+                let least = p.first().copied().unwrap_or(0);
+                let stopped = |c: u32| r.iter().filter(|&&a| a < c).count() as f64 / r.len().max(1) as f64 * 100.0;
+                println!("level {l:.2}: {} positives' largest 1,024-block basin from {least} (then {:?}); a cutoff of {least} stops {:.1}% of {} random worlds ({}: {:.1}%, {}: {:.1}%)", p.len(), &p[1..p.len().min(6)], stopped(least), r.len(), least + 1, stopped(least + 1), least + 2, stopped(least + 2));
+                // with the full first torus's 11 cells below -0.6: how many either test stops
+                let full = levels.len();
+                for c in [least.saturating_sub(1), least] {
+                    let either = seeds.iter().enumerate().filter(|&(k, &(_, positive))| !positive && (out[k][j] < c || out[k][full] < 11)).count();
+                    println!("  cutoff {c} or the full test: {:.1}% stopped (the full test alone {:.1}%)", either as f64 / r.len().max(1) as f64 * 100.0, seeds.iter().enumerate().filter(|&(k, &(_, positive))| !positive && out[k][full] < 11).count() as f64 / r.len().max(1) as f64 * 100.0);
+                }
+            }
+        }
         Some("island") => {
             let mut w = World::default();
             w.seed(arg(&args, "--seed", 0i64));
@@ -276,7 +365,7 @@ fn main() {
             let (area, cut): (u32, f32) = (arg(&args, "--area", 23), arg(&args, "--cut", -0.45));
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(seeds.len().max(1));
             // both tori of every world, nothing after them
-            let o = Opts { region_min: 0, phi_area: 0, pair_below: -99.0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, pair_below: -99.0, ..o.clone() };
             // per world: level_at's seconds for both tori, tori where it differs from lcurve,
             // tori where both reached the area
             let (next, out, work) = (AtomicUsize::new(0), Mutex::new((0f64, 0usize, 0usize, 0f32)), Mutex::new([0u64; 7]));
@@ -359,7 +448,7 @@ fn main() {
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             eprintln!("{} worlds ({} from the files), {threads} threads", seeds.len(), seeds.len() - rn as usize);
             // both tori of every world: no world skipped for its basins
-            let o = Opts { region_min: 0, phi_area: 0, ..o.clone() };
+            let o = Opts { region_min: 0, phi_area: 0, pre_area: 0, ..o.clone() };
             let (rows, next) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
             let t0 = Instant::now();
             std::thread::scope(|s| {
