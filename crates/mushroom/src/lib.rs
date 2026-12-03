@@ -72,10 +72,10 @@ pub struct Opts {
     /// 1,024-block count (0: all).
     pub prescore: usize,
     /// A world is skipped unless each torus has a basin of at least this many 512-block cells
-    /// (the first torus is tested before the second is computed). 11 since the record reached
-    /// 8.07m: every one of the 16 known worlds with a 7.5m+ island has 11 or more in both tori
-    /// (one 7.3m+ island of 32 has 10), and the first torus alone then drops 73.7% of random
-    /// worlds against 64.2%.
+    /// (the first torus is tested before the second is computed). 10, the minimum of the 91 known
+    /// 7.3m+ worlds (3271019370, 7.497m, has 10 in its first torus; the 8m+ ones have 12 or more
+    /// in both tori). 11, set by the 16 7.5m+ worlds known then (Dec 2), lost that 7.497m world
+    /// and left an 8.040m one (14494097947: 12) one cell from the cutoff; 10 costs ~4%.
     pub region_min: u32,
     /// The two-torus test (0: off): a world is skipped unless the levels at which each torus's
     /// largest low region first reaches `phi_area` 512-block cells sum to at most `phi_max`, each
@@ -139,7 +139,7 @@ impl Default for Opts {
             cap: 50_000_000,
             coarse: true,
             prescore: 4000,
-            region_min: 11,
+            region_min: 10,
             phi_area: 23,
             phi_max: -1.065,
             phi_cap: -0.50,

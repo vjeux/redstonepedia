@@ -395,6 +395,12 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   0.317); every 7.3m+ world the same, 3 more 7.0-7.3m ones kept. The pre-tests' cutoffs hold for
   the biggest islands: every 8m+ one has 10 or more cells below -0.45 in either torus against
   their 8.
+- **`region_min` 10, not 11** (Dec 3 10:52): 11 was set by the 16 7.5m+ worlds known on Dec 2;
+  the 91 known 7.3m+ ones include 3271019370 (7.497m) with a 10-cell first-torus basin, which 11
+  lost, and 14494097947 (8.040m) has 12 in its second torus, one from the cutoff. At 10 every
+  known 7.3m+ world keeps its island (all 91 the same), the 8m+ ones with 2 cells or more to
+  spare; an idle core 0.320 ms a world against 0.307. The fine two-torus bound keeps the 8m+
+  islands 0.025 or more inside (-1.090 to -1.144 against -1.065); -1.055 would cost 13%.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors
