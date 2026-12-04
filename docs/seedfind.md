@@ -516,6 +516,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   quarter of the samples would cost ~40% of the pre-test: under 5% saved. Measuring rough floods
   of 5M (`est_min`) finds 86.0% of the 8m+ moves, but an exact flood takes ~0.3 s per 5m island:
   more than it finds.
+- **The second two-torus test's margin, big pairs alone** (bin48, Dec 4 01:33-01:40). What the
+  second two-torus test costs when loosened is the normal pairs of the worlds it lets through
+  (window counts and rough floods, ~29 ms each), not the big pairs, which are few. So a world
+  whose sum at 36 cells is above -0.93 but at most -0.895 (`big_phi_max2`) now goes on with its
+  big pairs alone and at most 10 rough floods (`big_keep`): 89.9% of the 8.4m+ moves against
+  85.8% (8m+: 85.7% against 83.9%; 32 moves each), one more of the 223 known 7.5m+ islands at its
+  own place (215), and no measurable cost (1,392,000 random worlds, four interleaved runs:
+  4.90-5.14 s against 4.87-5.13; on an idle core the rough floods 0.003 ms a world as before,
+  0.006 with 150 of them).
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

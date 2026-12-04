@@ -58,6 +58,8 @@ fn main() {
         big_tol: arg(&args, "--big-tol", d.big_tol),
         big_center: arg(&args, "--big-center", d.big_center),
         big_pair: arg(&args, "--big-pair", d.big_pair),
+        big_phi_max2: arg(&args, "--big-phi-max2", d.big_phi_max2),
+        big_keep: arg(&args, "--big-keep", d.big_keep),
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {

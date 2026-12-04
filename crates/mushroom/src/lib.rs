@@ -162,6 +162,18 @@ pub struct Opts {
     /// others). -1.6 finds 86.6% of the moved 8m+ islands against 84.8% for ~2% more time: a
     /// wash (docs/seedfind.md), so it is `pair_below`'s.
     pub big_pair: f32,
+    /// A world whose second two-torus sum is above `phi_max2` but at most this goes on with its
+    /// big pairs alone (no others: those cost the ~29 ms a world past the filters), so the big
+    /// islands just outside the bound are still looked for. -0.895 finds 89.9% of the moved
+    /// 8.4m+ islands against 85.8% (8m+: 85.7% against 83.9%; -0.88 and -0.85 the same) at no
+    /// measurable cost with `big_keep` 10 (four interleaved runs of 1,392,000 random worlds:
+    /// 4.90-5.14 s against 4.87-5.13), and finds one more of the 223 known 7.5m+ islands at its
+    /// own place (215).
+    pub big_phi_max2: f32,
+    /// The rough floods of a world that goes on with its big pairs alone (`big_phi_max2`;
+    /// `keep` for the others): 150 made the margin's worlds' floods cost ~1.5% (0.006 ms a world
+    /// against 0.003); 20 finds the same, 8 one move fewer of the 8m+ islands' 1,344, 3 four.
+    pub big_keep: usize,
 }
 
 impl Default for Opts {
@@ -202,6 +214,8 @@ impl Default for Opts {
             big_tol: 5000.0,
             big_center: -1.2,
             big_pair: -1.7,
+            big_phi_max2: -0.895,
+            big_keep: 10,
         }
     }
 }
@@ -2486,7 +2500,7 @@ impl Coarse8 {
 /// cap): read from its store when it has one (`stored2`), else tested by a pass for its areas
 /// alone below that cut (one store step up, past the store's rounding: never fewer worlds), which
 /// stops at the first region of the area.
-fn two_tori(o: &Opts, (phi_area, phi_max, phi_cap): (u32, f32, f32), a1: u32, a2: u32, stored2: bool, sc: &mut Scratch) -> bool {
+fn two_tori(o: &Opts, (phi_area, phi_max, phi_cap): (u32, f32, f32), a1: u32, a2: u32, stored2: bool, sc: &mut Scratch) -> Option<f32> {
     // a torus whose -0.6 basins are all smaller than the area reaches it above -0.6; a torus
     // whose pass kept no minima has no known minimum
     let floor = |a: u32| if a < phi_area { o.basin_below } else { f32::NEG_INFINITY };
@@ -2500,21 +2514,20 @@ fn two_tori(o: &Opts, (phi_area, phi_max, phi_cap): (u32, f32, f32), a1: u32, a2
     let t = tick();
     let l1 = level_at(&sc.d1, (phi_max - l2_lo).min(phi_cap), phi_area, floor(a1), &mut sc.lc);
     sc.prof[7] += tick() - t;
-    let Some(l1) = l1 else {
-        return false;
-    };
+    let l1 = l1?;
     let cut = (phi_max - l1).min(phi_cap);
     if !stored2 {
         // (in f32: fixed point's guard would move the cut 0.005, beyond the calibration's margin)
         let fb = std::mem::replace(&mut sc.float_bits, true);
         let a = torus::<9>(sc, true, cut + 1.0 / Q, false, true, false, phi_area);
         sc.float_bits = fb;
-        return a >= phi_area;
+        // (the sum itself unknown here)
+        return (a >= phi_area).then_some(f32::NEG_INFINITY);
     }
     let t = tick();
     let l2 = level_at(&sc.d2, cut, phi_area, floor(a2), &mut sc.lc);
     sc.prof[7] += tick() - t;
-    l2.is_some_and(|l2| l1 + l2 <= phi_max)
+    l2.map(|l2| l1 + l2).filter(|&s| s <= phi_max)
 }
 
 /// One world: its islands into `sc.islands`, largest first; returns (places, pairs), (0, 0) for
@@ -2576,7 +2589,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // level for the area could not bring the sum to `phi_max` (at least -0.6 when its -0.6 basins
     // are all smaller than the area, else at least its minimum)
     sc.stage = 3;
-    if o.phi_area > 0 && o.coarse && !two_tori(o, (o.phi_area, o.phi_max, o.phi_cap), a1, a2, !defer, sc) {
+    if o.phi_area > 0 && o.coarse && two_tori(o, (o.phi_area, o.phi_max, o.phi_cap), a1, a2, !defer, sc).is_none() {
         return (0, 0);
     }
     if defer {
@@ -2584,9 +2597,14 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         torus::<9>(sc, false, o.basin_below, false, true, true, u32::MAX);
         torus::<9>(sc, true, o.basin_below, true, true, true, u32::MAX);
     }
-    // the second two-torus test, both tori stored now (`phi_area2`)
-    if o.phi_area2 > 0 && o.coarse && !two_tori(o, (o.phi_area2, o.phi_max2, o.phi_cap2), a1, a2, true, sc) {
-        return (0, 0);
+    // the second two-torus test, both tori stored now (`phi_area2`); a world past
+    // `big_phi_max2` but not `phi_max2` goes on to its big pairs alone
+    let mut big_only = false;
+    if o.phi_area2 > 0 && o.coarse {
+        match two_tori(o, (o.phi_area2, o.phi_max2.max(o.big_phi_max2), o.phi_cap2), a1, a2, true, sc) {
+            None => return (0, 0),
+            Some(s) => big_only = s > o.phi_max2,
+        }
     }
     sc.stage = 4;
     let t = tick();
@@ -2637,7 +2655,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             break;
         }
         let (b2s, bvx, bvz) = if a.area >= o.basin_min { (&b2s[..], &bvx[..], &bvz[..]) } else { (&b2s_big[..], &bvx_big[..], &bvz_big[..]) };
-        let cnt = b2s.partition_point(|b| b.0 < o.pair_below - a.m);
+        let cnt = if big_only { 0 } else { b2s.partition_point(|b| b.0 < o.pair_below - a.m) };
         if cnt == 0 && (o.big_area == 0 || a.area < o.big_area) {
             continue;
         }
@@ -2790,7 +2808,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     cand.clear();
     coarse8.set(world);
     for &(_, _, cx, cz, wx, wz) in pre.iter() {
-        if cand.len() >= o.keep {
+        if cand.len() >= if big_only { o.big_keep } else { o.keep } {
             break;
         }
         let (v, bx, bz) = window::<9>(d1, d2, cx, cz, wx, wz).1;
