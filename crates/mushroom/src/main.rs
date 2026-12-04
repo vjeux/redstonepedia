@@ -6,7 +6,7 @@
 //! exact island holding a block. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
-use mushroom::{island, lcurve, level_at, scan, tick, Flood, Island, LCurve, Opts, Scratch, World, PROF};
+use mushroom::{island, lcurve, level_at, scan, tick, Flood, Island, LCurve, Opts, Perlin, Scratch, World, K, PROF};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -584,8 +584,129 @@ fn main() {
                 .collect();
             lcurve_report(&rows, &areas, &levels, min_island, arg(&args, "--show", 8), arg(&args, "--joint", 23), &also);
         }
+        Some("ceiling") => {
+            // ceiling [--octaves 0,1,2,3,4,5,6,7,8] [--seed 1] [--nx 16] [--nz 33]: the island at
+            // block (0, 0) when the listed octaves' Perlin inputs (both sums: permutation and
+            // offsets) are built for it (`design`) instead of drawn from a seed; the rest of
+            // world --seed's noise as drawn
+            let seed: i64 = arg(&args, "--seed", 1);
+            let (nx, nz): (usize, usize) = (arg(&args, "--nx", 16), arg(&args, "--nz", 33));
+            let octs: Vec<usize> = arg(&args, "--octaves", String::from("0,1,2,3,4,5,6,7,8")).split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+            let mut w = World::default();
+            w.seed(seed);
+            for &i in &octs {
+                let (freq, weight) = {
+                    let o = w.cont.octave(i);
+                    (o.2, o.3)
+                };
+                for s in 0..2 {
+                    let (perlin, worst) = design(nx, nz, (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (2 * i + s) as u64);
+                    w.cont.layers[2 * i + s] = perlin;
+                    // the layer reads block x at x / 4 * freq (the second sum K times that)
+                    let lattice = 4.0 / freq / if s == 1 { K } else { 1.0 };
+                    eprintln!(
+                        "octave {i} sum {}: weight {weight:.4}, {lattice:.0}-block lattice, patch {:.0} x {:.0} blocks, its largest value {worst:.3}",
+                        s + 1,
+                        (nx - 1) as f64 * lattice,
+                        (nz - 1) as f64 * lattice
+                    );
+                }
+            }
+            let t0 = Instant::now();
+            match island(&w, 0, 0, 64, 50_000_000, &mut Flood::default()) {
+                Some(isl) => print!("{}{}", if isl.capped { "capped at 50M cells: " } else { "" }, line(seed, &isl)),
+                None => println!("no mushroom cell near 0 0"),
+            }
+            eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
+        }
         _ => eprintln!("usage: mushroom scan|world|island|lcurve (see the source's header)"),
     }
+}
+
+/// A permutation being built (`design`): its entries and the indices and values taken.
+struct Perm {
+    p: [u8; 256],
+    idx: [bool; 256],
+    val: [bool; 256],
+}
+
+impl Perm {
+    fn put(&mut self, i: usize, v: usize) {
+        assert!(!self.idx[i] && !self.val[v], "index {i} or value {v} taken twice");
+        (self.p[i], self.idx[i], self.val[v]) = (v as u8, true, true);
+    }
+}
+
+/// Perlin inputs (permutation and offsets) built so that the noise's slice y = 0 stays at most
+/// about -0.35 over a patch of nx by nz lattice corners centred on the origin (`ceiling`). Every
+/// corner just below the slice gets a gradient pointing down and every one just above a gradient
+/// pointing up, the slice half way between, so their y terms add -0.5 everywhere; the other
+/// component is ordered so that a + never follows a - along it (those terms then stay at most
+/// +0.147, with a -0.5 dip where it changes). The game's hash ties the corners together: low
+/// corner (X, Z) reads p[A(X) + Z] with A(X) = p[p[X] + Y0], high corner p[B(X) + Z] with
+/// B(X) = p[p[X] + Y0 + 1]. So p[128..192) holds the 64 z-only down gradients (g_z -1 first),
+/// p[192..256) the 64 x-only up ones (g_x -1 first; B increasing in X), A(X), B(X) and p[X]
+/// other values (Y0 = 0: p[X] = q routes to p[q] = A(X), p[q + 1] = B(X)); the patch's X are
+/// 128 - nx..128, its Z 0..nz. The rest of p is shuffled by `salt`. Returns the inputs and the
+/// largest value measured over the patch.
+fn design(nx: usize, nz: usize, salt: u64) -> (Perlin, f32) {
+    let mut m = Perm { p: [0; 256], idx: [false; 256], val: [false; 256] };
+    let res = |r: &[usize]| (0..256usize).filter(|v| r.contains(&(v & 15))).collect::<Vec<_>>();
+    for (k, v) in res(&[11, 15]).into_iter().chain(res(&[9, 13])).enumerate() {
+        m.put(128 + k, v);
+    }
+    for (k, v) in res(&[1, 14]).into_iter().chain(res(&[0, 12])).enumerate() {
+        m.put(192 + k, v);
+    }
+    // A(X): free values whose windows [A, A + nz) fit p[128..192), nearest the one that puts the
+    // g_z change mid-patch; B(X) likewise in p[192..256), increasing
+    let near = |lo: usize, hi: usize, mid: usize, m: &Perm| {
+        let mut c: Vec<usize> = (lo..=hi).filter(|&v| !m.val[v]).collect();
+        c.sort_by_key(|&v| v.abs_diff(mid));
+        c.truncate(nx);
+        c
+    };
+    let a = near(128, 192 - nz, 160 - nz / 2, &m);
+    let mut b = near(192, 256 - nz, 224 - nz / 2, &m);
+    assert!(a.len() == nx && b.len() == nx, "no room for {nx} x {nz} corners");
+    b.sort_unstable();
+    let mut reserved = m.val;
+    for &v in a.iter().chain(&b) {
+        reserved[v] = true;
+    }
+    let x0 = 128 - nx;
+    let mut q = 0usize;
+    for k in 0..nx {
+        while q + 1 < x0 && (m.idx[q] || m.idx[q + 1] || m.val[q] || reserved[q]) {
+            q += 1;
+        }
+        assert!(q + 1 < x0, "no room to route {nx} columns");
+        m.put(x0 + k, q);
+        m.put(q, a[k]);
+        m.put(q + 1, b[k]);
+        q += 2;
+    }
+    let mut free: Vec<usize> = (0..256).filter(|&v| !m.val[v]).collect();
+    let mut s = salt | 1;
+    for i in (1..free.len()).rev() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        free.swap(i, (s % (i as u64 + 1)) as usize);
+    }
+    let rest: Vec<usize> = (0..256).filter(|&i| !m.idx[i]).collect();
+    for (i, v) in rest.into_iter().zip(free) {
+        m.put(i, v);
+    }
+    let (cx, cz) = ((nx - 1) as f64 / 2.0, (nz - 1) as f64 / 2.0);
+    let perlin = Perlin { p: m.p, o: [x0 as f64 + cx, 0.5, cz] };
+    let mut worst = f32::MIN;
+    for i in 0..=(nx - 1) * 8 {
+        for j in 0..=(nz - 1) * 8 {
+            worst = worst.max(perlin.get(i as f64 / 8.0 - cx, 0.0, j as f64 / 8.0 - cz));
+        }
+    }
+    (perlin, worst)
 }
 
 /// One world of `world`: its printed line, scan time, whether it got past the filters, its

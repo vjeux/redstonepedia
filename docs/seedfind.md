@@ -619,6 +619,43 @@ inside every filter: 18 and 12 cells below -0.45 in the pre-tests (8), a coarse 
 7 cells (-1.00), 26 and 19 cells below -0.6 (`region_min` 10), -1.182 and -1.087 at 23 and 36
 cells (-1.065, -0.93), found with pairs of basins of 20 cells (`basin_min` 5).
 
+### The ceiling with perfect noise inputs (`mushroom ceiling`)
+
+How big an island the noise itself allows, if its inputs were chosen instead of drawn from a
+seed. Each octave is 3D Perlin noise read on the flat slice y = 0. If every lattice corner just
+below the slice has a gradient pointing down and every corner just above one pointing up, with
+the slice half way between, their y terms add -0.5 everywhere; ordering the other component so
+that a + never follows a - along it keeps the rest at +0.147 at most (a -0.5 dip where it
+changes). Every octave of both tori is then at most -0.353, and the continentalness at most
+-0.353 x 3.6575 (the two tori's weights) = -1.29, below -1.05 everywhere: with free gradients
+there is no ceiling, the whole world is one island.
+
+The game ties the corners together: a layer's gradient at corner (X, Y, Z) is
+`GRADIENT[p[p[p[X] + Y] + Z] & 15]` for one 256-entry permutation `p`, so a column of low corners
+reads consecutive entries of `p` from `A(X) = p[p[X] + Y0]` (the high ones from `B(X) =
+p[p[X] + Y0 + 1]`). `design` puts the 64 z-only down gradients in `p[128..192)` (g_z -1 first)
+and the 64 x-only up ones in `p[192..256)` (g_x -1 first), and routes a patch of 16 x 33 corners
+to them (A, B and p[X] from the other values, B increasing in X); every built layer measures at
+most -0.354 over its patch (15 x 32 lattice cells: 120 x 256 blocks for the finest octave, 30,720
+x 65,536 for the coarsest). Measured with the game's own continentalness (`island`, the exact
+flood), the island at the origin (Dec 3; the other octaves from world 1 unless built):
+
+| octaves built (both tori) | island (blocks) | box (blocks) |
+|---|---|---|
+| 0 to 8 | 573,855,968 | 19,144 x 66,964 |
+| 0 to 4 | 574,257,648 | 19,148 x 66,948 |
+| 0 to 3 | 573,434,368 | 18,952 x 67,100 |
+| 0 to 2 | **584,765,584** | 19,160 x 63,388 |
+| 0 to 8, world 2's shuffle of the unrouted entries | 475,694,720 | 19,668 x 59,992 |
+
+That is 63 times the record. The fine octaves make no difference: the three coarsest octaves
+set the size, and the island runs well past their routed patches because other columns whose
+`A(X)` falls in the runs read consecutive down gradients too (so the unrouted entries' order
+matters: another shuffle gives 476m). These are lower bounds on the
+ceiling (another construction could do better), and no seed reaches them: a seed fixes all 18
+permutations through the game's random, and 2^64 seeds draw a vanishing sliver of the 256!^18
+possible sets.
+
 ## Running a search
 
 On each box, with `MCTAS_HOME` holding the 26.3 server and JDK and `MCTAS_VANILLA_DIR` on disk
