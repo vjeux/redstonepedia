@@ -662,7 +662,7 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~92B worlds (seeds 1 to 92,200,000,000; Dec 2-4; the top 1,000 islands,
+The largest islands after ~99B worlds (seeds 1 to 98,700,000,000; Dec 2-4; the top 1,000 islands,
 one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
 `mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
 the official server in 300 of 300 sampled cells (`seedfind mushroom-check`; the record in 1,000
@@ -686,7 +686,7 @@ of 1,000):
 | 35461517798 | 8,342,224 | 521,389 | /tp -13238478 ~ -24282882 |
 | 59345306610 | 8,308,496 | 519,281 | /tp 8782758 ~ 179402 |
 
-One island of 9m+, 49 of 8m+, 265 of 7.5m+, 1,896 of 7m+ and 13,996 of 6.5m+. 312 islands have been
+One island of 9m+, 52 of 8m+, 292 of 7.5m+, 2,072 of 7m+ and 15,219 of 6.5m+. 340 islands have been
 checked on the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check
 --list designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees
 in every sampled cell. The record, 6.4% above the one before (19751426931), fills 46% of its
