@@ -401,10 +401,32 @@ fn main() {
             }
         }
         Some("island") => {
-            let mut w = World::default();
-            w.seed(arg(&args, "--seed", 0i64));
-            let i = island(&w, arg(&args, "--x", 0), arg(&args, "--z", 0), 64, u64::MAX, &mut Flood::default()).expect("no mushroom cell within 256 blocks");
-            print!("{}", line(arg(&args, "--seed", 0i64), &i));
+            // one island (`--seed --x --z`), or one per line of `--list` (columns `--cols` of
+            // seed, x and z, 1-based, split at commas or tabs; lines that do not parse skipped),
+            // each printed with the line it came from
+            let measure = |seed: i64, x: i32, z: i32| {
+                let mut w = World::default();
+                w.seed(seed);
+                island(&w, x, z, 64, u64::MAX, &mut Flood::default())
+            };
+            let list: String = arg(&args, "--list", String::new());
+            if list.is_empty() {
+                let i = measure(arg(&args, "--seed", 0i64), arg(&args, "--x", 0), arg(&args, "--z", 0)).expect("no mushroom cell within 256 blocks");
+                print!("{}", line(arg(&args, "--seed", 0i64), &i));
+            } else {
+                let cols: Vec<usize> = arg(&args, "--cols", String::from("1,2,3")).split(',').map(|c| c.trim().parse::<usize>().expect("--cols: three 1-based column numbers") - 1).collect();
+                assert!(cols.len() == 3, "--cols: the columns of seed, x and z");
+                for l in std::fs::read_to_string(&list).expect("--list: a readable file").lines() {
+                    let f: Vec<&str> = l.split([',', '\t']).map(str::trim).collect();
+                    let seed = f.get(cols[0]).and_then(|s| s.parse::<i64>().ok());
+                    let get = |k: usize| f.get(cols[k]).and_then(|s| s.parse::<i32>().ok());
+                    let (Some(seed), Some(x), Some(z)) = (seed, get(1), get(2)) else { continue };
+                    match measure(seed, x, z) {
+                        Some(i) => println!("{}\t{}", line(seed, &i).trim_end(), l.trim_end()),
+                        None => println!("{seed}\tnone within 256 blocks\t{}", l.trim_end()),
+                    }
+                }
+            }
         }
         Some("scan") => {
             let (base, worlds, step): (i64, i64, i64) = (arg(&args, "--base", 1), arg(&args, "--worlds", 1000), arg(&args, "--step", 1));

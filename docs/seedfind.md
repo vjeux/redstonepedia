@@ -670,6 +670,17 @@ sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fil
 The search stopped on Dec 4 at 08:50 (vjeux's word) with seeds 1 to 135,200,000,000 done; a new
 range would start at 135,200,000,001.
 
+The community's records go much further (the "Mushroom WR Progression" sheet vjeux pointed to on
+Dec 4): its normal-world ("Small Biomes") record is -9149722601043664674, 12.61m (Jul 7, 2026),
+measured here at 12,616,096 blocks (788,506 biome cells, at /tp -21904481 ~ 19756459) and agreeing
+with the official server in 300 of 300 sampled cells, as do -1676979387644548133 (12,527,984) and
+6420159496031114993 (12,045,168). Of the sheet's 47 normal-world rows (`mushroom island --list
+sheet.csv --cols 3,4,5`), 40 match its sizes to their rounding. Those come from scans of 10^13 to
+10^14 seeds and more by many people (its seeds show runs from round starting seeds), not from a
+shortcut: the world seed reaches the noise through a 64-bit mixer and xoroshiro forks, so nearby
+seeds share nothing. The octave model puts a 12.6m island at about 1 in 4 x 10^17 worlds, past
+what it was checked against (8-9m).
+
 The largest islands after ~135B worlds (seeds 1 to 135,200,000,000; Dec 2-4; the top 1,000 islands,
 one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
 `mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
