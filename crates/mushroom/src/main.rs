@@ -54,6 +54,9 @@ fn main() {
         cphi_area: arg(&args, "--cphi-area", d.cphi_area),
         cphi_max: arg(&args, "--cphi-max", d.cphi_max),
         flood8: arg(&args, "--flood8", d.flood8 as u8) != 0,
+        big_area: arg(&args, "--big-area", d.big_area),
+        big_tol: arg(&args, "--big-tol", d.big_tol),
+        big_center: arg(&args, "--big-center", d.big_center),
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {
@@ -617,10 +620,70 @@ fn main() {
             let threads = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             let cal: String = arg(&args, "--calibrate", String::new());
             if !cal.is_empty() {
-                tail::calibrate(&cal, arg(&args, "--min", 8_000_000));
+                tail::calibrate(&cal, arg(&args, "--min", 8_000_000), arg(&args, "--align", 512.0));
                 return;
             }
-            tail::run(arg(&args, "--n", 4000), arg(&args, "--p0", 0.1), arg(&args, "--moves", 300), arg(&args, "--max", 14e6), arg(&args, "--seed", 1u64), threads);
+            let stats: Vec<f64> = arg(&args, "--stats", String::new()).split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+            tail::run(arg(&args, "--n", 4000), arg(&args, "--p0", 0.1), arg(&args, "--moves", 300), arg(&args, "--max", 14e6), arg(&args, "--seed", 1u64), threads, &stats);
+        }
+        Some("shifted") => {
+            // shifted --list F [--min 8000000] [--shifts 16] [--seed 1] [--threads T] [scan flags]:
+            // each island of the ranked list F (`top --ranked 1`) scanned again in its world
+            // moved by random offsets (`World::shift`, both in [0, 1024) blocks: the island as if
+            // it lay elsewhere against the scan's grids), with the scan's settings and flags: how
+            // often the scan still finds it (an island of at least 97% of its area); the first
+            // shift is 0 (it must find it)
+            let list: String = arg(&args, "--list", String::new());
+            let (min, shifts, rs): (u64, usize, u64) = (arg(&args, "--min", 8_000_000), arg(&args, "--shifts", 16), arg(&args, "--seed", 1));
+            // --verbose 1: each shifted miss, with what the scan found instead
+            let verbose = arg(&args, "--verbose", 0u8) != 0;
+            let text = std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("{list}: {e}"));
+            let isl: Vec<(i64, u64)> = text
+                .lines()
+                .skip(1)
+                .filter_map(|l| {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    Some((c.get(1)?.parse().ok()?, c.get(2)?.parse().ok()?))
+                })
+                .filter(|&(_, a)| a >= min)
+                .collect();
+            let jobs: Vec<(usize, usize)> = (0..isl.len()).flat_map(|i| (0..shifts).map(move |k| (i, k))).collect();
+            let threads = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get())).min(jobs.len().max(1));
+            let (next, found) = (AtomicUsize::new(0), Mutex::new(vec![vec![false; shifts]; isl.len()]));
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut sc = Scratch::default();
+                        while let Some(&(i, k)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let (seed, area) = isl[i];
+                            let mut h = rs ^ (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                            let mut unit = || {
+                                h = (h ^ (h >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                                h ^= h >> 29;
+                                (h >> 11) as f64 / (1u64 << 53) as f64
+                            };
+                            sc.world.shift = if k == 0 { [0.0; 2] } else { [(unit() * 1024.0).floor(), (unit() * 1024.0).floor()] };
+                            let (places, pairs) = scan(seed, &o, &mut sc);
+                            let hit = sc.islands.iter().any(|j| j.area() as f64 >= 0.97 * area as f64);
+                            if verbose && !hit {
+                                let best = sc.islands.first().map_or(0.0, |j| j.area() as f64 / area as f64);
+                                let est = sc.islands.first().map_or(0.0, |j| j.est as f64 / area as f64);
+                                eprintln!("miss {seed} shift {:?}: {places} places, {pairs} pairs, {} measured, best {best:.3} of the island (est {est:.3})", sc.world.shift, sc.islands.len());
+                            }
+                            found.lock().unwrap()[i][k] = hit;
+                        }
+                    });
+                }
+            });
+            let found = found.into_inner().unwrap();
+            let (mut all, mut hits, mut controls) = (0usize, 0usize, 0usize);
+            for (i, f) in found.iter().enumerate() {
+                let h = f[1..].iter().filter(|&&b| b).count();
+                println!("{}\t{:.3}m\t{}\t{h} of {}", isl[i].0, isl[i].1 as f64 / 1e6, if f[0] { "found" } else { "MISSED at 0" }, shifts - 1);
+                (all, hits, controls) = (all + shifts - 1, hits + h, controls + f[0] as usize);
+            }
+            println!("{} islands ({} found unshifted); shifted: {hits} of {all} found ({:.1}%), {:.1} s", isl.len(), controls, 100.0 * hits as f64 / all.max(1) as f64, t0.elapsed().as_secs_f64());
         }
         Some("ceiling") => {
             // ceiling [--octaves 0,1,2,3,4,5,6,7,8] [--seed 1] [--nx 16] [--nz 33]: the island at

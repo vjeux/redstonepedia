@@ -145,6 +145,19 @@ pub struct Opts {
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
     /// 4-connected flood).
     pub flood8: bool,
+    /// Pairs of big basins (both of `big_area` cells or more below `basin_below`; 0: none) are
+    /// also realized with the wider tolerance `big_tol` (blocks between their lowest cells, per
+    /// axis) and kept when a probe is below `big_center`: a record-size island's two basins can
+    /// have their lowest cells farther apart than `tol`, and its probes above `center_below`.
+    /// Measured with the islands moved against the scan's grids (`mushroom shifted`: each world
+    /// moved by 16 random offsets of up to 1,024 blocks), the scan found the 42 known 8m+ islands
+    /// in only 71.1% of the moves; 8 cells, 5,000 blocks and -1.2 find 84.4% (6 cells 85.6%, 10
+    /// cells 83.2%; `tol` 4,000 for every pair 82.4% but 15% slower) for ~2% more time (three
+    /// interleaved runs of 1,392,000 random worlds on 174 threads: 4.80-4.93 s against
+    /// 4.73-4.82), and at their own place every known 7.5m+ island the same (214 of 223).
+    pub big_area: u32,
+    pub big_tol: f64,
+    pub big_center: f32,
 }
 
 impl Default for Opts {
@@ -181,6 +194,9 @@ impl Default for Opts {
             cphi_area: 7,
             cphi_max: -1.0,
             flood8: true,
+            big_area: 8,
+            big_tol: 5000.0,
+            big_center: -1.2,
         }
     }
 }
@@ -1570,6 +1586,9 @@ pub struct Scratch {
     b2s: Vec<(f32, f32, f64, f64)>,
     probes: Vec<Probe>,
     tab: Option<Box<RealTab>>,
+    /// The realizations with `Opts::big_tol`, and the second basins of `big_area` cells or more
+    tab_big: Option<Box<RealTab>>,
+    b2s_huge: Vec<(f32, f32, f64, f64)>,
     keys: Set<(i64, i64)>,
     pre: Vec<(u32, f32, i64, i64, i64, i64)>,
     cand: Vec<(u32, f32, i64, i64)>,
@@ -2574,7 +2593,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     if sc.tab.as_ref().is_none_or(|t| t.tol != o.tol) {
         sc.tab = Some(Box::new(RealTab::new(o.tol)));
     }
-    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, b2s_big, bvx_big, bvz_big, coarse8, probes, tab, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
+    if o.big_area > 0 && sc.tab_big.as_ref().is_none_or(|t| t.tol != o.big_tol) {
+        sc.tab_big = Some(Box::new(RealTab::new(o.big_tol)));
+    }
+    let Scratch { d1, d2, b1, b2, b2s, bvx, bvz, b2s_big, bvx_big, bvz_big, b2s_huge, coarse8, probes, tab, tab_big, keys, pre, cand, claimed, local, stack, world, flood, islands, prof, .. } = sc;
     let (d1, d2, tab) = (&d1[..], &d2[..], tab.as_deref().unwrap());
     let t8 = tick();
     b2s.clear();
@@ -2594,6 +2616,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             bvx_big.push(t.2);
             bvz_big.push(t.3);
         }
+    }
+    b2s_huge.clear();
+    if o.big_area > 0 {
+        b2s_huge.extend(b2.iter().zip(b2s.iter()).filter(|(b, _)| b.area >= o.big_area).map(|(_, t)| *t));
     }
     keys.clear();
     pre.clear();
@@ -2700,6 +2726,29 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             }
             if c0 < o.center_below && keys.insert((p.cx >> LW, p.cz >> LW)) {
                 pre.push((0, c0, p.cx, p.cz, W + (p.ex.abs() * 0.5) as i64, W + (p.ez.abs() * 0.5) as i64));
+            }
+        }
+        // the big pairs (`Opts::big_area`): with `big_tol`, kept below `big_center`
+        if o.big_area > 0 && a.area >= o.big_area {
+            let tb = tab_big.as_deref().unwrap();
+            probes.clear();
+            let cnt = b2s_huge.partition_point(|b| b.0 < o.pair_below - a.m);
+            for &(_, d2b, vx, vz) in &b2s_huge[..cnt] {
+                let nx = tb.realize(a.x, offset(vx, kux), &mut rx);
+                if nx == 0 {
+                    continue;
+                }
+                let nz = tb.realize(a.z, offset(vz, kuz), &mut rz);
+                emit(&rx[..nx], &rz[..nz], d2b, probes);
+            }
+            for p in probes.iter() {
+                let mut c0 = (d1a + dq(d2[p.i[0]])).min(dq(d1[p.i[1]]) + p.d2b);
+                if c0 >= o.big_center {
+                    c0 = dq(d1[p.i[2]]) + dq(d2[p.i[3]]);
+                }
+                if c0 < o.big_center && keys.insert((p.cx >> LW, p.cz >> LW)) {
+                    pre.push((0, c0, p.cx, p.cz, W + (p.ex.abs() * 0.5) as i64, W + (p.ez.abs() * 0.5) as i64));
+                }
             }
         }
     }

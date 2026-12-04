@@ -477,6 +477,24 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   minimum is 12, 4.89 s), most of it the coarse two-torus test running on twice the worlds. With
   one 8m+ island in 37 at each torus's cutoff, the share of record-size islands a cell of margin
   would keep (~3-5%) is smaller than the share of worlds it costs, so the cutoffs stay at 8.
+- **The islands the scan misses, measured by moving them** (`mushroom shifted`, Dec 4 00:40).
+  Every bound above was set by islands the scan had found, which passed it by construction: the
+  42 known 8m+ islands start exactly at the pre-tests' cutoff (8 cells in either torus), piled
+  against the cut. Moving each of their worlds by 16 random offsets of up to 1,024 blocks
+  (`World::shift`: the island as if it lay elsewhere against the 512- and 1,024-block grids), the
+  scan found them in only 71.1% of the moves (the record in 14 of 16). With every filter off it
+  finds 76.3%: the pairs lose the most. A pair is realized only where its two basins' lowest cells
+  lie within `tol` (2,000 blocks) on each axis, and a big island's two basins can lie farther
+  apart: `tol` 3,000 finds 78.9%, 4,000 82.4%, but for every pair, so it costs about what it
+  finds (4,000: 15% slower). Only big basins make a big island, and they are few: pairs of two
+  basins of 8 or more cells realized with 5,000 blocks and kept below -1.2 (`big_area`,
+  `big_tol`, `big_center`) find 84.4% of the moves (6 cells 85.6%, 10 cells 83.2%) for ~2% more
+  time, and at their own place every known 7.5m+ island the same (214 of 223): ~16% more of the
+  islands a record could be an hour. With them the filters cost 6 points (all off: 90.3%), most in
+  the two-torus tests, but loosening those (-1.04 / -0.90: 88.4%) costs 18%: kept. The odds
+  model (`tail --stats`) gives the pre-test the same picture without the selection: of its 9.3m+
+  islands 80% have 8 cells in both tori around them, against 74% of the known 8m+ islands one
+  half-cell off their grid, the rest kept when another basin of the torus passes it.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

@@ -271,6 +271,10 @@ impl Noise {
 pub struct World {
     pub cont: Noise,
     pub offset: Noise,
+    /// The continentalness moved by this many blocks (x, z): block (x, z) reads the world's
+    /// (x + shift[0], z + shift[1]), the island as if it lay elsewhere against the scan's grids
+    /// (`mushroom shifted`; the offset noise stays). Applied as `need` seeds each layer.
+    pub shift: [f64; 2],
     /// `seed_lazy`'s world random, and the layers seeded since (`need`)
     world: (u64, u64),
     seeded: u64,
@@ -281,6 +285,7 @@ impl Default for World {
         World {
             cont: Noise::new("minecraft:continentalness", 0.8880832896205223, -9, &[1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]),
             offset: Noise::new("minecraft:offset", 0.9381732587751005, -3, &[1.0, 1.0, 1.0, 0.0]),
+            shift: [0.0; 2],
             world: (0, 0),
             seeded: u64::MAX,
         }
@@ -308,6 +313,16 @@ impl World {
             return;
         }
         self.cont.seed_layers(self.world, todo);
+        if self.shift != [0.0; 2] {
+            for b in 0..self.cont.layers.len() {
+                if (todo >> b) & 1 != 0 {
+                    let f = self.cont.octaves[b / 2].1 * if b % 2 == 1 { K } else { 1.0 };
+                    let o = &mut self.cont.layers[b].o;
+                    o[0] += self.shift[0] * 0.25 * f;
+                    o[2] += self.shift[1] * 0.25 * f;
+                }
+            }
+        }
         if todo >> 63 != 0 {
             self.offset.seed_layers(self.world, u64::MAX);
         }

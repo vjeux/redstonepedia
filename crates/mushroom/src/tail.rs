@@ -352,9 +352,12 @@ fn chain(geo: &[Geo; LAYERS], seed: &State, count: usize, moves: usize, level: f
     (out, tried, kept)
 }
 
-/// `mushroom tail [--n 4000] [--p0 0.1] [--moves 300] [--max 14000000] [--seed 1] [--threads T]`.
-pub fn run(n: usize, p0: f64, moves: usize, max: f64, seed: u64, threads: usize) {
+/// `mushroom tail [--n 4000] [--p0 0.1] [--moves 300] [--max 14000000] [--seed 1] [--threads T]
+/// [--stats S1,S2]`; --stats: the pre-test statistics (`pre_stats`) of the islands of each size,
+/// from the last level whose states are conditioned below it.
+pub fn run(n: usize, p0: f64, moves: usize, max: f64, seed: u64, threads: usize, stats: &[f64]) {
     let geo = geos(&World::default());
+    let mut printed = vec![false; stats.len()];
     let t0 = std::time::Instant::now();
     eprintln!("{n} states a level, p0 {p0}, {moves} moves a state, {threads} threads; {} inputs a state", geo.iter().map(|g| g.n * g.n * 2).sum::<usize>());
     let next = AtomicUsize::new(0);
@@ -397,6 +400,38 @@ pub fn run(n: usize, p0: f64, moves: usize, max: f64, seed: u64, threads: usize)
             if b > 0.0 { format!("{:.3}m", b / 1e6) } else { format!("{b:.4}") },
             t0.elapsed().as_secs_f64()
         );
+        // the islands of each --stats size, while this level still holds them all
+        for (si, &s) in stats.iter().enumerate() {
+            if printed[si] || (s >= b && b < max && level < 59) {
+                continue;
+            }
+            printed[si] = true;
+            let mut rng = seed ^ 0x0515_7A75;
+            let mut world = World::default();
+            let (mut pres, mut fils) = (Vec::new(), Vec::new());
+            for st in states.iter().filter(|st| st.score >= s) {
+                let (ox, oz) = (unit(&mut rng) * 1024.0, unit(&mut rng) * 1024.0);
+                let (x0, z0) = (-7680.0 + ox, -7680.0 + oz);
+                world.seed(st.fine);
+                let world = &world;
+                let field01 = |t: usize, bx: f64, bz: f64| (0..2).map(|o| value(&geo[2 * o + t], &st.g, st.ph[2 * o + t], st.t[2 * o + t], bx, bz)).sum::<f32>();
+                pres.push(pre_stats(&field01, x0, z0));
+                let field = |t: usize, full: bool, bx: f64, bz: f64| {
+                    let mut v: f32 = (0..if full { MODELED } else { 2 }).map(|o| value(&geo[2 * o + t], &st.g, st.ph[2 * o + t], st.t[2 * o + t], bx, bz)).sum();
+                    if full {
+                        for o in MODELED..9 {
+                            let (a, b, f, wt) = world.cont.octave(o);
+                            let (x, z) = (bx * 0.25 * f, bz * 0.25 * f);
+                            v += wt * if t == 0 { a.get(x, 0.0, z) } else { b.get(x * K, 0.0, z * K) };
+                        }
+                    }
+                    v
+                };
+                fils.push(filters(&field, x0, z0));
+            }
+            print_pre(&format!("pre-tests of the model's {:.2}m+ islands (level {level})", s / 1e6), &pres);
+            print_filters(&format!("filters of the model's {:.2}m+ islands (level {level})", s / 1e6), &fils);
+        }
         if b >= max || level == 59 {
             break;
         }
@@ -454,13 +489,239 @@ fn report(thresholds: &[f64], levels: &[(f64, Vec<f64>)]) {
     }
 }
 
+/// The pre-tests' levels the statistics read (`pre_stats`).
+const PRE_LEVELS: [f32; 5] = [-0.40, -0.45, -0.50, -0.55, -0.60];
+/// Cells of the pre-tests' 1,024-block grid across the square around an island.
+const PRE_N: usize = 15;
+
+/// The largest 8-connected region below `level` of a PRE_N x PRE_N grid (`v`, row-major), in
+/// cells.
+fn largest(v: &[f32], level: f32) -> u32 {
+    let mut seen = vec![false; v.len()];
+    let mut best = 0u32;
+    let mut queue = Vec::new();
+    for start in 0..v.len() {
+        if seen[start] || v[start] >= level {
+            continue;
+        }
+        seen[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut qi = 0;
+        while qi < queue.len() {
+            let p = queue[qi];
+            qi += 1;
+            let (i, j) = ((p % PRE_N) as i64, (p / PRE_N) as i64);
+            for (di, dj) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (ni, nj) = (i + di, j + dj);
+                if ni < 0 || nj < 0 || ni >= PRE_N as i64 || nj >= PRE_N as i64 {
+                    continue;
+                }
+                let q = nj as usize * PRE_N + ni as usize;
+                if !seen[q] && v[q] < level {
+                    seen[q] = true;
+                    queue.push(q);
+                }
+            }
+        }
+        best = best.max(queue.len() as u32);
+    }
+    best
+}
+
+/// An island's pre-test statistics: for each torus and each of PRE_LEVELS, the largest region
+/// below it of octaves 0 and 1 on the 1,024-block grid over the 16,384-block square around the
+/// island (`field(torus, bx, bz)` the two octaves' sum at a block, `x0`/`z0` the square's first
+/// cell's block).
+fn pre_stats(field: &dyn Fn(usize, f64, f64) -> f32, x0: f64, z0: f64) -> [[u32; PRE_LEVELS.len()]; 2] {
+    std::array::from_fn(|t| {
+        let v: Vec<f32> = (0..PRE_N * PRE_N).map(|p| field(t, x0 + (p % PRE_N) as f64 * 1024.0, z0 + (p / PRE_N) as f64 * 1024.0)).collect();
+        PRE_LEVELS.map(|l| largest(&v, l))
+    })
+}
+
+/// Prints the pre-test statistics of a set of islands: per torus and level the least, 1st, 5th,
+/// 10th, 25th and 50th percentiles, then the share of islands both tori keep at each cutoff of
+/// each level.
+fn print_pre(label: &str, stats: &[[[u32; PRE_LEVELS.len()]; 2]]) {
+    if stats.is_empty() {
+        return;
+    }
+    println!("{label}: {} islands", stats.len());
+    for (li, l) in PRE_LEVELS.iter().enumerate() {
+        for t in 0..2 {
+            let mut v: Vec<u32> = stats.iter().map(|s| s[t][li]).collect();
+            v.sort_unstable();
+            let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+            println!("  torus {} below {l:.2}: least {}, 1% {}, 5% {}, 10% {}, 25% {}, median {}", t + 1, v[0], q(0.01), q(0.05), q(0.10), q(0.25), q(0.5));
+        }
+        let kept: Vec<String> = (6..=20u32).map(|c| format!("{c}: {:.3}", stats.iter().filter(|s| s[0][li] >= c && s[1][li] >= c).count() as f64 / stats.len() as f64)).collect();
+        println!("  both tori kept at {l:.2}: {}", kept.join(", "));
+    }
+}
+
+/// The level at which the 8-connected regions below it of an n x n grid (`v`, row-major) first
+/// reach `area` cells (infinity if never): the scan's `level_at`.
+fn level_at(v: &[f32], n: usize, area: u32) -> f32 {
+    let mut order: Vec<usize> = (0..v.len()).collect();
+    order.sort_by(|&a, &b| v[a].total_cmp(&v[b]));
+    let (mut parent, mut size): (Vec<usize>, Vec<u32>) = ((0..v.len()).collect(), vec![0; v.len()]);
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for &c in &order {
+        size[c] = 1;
+        let (i, j) = ((c % n) as i64, (c / n) as i64);
+        for (di, dj) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (ni, nj) = (i + di, j + dj);
+            if ni < 0 || nj < 0 || ni >= n as i64 || nj >= n as i64 {
+                continue;
+            }
+            let q = nj as usize * n + ni as usize;
+            if size[q] > 0 {
+                let (a, b) = (find(&mut parent, c), find(&mut parent, q));
+                if a != b {
+                    parent[b] = a;
+                    size[a] += size[b];
+                }
+            }
+        }
+        if size[find(&mut parent, c)] >= area {
+            return v[c];
+        }
+    }
+    f32::INFINITY
+}
+
+/// The largest 8-connected region below `level` of an n x n grid, in cells.
+fn largest_n(v: &[f32], n: usize, level: f32) -> u32 {
+    let mut seen = vec![false; v.len()];
+    let (mut best, mut queue) = (0u32, Vec::new());
+    for start in 0..v.len() {
+        if seen[start] || v[start] >= level {
+            continue;
+        }
+        seen[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut qi = 0;
+        while qi < queue.len() {
+            let p = queue[qi];
+            qi += 1;
+            let (i, j) = ((p % n) as i64, (p / n) as i64);
+            for (di, dj) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (ni, nj) = (i + di, j + dj);
+                if ni < 0 || nj < 0 || ni >= n as i64 || nj >= n as i64 {
+                    continue;
+                }
+                let q = nj as usize * n + ni as usize;
+                if !seen[q] && v[q] < level {
+                    seen[q] = true;
+                    queue.push(q);
+                }
+            }
+        }
+        best = best.max(queue.len() as u32);
+    }
+    best
+}
+
+/// An island's statistics for each of the scan's filters, per torus, on the square around it
+/// (15 x 15 cells of the 1,024-block grid, 30 x 30 of the 512-block one, from block (x0, z0)):
+/// the pre-tests' largest region below -0.45 and the coarse level of 7 cells (octaves 0 and 1,
+/// 1,024-block grid), the largest region below -0.6 (`region_min`) and the levels of 23 and 36
+/// cells (the two-torus tests; the full field, 512-block grid).
+#[derive(Clone, Copy)]
+struct Filters {
+    pre: [u32; 2],
+    coarse: [f32; 2],
+    region: [u32; 2],
+    l23: [f32; 2],
+    l36: [f32; 2],
+}
+
+/// `field(torus, full, bx, bz)`: a torus's octaves 0 and 1 (`full`: all) at a block.
+fn filters(field: &dyn Fn(usize, bool, f64, f64) -> f32, x0: f64, z0: f64) -> Filters {
+    let mut f = Filters { pre: [0; 2], coarse: [0.0; 2], region: [0; 2], l23: [0.0; 2], l36: [0.0; 2] };
+    for t in 0..2 {
+        let c01: Vec<f32> = (0..15 * 15).map(|p| field(t, false, x0 + (p % 15) as f64 * 1024.0, z0 + (p / 15) as f64 * 1024.0)).collect();
+        let full: Vec<f32> = (0..30 * 30).map(|p| field(t, true, x0 + (p % 30) as f64 * 512.0, z0 + (p / 30) as f64 * 512.0)).collect();
+        f.pre[t] = largest_n(&c01, 15, -0.45);
+        f.coarse[t] = level_at(&c01, 15, 7);
+        f.region[t] = largest_n(&full, 30, -0.6);
+        f.l23[t] = level_at(&full, 30, 23);
+        f.l36[t] = level_at(&full, 30, 36);
+    }
+    f
+}
+
+/// Prints the islands' filter statistics: each statistic's spread, then the share each filter
+/// keeps with the scan's bounds, alone and in the scan's order (alternative bounds beside).
+fn print_filters(label: &str, fs: &[Filters]) {
+    if fs.is_empty() {
+        return;
+    }
+    let n = fs.len() as f64;
+    println!("{label}: {} islands", fs.len());
+    let spread = |name: &str, mut v: Vec<f32>, up: bool| {
+        v.sort_by(f32::total_cmp);
+        if up {
+            v.reverse();
+        }
+        let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+        println!("  {name}: worst {:.3}, 1% {:.3}, 5% {:.3}, 10% {:.3}, 25% {:.3}, median {:.3}", v[0], q(0.01), q(0.05), q(0.10), q(0.25), q(0.5));
+    };
+    spread("pre (fewer of the two tori's cells below -0.45)", fs.iter().map(|f| f.pre[0].min(f.pre[1]) as f32).collect(), false);
+    spread("coarse sum at 7 cells", fs.iter().map(|f| f.coarse[0] + f.coarse[1]).collect(), true);
+    spread("region (fewer of the two tori's cells below -0.6)", fs.iter().map(|f| f.region[0].min(f.region[1]) as f32).collect(), false);
+    spread("sum at 23 cells", fs.iter().map(|f| f.l23[0] + f.l23[1]).collect(), true);
+    spread("larger torus level at 23 cells", fs.iter().map(|f| f.l23[0].max(f.l23[1])).collect(), true);
+    spread("sum at 36 cells", fs.iter().map(|f| f.l36[0] + f.l36[1]).collect(), true);
+    spread("larger torus level at 36 cells", fs.iter().map(|f| f.l36[0].max(f.l36[1])).collect(), true);
+    let pre = |f: &Filters, c: u32| f.pre[0] >= c && f.pre[1] >= c;
+    let coarse = |f: &Filters, b: f32| f.coarse[0] + f.coarse[1] <= b;
+    let region = |f: &Filters, c: u32| f.region[0] >= c && f.region[1] >= c;
+    let phi23 = |f: &Filters, b: f32| f.l23[0] + f.l23[1] <= b && f.l23[0] <= -0.50 && f.l23[1] <= -0.50;
+    let phi36 = |f: &Filters, b: f32| f.l36[0] + f.l36[1] <= b && f.l36[0] <= -0.38 && f.l36[1] <= -0.38;
+    let share = |keep: &dyn Fn(&Filters) -> bool| fs.iter().filter(|f| keep(f)).count() as f64 / n;
+    println!(
+        "  alone: pre 8 {:.3} (7 {:.3}, 6 {:.3}), coarse -1.00 {:.3} (-0.95 {:.3}), region 10 {:.3} (8 {:.3}), phi23 -1.065 {:.3} (-1.03 {:.3}), phi36 -0.93 {:.3} (-0.88 {:.3})",
+        share(&|f| pre(f, 8)),
+        share(&|f| pre(f, 7)),
+        share(&|f| pre(f, 6)),
+        share(&|f| coarse(f, -1.00)),
+        share(&|f| coarse(f, -0.95)),
+        share(&|f| region(f, 10)),
+        share(&|f| region(f, 8)),
+        share(&|f| phi23(f, -1.065)),
+        share(&|f| phi23(f, -1.03)),
+        share(&|f| phi36(f, -0.93)),
+        share(&|f| phi36(f, -0.88))
+    );
+    println!(
+        "  in order: pre {:.3}, + coarse {:.3}, + region {:.3}, + phi23 {:.3}, + phi36 {:.3}",
+        share(&|f| pre(f, 8)),
+        share(&|f| pre(f, 8) && coarse(f, -1.00)),
+        share(&|f| pre(f, 8) && coarse(f, -1.00) && region(f, 10)),
+        share(&|f| pre(f, 8) && coarse(f, -1.00) && region(f, 10) && phi23(f, -1.065)),
+        share(&|f| pre(f, 8) && coarse(f, -1.00) && region(f, 10) && phi23(f, -1.065) && phi36(f, -0.93))
+    );
+}
+
 /// `mushroom tail --calibrate F`: for each island of the ranked list F (`top --ranked 1`), its
 /// area as `tail` counts it (8-connected cells below the bound on the 64-block grid, from the
-/// grid cell nearest its lowest cell, the real world's noise) against its exact area.
-pub fn calibrate(file: &str, min: u64) {
+/// grid cell nearest its lowest cell, the real world's noise) against its exact area; then the
+/// islands' pre-test statistics (`pre_stats`, on the world's own 1,024-block grid).
+pub fn calibrate(file: &str, min: u64, align: f64) {
     let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
     let mut w = World::default();
     let mut ratios = Vec::new();
+    let mut pres = Vec::new();
+    let mut fils = Vec::new();
     println!("seed\texact\tgrid\tratio");
     for l in text.lines().skip(1) {
         let c: Vec<&str> = l.split('\t').collect();
@@ -494,10 +755,49 @@ pub fn calibrate(file: &str, min: u64) {
         let area = queue.len() as f64 * GRID * GRID;
         ratios.push(area / exact as f64);
         println!("{seed}\t{exact}\t{area:.0}\t{:.4}", area / exact as f64);
+        // the pre-tests' field: octaves 0 and 1 of a torus (the second at K times the scale)
+        let field = |t: usize, bx: f64, bz: f64| {
+            (0..2)
+                .map(|o| {
+                    let (a, b, f, wt) = w.cont.octave(o);
+                    let (x, z) = (bx * 0.25 * f, bz * 0.25 * f);
+                    wt * if t == 0 { a.get(x, 0.0, z) } else { b.get(x * K, 0.0, z * K) }
+                })
+                .sum::<f32>()
+        };
+        let x0 = ((x as f64 - 7680.0) / 1024.0).floor() * 1024.0 + align;
+        let z0 = ((z as f64 - 7680.0) / 1024.0).floor() * 1024.0 + align;
+        pres.push(pre_stats(&field, x0, z0));
+        let field = |t: usize, full: bool, bx: f64, bz: f64| {
+            (0..if full { 9 } else { 2 })
+                .map(|o| {
+                    let (a, b, f, wt) = w.cont.octave(o);
+                    let (x, z) = (bx * 0.25 * f, bz * 0.25 * f);
+                    wt * if t == 0 { a.get(x, 0.0, z) } else { b.get(x * K, 0.0, z * K) }
+                })
+                .sum::<f32>()
+        };
+        let fl = filters(&field, x0, z0);
+        println!(
+            "  {seed} {:.3}m: pre {}/{}, coarse {:.3}, region {}/{}, at 23 {:.3} ({:.3}/{:.3}), at 36 {:.3}",
+            exact as f64 / 1e6,
+            fl.pre[0],
+            fl.pre[1],
+            fl.coarse[0] + fl.coarse[1],
+            fl.region[0],
+            fl.region[1],
+            fl.l23[0] + fl.l23[1],
+            fl.l23[0],
+            fl.l23[1],
+            fl.l36[0] + fl.l36[1]
+        );
+        fils.push(fl);
     }
     ratios.sort_by(f64::total_cmp);
     let mean = ratios.iter().sum::<f64>() / ratios.len().max(1) as f64;
     println!("{} islands: ratio mean {mean:.4}, from {:.4} to {:.4}", ratios.len(), ratios.first().unwrap_or(&0.0), ratios.last().unwrap_or(&0.0));
+    print_pre(&format!("pre-tests of the {min}+ islands"), &pres);
+    print_filters(&format!("filters of the {min}+ islands"), &fils);
 }
 
 #[cfg(test)]
