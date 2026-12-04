@@ -749,15 +749,16 @@ island of 2842694665392 again. Speed on the same algorithm:
 | | seeds a second |
 |---|---|
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on a 176-thread EPYC 9D64 | 1.98 billion |
+| `mushroom commission` on a 176-thread EPYC 9D64 (AVX-512) | 6.25 billion |
+| the same without its AVX-512 parts (one sample, window or offset at a time) | 1.98 billion |
 | this scan (`mushroom world --base B --worlds N`) on the same box | 250,000 |
 
-The GPU's lead is in the sampling (`filter_2_01a`: 303 million places a second against 10.7
-million, half the CPU's time) and the window scoring (590 billion windows a second against 65.5
-billion, a third); its seed filter is 3.2 times the CPU's (59.9 against 18.9 billion seeds a
-second). The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found 2842694665392,
-9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three more of 8m+
-(6129147219025 at 8.73m, 4538187296552 at 8,314,032, 4228938736336 at 8,120,080).
+The A100 is 3.2 times the box. The three stages that take the CPU's time, about 30% each: the
+seed filter (59.9 billion seeds a second on the GPU against 19.5 billion), the window scoring
+(590 billion windows against 239 billion) and the sampling of `filter_2_01a` (303 million places
+against 59.8 million). The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found
+2842694665392, 9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three
+more of 8m+ (6129147219025 at 8.73m, 4538187296552 at 8,314,032, 4228938736336 at 8,120,080).
 
 ### The ceiling with perfect noise inputs (`mushroom ceiling`)
 

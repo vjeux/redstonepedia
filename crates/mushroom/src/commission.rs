@@ -1,7 +1,8 @@
 //! COMMISSION ("CUDA Optimized Massive Mushroom Island Standalone Search Including Only
 //! Necessities": github.com/MinecraftAtHome/COMMISSION at d5a0179f, src/gpu.cu), Minecraft@Home's
 //! GPU search for the biggest mushroom islands, on CPU threads: the same stages, thresholds and
-//! float arithmetic, run depth-first per seed, so the two compare on one algorithm
+//! float arithmetic, run depth-first per seed (AVX-512 for the column sums, the window scores and
+//! the 16 x 16 samples, lane for lane the scalar arithmetic), so the two compare on one algorithm
 //! (docs/seedfind.md#commission). Its repository has no license, so its two learned lattice
 //! kernels (src/kernel_0A.h, src/kernel_0B.h) are read from a checkout at run time
 //! (`Kernels::load`), not copied here.
@@ -146,12 +147,14 @@ impl Config {
 #[derive(Clone, Copy)]
 pub struct Tab {
     pub p: [u8; 256],
+    /// p widened, for the AVX-512 gathers
+    q: [i32; 256],
     pub o: [f32; 3],
 }
 
 impl Default for Tab {
     fn default() -> Tab {
-        Tab { p: [0; 256], o: [0.0; 3] }
+        Tab { p: [0; 256], q: [0; 256], o: [0.0; 3] }
     }
 }
 
@@ -165,7 +168,7 @@ impl Tab {
             let j = r.int(256 - i as u32) as usize;
             p.swap(i, i + j);
         }
-        Tab { p, o }
+        Tab { p, q: p.map(|v| v as i32), o }
     }
 
     #[inline(always)]
@@ -258,6 +261,15 @@ impl Default for Conv {
 
 impl Conv {
     fn set(&mut self, t: &Tab, k: &Kernel) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        simd::conv(&mut self.0, t, k);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+        self.set_scalar(t, k);
+    }
+
+    /// `set` one offset at a time (the reference the AVX-512 one is tested against).
+    #[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f", not(test)), allow(dead_code))]
+    fn set_scalar(&mut self, t: &Tab, k: &Kernel) {
         for w in 0..256 {
             let pz: [usize; 6] = std::array::from_fn(|d| (t.p[(w + d) & 255] & 15) as usize);
             for (ky, cy) in k.iter().zip(self.0.iter_mut()) {
@@ -286,19 +298,36 @@ fn scores(c: &[[[f32; 512]; 6]; 2], i0: &[usize; 6], i1: &[usize; 6]) -> f32 {
     s
 }
 
-/// `filter_gradvecs_1`: the windows of octave -9 A's lattice whose centre scores at least -12 and
-/// whole at more than -18.5, their centres into `out`.
-fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
-    const CELL: i32 = 512;
+/// Octave -9 A's lattice cells, in noise coordinates.
+const CELL: i32 = 512;
+
+/// The centre of its window (0, 0), and its lattice columns' two y layers' offsets into p:
+/// c_Y(X) = p[p[X] + Y], X up to 261 (windows wrap).
+fn lattice(t: &Tab) -> (i32, i32, [[usize; 262]; 2]) {
     let (xc, zc) = (((2.5f32 - t.o[0]) * CELL as f32) as i32, ((2.5f32 - t.o[2]) * CELL as f32) as i32);
     let ny = t.o[1] as i32;
-    // the lattice column X's two y layers' offsets into p: c_Y(X) = p[p[X] + Y]
     let mut cxy = [[0usize; 262]; 2];
     let [c0, c1] = &mut cxy;
     for (x, (a, b)) in c0.iter_mut().zip(c1.iter_mut()).enumerate() {
         let px = t.p[x & 255] as i32;
         (*a, *b) = (t.perm(px + ny) as usize, t.perm(px + ny + 1) as usize);
     }
+    (xc, zc, cxy)
+}
+
+/// `filter_gradvecs_1`: the windows of octave -9 A's lattice whose centre scores at least -12 and
+/// whole at more than -18.5, their centres into `out`.
+fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    simd::gradvecs1(t, cv, out);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    gradvecs1_scalar(t, cv, out);
+}
+
+/// `gradvecs1` one window at a time (the reference the AVX-512 one is tested against).
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f", not(test)), allow(dead_code))]
+fn gradvecs1_scalar(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
+    let (xc, zc, cxy) = lattice(t);
     let c = &*cv.0;
     let mut gate = [0.0f32; 256];
     for nx in 0..256 {
@@ -350,6 +379,16 @@ fn gradvecs2(t: &Tab, cv: &Conv, ifb: f32, x: i32, z: i32, out: &mut Vec<(i32, i
 /// `filter_2_01a` / `filter_2_01b`: 16 x 16 samples 128 apart around (x, z) of one sum's octaves
 /// -9 and -8 (`t0`, `t1`, each [input factor, value factor]); at least `min` below -0.55.
 fn filter_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min: u32) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    return simd::count_01(t0, t1, f0, f1, x, z) >= min;
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    return count_01(t0, t1, f0, f1, x, z) >= min;
+}
+
+/// How many of `filter_01`'s samples are below -0.55, one at a time (the reference the AVX-512
+/// rows are tested against; the search's own without AVX-512).
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f", not(test)), allow(dead_code))]
+fn count_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> u32 {
     let (iy0, iy1) = (t0.o[1].floor() as i32, t1.o[1].floor() as i32);
     let (ry0, ry1) = (t0.o[1] - iy0 as f32, t1.o[1] - iy1 as f32);
     let mut n = 0;
@@ -376,7 +415,188 @@ fn filter_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min
             }
         }
     }
-    n >= min
+    n
+}
+
+/// `count_01`, `Conv::set` and `gradvecs1` 16 lanes at a time (AVX-512: the corners' hashes by
+/// gathers, 16-entry tables by `vpermps`), the same arithmetic lane by lane
+/// (`its_vectors_are_its_scalars`, `its_vector_windows_are_its_scalar_ones`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+mod simd {
+    use super::{lattice, Conv, Kernel, Tab, CELL};
+    use crate::{smooth, GRAD};
+    use core::arch::x86_64::*;
+
+    /// `Conv::set` 16 offsets at a time: a corner's kernel row is a 16-entry table read by its
+    /// gradient hash (`vpermps` reads the low 4 bits), summed over the six z corners in
+    /// `set_scalar`'s order.
+    pub fn conv(c: &mut [[[f32; 512]; 6]; 2], t: &Tab, k: &Kernel) {
+        // p twice, so p[w + d] needs no wrap
+        let mut pp = [0u8; 512];
+        pp[..256].copy_from_slice(&t.p);
+        pp[256..].copy_from_slice(&t.p);
+        for w0 in (0..256).step_by(16) {
+            unsafe {
+                let h: [__m512i; 6] = std::array::from_fn(|d| _mm512_cvtepu8_epi32(_mm_loadu_si128(pp[w0 + d..].as_ptr() as *const _)));
+                for (ky, cy) in k.iter().zip(c.iter_mut()) {
+                    for (kx, cx) in ky.iter().zip(cy.iter_mut()) {
+                        let mut s = _mm512_setzero_ps();
+                        for (kz, &h) in kx.iter().zip(&h) {
+                            s = _mm512_add_ps(s, _mm512_permutexvar_ps(h, _mm512_loadu_ps(kz.as_ptr())));
+                        }
+                        _mm512_storeu_ps(cx[w0..].as_mut_ptr(), s);
+                        _mm512_storeu_ps(cx[w0 + 256..].as_mut_ptr(), s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gradvecs1_scalar` 16 windows (z) at a time: the centre's sums, then where any passes all
+    /// 12, in its order.
+    pub fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
+        let (xc, zc, cxy) = lattice(t);
+        let c = &*cv.0;
+        for nx in 0..256 {
+            let i0: [usize; 6] = std::array::from_fn(|x| cxy[0][nx + x]);
+            let i1: [usize; 6] = std::array::from_fn(|x| cxy[1][nx + x]);
+            for z0 in (0..256).step_by(16) {
+                unsafe {
+                    let ld = |y: usize, x: usize, i: usize| _mm512_loadu_ps(c[y][x][i + z0..].as_ptr());
+                    let gate = _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(ld(0, 2, i0[2]), ld(0, 3, i0[3])), ld(1, 2, i1[2])), ld(1, 3, i1[3]));
+                    let m = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(gate, _mm512_set1_ps(-12.0));
+                    if m == 0 {
+                        continue;
+                    }
+                    let mut s = _mm512_setzero_ps();
+                    for x in 0..6 {
+                        s = _mm512_add_ps(s, ld(0, x, i0[x]));
+                        s = _mm512_add_ps(s, ld(1, x, i1[x]));
+                    }
+                    let mut m = m & _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s, _mm512_set1_ps(-18.5));
+                    while m != 0 {
+                        let nz = z0 + m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        out.push((xc + nx as i32 * CELL, zc + nz as i32 * CELL));
+                    }
+                }
+            }
+        }
+    }
+
+    const fn column(k: usize) -> [f32; 16] {
+        let mut a = [0.0; 16];
+        let mut i = 0;
+        while i < 16 {
+            a[i] = GRAD[i][k];
+            i += 1;
+        }
+        a
+    }
+
+    /// `GRAD`'s x, y and z components.
+    const G: [[f32; 16]; 3] = [column(0), column(1), column(2)];
+
+    /// One octave across a row's 16 x samples: what depends on x alone (the lattice fractions,
+    /// their smoothstep, the corners' hash prefixes p[p[X] + Y]), and the corner hashes of the
+    /// lattice row last read (consecutive sample rows share it; a row's dz = 1 corners are the
+    /// next row's dz = 0 ones).
+    pub struct Oct {
+        fx: __m512,
+        gx: __m512,
+        sx: __m512,
+        /// p[p[X] + iy], p[p[X] + iy + 1], p[p[X + 1] + iy], p[p[X + 1] + iy + 1]
+        pre: [__m512i; 4],
+        ry: f32,
+        sy: f32,
+        iz: i32,
+        /// corners 000 100 010 110 001 101 011 111 of lattice row `iz`
+        c: [__m512i; 8],
+        g: [__m512; 3],
+    }
+
+    impl Oct {
+        #[inline(always)]
+        fn gather(t: &Tab, i: __m512i) -> __m512i {
+            unsafe { _mm512_i32gather_epi32::<4>(_mm512_and_si512(i, _mm512_set1_epi32(255)), t.q.as_ptr() as *const _) }
+        }
+
+        /// `xw` the samples' x (noise coordinates), `f` [input factor, value factor].
+        #[inline(always)]
+        pub fn new(t: &Tab, f: [f32; 2], xw: __m512) -> Oct {
+            let iy = t.o[1].floor() as i32;
+            let ry = t.o[1] - iy as f32;
+            unsafe {
+                let xv = _mm512_fmadd_ps(xw, _mm512_set1_ps(f[0]), _mm512_set1_ps(t.o[0]));
+                let xf = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(xv);
+                let (ix, fx) = (_mm512_cvttps_epi32(xf), _mm512_sub_ps(xv, xf));
+                let add = |a: __m512i, b: i32| _mm512_add_epi32(a, _mm512_set1_epi32(b));
+                let (p0, p1) = (Oct::gather(t, ix), Oct::gather(t, add(ix, 1)));
+                let pre = [Oct::gather(t, add(p0, iy)), Oct::gather(t, add(p0, iy + 1)), Oct::gather(t, add(p1, iy)), Oct::gather(t, add(p1, iy + 1))];
+                // `smooth`: x x x (x (6 x - 15) + 10), unfused as there
+                let x3 = _mm512_mul_ps(_mm512_mul_ps(fx, fx), fx);
+                let sx = _mm512_mul_ps(x3, _mm512_add_ps(_mm512_mul_ps(fx, _mm512_sub_ps(_mm512_mul_ps(fx, _mm512_set1_ps(6.0)), _mm512_set1_ps(15.0))), _mm512_set1_ps(10.0)));
+                let gx = _mm512_sub_ps(fx, _mm512_set1_ps(1.0));
+                Oct { fx, gx, sx, pre, ry, sy: smooth(ry), iz: i32::MIN, c: [_mm512_setzero_si512(); 8], g: G.map(|k| _mm512_loadu_ps(k.as_ptr())) }
+            }
+        }
+
+        /// The noise at the row `zw` (noise coordinates; rows in increasing z).
+        #[inline(always)]
+        pub fn row(&mut self, t: &Tab, f: [f32; 2], zw: f32) -> __m512 {
+            let zc = zw.mul_add(f[0], t.o[2]);
+            let iz = zc.floor() as i32;
+            let rz = zc - iz as f32;
+            let (ry, gy, gz) = (self.ry, self.ry - 1.0, rz - 1.0);
+            unsafe {
+                if iz != self.iz {
+                    let add = |a: __m512i, b: i32| _mm512_add_epi32(a, _mm512_set1_epi32(b));
+                    let [p00, p01, p10, p11] = self.pre;
+                    let low = if iz == self.iz + 1 { [self.c[4], self.c[5], self.c[6], self.c[7]] } else { [p00, p10, p01, p11].map(|p| Oct::gather(t, add(p, iz))) };
+                    let up = [p00, p10, p01, p11].map(|p| Oct::gather(t, add(p, iz + 1)));
+                    self.c = [low[0], low[1], low[2], low[3], up[0], up[1], up[2], up[3]];
+                    self.iz = iz;
+                }
+                let (c, g) = (&self.c, &self.g);
+                // `grad`: x g_x + (y g_y + z g_z), fused as there
+                let dot = |h: __m512i, x: __m512, y: f32, z: f32| {
+                    let yz = _mm512_fmadd_ps(_mm512_set1_ps(y), _mm512_permutexvar_ps(h, g[1]), _mm512_mul_ps(_mm512_set1_ps(z), _mm512_permutexvar_ps(h, g[2])));
+                    _mm512_fmadd_ps(x, _mm512_permutexvar_ps(h, g[0]), yz)
+                };
+                let (fx, gx) = (self.fx, self.gx);
+                let n = [dot(c[0], fx, ry, rz), dot(c[1], gx, ry, rz), dot(c[2], fx, gy, rz), dot(c[3], gx, gy, rz), dot(c[4], fx, ry, gz), dot(c[5], gx, ry, gz), dot(c[6], fx, gy, gz), dot(c[7], gx, gy, gz)];
+                let (sx, sy, sz) = (self.sx, _mm512_set1_ps(self.sy), _mm512_set1_ps(smooth(rz)));
+                let lerp = |t: __m512, a: __m512, b: __m512| _mm512_fmadd_ps(t, _mm512_sub_ps(b, a), a);
+                lerp(sz, lerp(sy, lerp(sx, n[0], n[1]), lerp(sx, n[2], n[3])), lerp(sy, lerp(sx, n[4], n[5]), lerp(sx, n[6], n[7])))
+            }
+        }
+    }
+
+    /// One octave's noise at a row's 16 samples (x `xw`, z `zw`).
+    #[cfg(test)]
+    pub fn row(t: &Tab, f: [f32; 2], xw: __m512, zw: f32) -> __m512 {
+        Oct::new(t, f, xw).row(t, f, zw)
+    }
+
+    /// The 16 x positions of a row at x (`count_01`'s x + 128 i - 960), as floats.
+    pub fn xs(x: i32) -> __m512 {
+        unsafe { _mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_set1_epi32(x - 960), _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), _mm512_set1_epi32(128)))) }
+    }
+
+    pub fn count_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> u32 {
+        let xw = xs(x);
+        let (mut a, mut b) = (Oct::new(t0, f0, xw), Oct::new(t1, f1, xw));
+        let mut n = 0;
+        for j in 0..16 {
+            let zw = (z + j * 128 - 960) as f32;
+            let (u, v) = (a.row(t0, f0, zw), b.row(t1, f1, zw));
+            unsafe {
+                let v = _mm512_fmadd_ps(v, _mm512_set1_ps(f1[1]), _mm512_mul_ps(u, _mm512_set1_ps(f0[1])));
+                n += _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(-0.55)).count_ones();
+            }
+        }
+        n
+    }
 }
 
 /// One of `filter_2a`..`filter_2d` (`KernelFilter2::Template`).
@@ -717,6 +937,60 @@ mod tests {
             // the score reads each fraction to 24 bits, the float offset keeps 16 of them: up to
             // 2^-16 apart, times the weights' sum (1)
             assert!((c.score(seed) - want).abs() < 2e-5, "seed {seed}: {} vs {want}", c.score(seed));
+        }
+    }
+
+    /// The vector rows are the scalar samples bit for bit, and count what they count.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    #[test]
+    fn its_vectors_are_its_scalars() {
+        let c = Config::default();
+        for seed in [1i64, 2842694665392, -9149722601043664674] {
+            let fk = c.forks(seed);
+            let tabs: Vec<Tab> = (0..4).map(|l| Tab::new(fk[l % 2], c.oct[l / 2])).collect();
+            for k in 0..64i32 {
+                let (x, z) = (k * 117_331 % 3_000_000 - 1_500_000, k * 77_777 % 3_000_000 - 1_500_000);
+                for (l, t) in tabs.iter().enumerate() {
+                    let f = [c.f[l / 2][l % 2], c.f[l / 2][2]];
+                    let mut v = [0.0f32; 16];
+                    unsafe { core::arch::x86_64::_mm512_storeu_ps(v.as_mut_ptr(), simd::row(t, f, simd::xs(x), z as f32)) };
+                    for (i, v) in v.iter().enumerate() {
+                        let xs = ((x + i as i32 * 128 - 960) as f32).mul_add(f[0], t.o[0]);
+                        let zs = (z as f32).mul_add(f[0], t.o[2]);
+                        let (ix, iy, iz) = (xs.floor() as i32, t.o[1].floor() as i32, zs.floor() as i32);
+                        let want = interp(&t.cell(ix, iy, iz), xs - ix as f32, t.o[1] - iy as f32, zs - iz as f32);
+                        assert_eq!(v.to_bits(), want.to_bits(), "seed {seed} layer {l} at {x} {z}, lane {i}");
+                    }
+                }
+                for s in 0..2 {
+                    let (f0, f1) = ([c.f[0][s], c.f[0][2]], [c.f[1][s], c.f[1][2]]);
+                    assert_eq!(simd::count_01(&tabs[s], &tabs[2 + s], f0, f1, x, z), count_01(&tabs[s], &tabs[2 + s], f0, f1, x, z));
+                }
+            }
+        }
+    }
+
+    /// The AVX-512 window scores are the scalar ones (on a made-up kernel: COMMISSION's is not in
+    /// this repository): the same column sums, the same windows kept, in the same order.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    #[test]
+    fn its_vector_windows_are_its_scalar_ones() {
+        let mut k = Box::new([[[[0.0f32; 16]; 6]; 6]; 2]);
+        let mut r = Rng((1, 2));
+        for v in k.iter_mut().flatten().flatten().flatten() {
+            *v = -0.6 * r.float();
+        }
+        let c = Config::default();
+        for seed in [1i64, 2842694665392] {
+            let t = Tab::new(c.forks(seed)[0], c.oct[0]);
+            let (mut a, mut b) = (Conv::default(), Conv::default());
+            simd::conv(&mut a.0, &t, &k);
+            b.set_scalar(&t, &k);
+            assert!(a.0 == b.0, "seed {seed}: the column sums differ");
+            let (mut va, mut vb) = (Vec::new(), Vec::new());
+            simd::gradvecs1(&t, &a, &mut va);
+            gradvecs1_scalar(&t, &b, &mut vb);
+            assert!(!vb.is_empty() && vb.len() < 65536 && va == vb, "seed {seed}: {} windows vs {}", va.len(), vb.len());
         }
     }
 
