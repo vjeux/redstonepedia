@@ -3,9 +3,7 @@
 //! GPU search for the biggest mushroom islands, on CPU threads: the same stages, thresholds and
 //! float arithmetic, run depth-first per seed (AVX-512 for the column sums, the window scores and
 //! the 16 x 16 samples, lane for lane the scalar arithmetic), so the two compare on one algorithm
-//! (docs/seedfind.md#commission). Its repository has no license, so its two learned lattice
-//! kernels (src/kernel_0A.h, src/kernel_0B.h) are read from a checkout at run time
-//! (`Kernels::load`), not copied here.
+//! (docs/seedfind.md#commission). Its two learned lattice kernels are in `kernels`.
 //!
 //! Per seed, in noise coordinates (blocks / 4), "A" and "B" the continentalness' two sums:
 //! 1. `filter_seeds`: octaves -9, -8 and -7's fractional y offsets, from the random's draws alone
@@ -221,32 +219,7 @@ fn interp(c: &[u8; 8], fx: f32, fy: f32, fz: f32) -> f32 {
 /// the window (`host_kernel_0A`'s [y][x][z][V]).
 pub type Kernel = [[[[f32; 16]; 6]; 6]; 2];
 
-/// COMMISSION's two kernels (octave -9 A, B).
-pub struct Kernels {
-    pub a: Box<Kernel>,
-    pub b: Box<Kernel>,
-}
-
-impl Kernels {
-    /// From a COMMISSION checkout `dir` (its src/kernel_0A.h and src/kernel_0B.h: the 1,152 float
-    /// literals of each array, in order).
-    pub fn load(dir: &std::path::Path) -> Result<Kernels, String> {
-        let read = |name: &str| -> Result<Box<Kernel>, String> {
-            let path = dir.join("src").join(name);
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let v: Vec<f32> = text.split(|c: char| c.is_whitespace() || ",{};=".contains(c)).filter_map(|t| t.strip_suffix('f')?.parse().ok()).collect();
-            if v.len() != 2 * 6 * 6 * 16 {
-                return Err(format!("{}: {} numbers, not 1,152", path.display(), v.len()));
-            }
-            let mut k = Box::new([[[[0.0f32; 16]; 6]; 6]; 2]);
-            for (i, x) in v.into_iter().enumerate() {
-                k[i / 576][i / 96 % 6][i / 16 % 6][i % 16] = x;
-            }
-            Ok(k)
-        };
-        Ok(Kernels { a: read("kernel_0A.h")?, b: read("kernel_0B.h")? })
-    }
-}
+pub mod kernels;
 
 /// A seed's kernel column sums, [y layer][x in the window][w]: the six corners p[w..w + 6]
 /// (`conv_z0`, `conv_z1`). w < 512, the 256 offsets twice, so an offset plus a z needs no wrap;
@@ -668,7 +641,6 @@ pub const STAGES: [&str; 14] = [
 /// One thread's tables, buffers and counts.
 struct Worker<'a> {
     c: &'a Config,
-    k: &'a Kernels,
     /// Layer 2 i + s: octave i, sum s.
     tabs: Box<[Tab; 18]>,
     conv: Conv,
@@ -707,7 +679,7 @@ impl Worker<'_> {
         self.tabs[0] = Tab::new(f[0], c.oct[0]);
         self.count(1, 1, 1);
         self.lap(1);
-        self.conv.set(&self.tabs[0], &self.k.a);
+        self.conv.set(&self.tabs[0], &kernels::A);
         a.clear();
         gradvecs1(&self.tabs[0], &self.conv, a);
         self.count(2, 256 * 256, a.len());
@@ -728,7 +700,7 @@ impl Worker<'_> {
         self.tabs[1] = Tab::new(f[1], c.oct[0]);
         self.tabs[3] = Tab::new(f[1], c.oct[1]);
         self.lap(1);
-        self.conv.set(&self.tabs[1], &self.k.b);
+        self.conv.set(&self.tabs[1], &kernels::B);
         b.clear();
         for &(x, z) in a.iter() {
             gradvecs2(&self.tabs[1], &self.conv, c.f[0][1], x, z, b);
@@ -788,7 +760,7 @@ struct Part {
 }
 
 /// COMMISSION over seeds base..base + n on `threads` threads (blocks of 2^20 seeds).
-pub fn search(base: i64, n: u64, threads: usize, k: &Kernels) -> Report {
+pub fn search(base: i64, n: u64, threads: usize) -> Report {
     const BLOCK: u64 = 1 << 20;
     let c = Config::default();
     let next = AtomicU64::new(0);
@@ -797,7 +769,7 @@ pub fn search(base: i64, n: u64, threads: usize, k: &Kernels) -> Report {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
-                    let mut w = Worker { c: &c, k, tabs: Box::new([Tab::default(); 18]), conv: Conv::default(), st: [[0; 3]; 14], found: Vec::new(), a: Vec::new(), b: Vec::new(), t: Instant::now() };
+                    let mut w = Worker { c: &c, tabs: Box::new([Tab::default(); 18]), conv: Conv::default(), st: [[0; 3]; 14], found: Vec::new(), a: Vec::new(), b: Vec::new(), t: Instant::now() };
                     let mut kept = Vec::new();
                     loop {
                         let lo = next.fetch_add(1, Ordering::Relaxed) * BLOCK;
@@ -970,8 +942,8 @@ mod tests {
         }
     }
 
-    /// The AVX-512 window scores are the scalar ones (on a made-up kernel: COMMISSION's is not in
-    /// this repository): the same column sums, the same windows kept, in the same order.
+    /// The AVX-512 window scores are the scalar ones (on a made-up kernel that lets many windows
+    /// through): the same column sums, the same windows kept, in the same order.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     #[test]
     fn its_vector_windows_are_its_scalar_ones() {
@@ -992,6 +964,13 @@ mod tests {
             gradvecs1_scalar(&t, &b, &mut vb);
             assert!(!vb.is_empty() && vb.len() < 65536 && va == vb, "seed {seed}: {} windows vs {}", va.len(), vb.len());
         }
+    }
+
+    /// The A100's 9,370,288-block island (seed 2842694665392) passes every stage, at the place
+    /// the AVX-512 build and the A100 run found it (blocks).
+    #[test]
+    fn it_finds_the_9_37m_island() {
+        assert_eq!(search(2842694665392, 1, 1).found, vec![(2842694665392, 23990252, -18251016)]);
     }
 
     /// Its float noise is the game's continentalness (before the offset noise's shift), near the

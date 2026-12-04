@@ -3,7 +3,7 @@
 //! 1,024 worlds, older files a line per world; F every island of at least --min-area: seed area
 //! cells chunks x0 x1 z0 z1 lowest x z).
 //! `mushroom world --seed S1,S2,...`: single worlds, one per thread. `mushroom island --seed S --x X --z Z`: the
-//! exact island holding a block. `mushroom commission --commission DIR --base B --worlds N`:
+//! exact island holding a block. `mushroom commission --base B --worlds N`:
 //! COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`); `mushroom filter-seeds`:
 //! its seed filter's pass rates. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
@@ -762,15 +762,12 @@ fn main() {
             eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
         }
         Some("commission") => {
-            // commission --commission DIR --base B --worlds N [--threads T] [--size 8000000]:
-            // COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`; DIR a checkout of
-            // github.com/MinecraftAtHome/COMMISSION for its two kernels): its stage table, then each
-            // place that passed every stage with the exact island there and the world's largest
-            // (`scan`), marked * from --size
-            let dir: String = arg(&args, "--commission", String::new());
-            let k = commission::Kernels::load(std::path::Path::new(&dir)).unwrap_or_else(|e| panic!("--commission: a COMMISSION checkout ({e})"));
+            // commission --base B --worlds N [--threads T] [--size 8000000]: COMMISSION's GPU
+            // pipeline on CPU threads (`mushroom::commission`): its stage table, then each place
+            // that passed every stage with the exact island there and the world's largest (`scan`),
+            // marked * from --size
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
-            let r = commission::search(arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32), threads, &k);
+            let r = commission::search(arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32), threads);
             print!("{}", r.table());
             let size: u64 = arg(&args, "--size", 8_000_000);
             let mut sc = Scratch::default();

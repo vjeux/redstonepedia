@@ -718,9 +718,8 @@ cells (-1.065, -0.93), found with pairs of basins of 20 cells (`basin_min` 5).
 
 Minecraft@Home's search behind the community's records since Sep 2025:
 [COMMISSION](https://github.com/MinecraftAtHome/COMMISSION) (CUDA; d5a0179f read Dec 4, 2026).
-`mushroom::commission` is its pipeline on CPU threads, the same stages, thresholds and float
-arithmetic (`mushroom commission --commission <its checkout>`: its repository has no license, so
-its two learned kernels are read from the checkout, not copied). Per seed:
+`mushroom::commission` is its pipeline on CPU threads, the same stages, thresholds, float
+arithmetic and learned kernels (`mushroom commission --base B --worlds N`). Per seed:
 
 1. **A filter on the noise's offsets, before any table is built.** Octaves -9, -8 and -7's
    fractional y offsets, both sums, from the random's draws alone; kept when 0.35, 0.11 and 0.04
