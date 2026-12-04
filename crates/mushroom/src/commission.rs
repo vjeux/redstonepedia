@@ -95,6 +95,14 @@ pub struct Config {
     yo: [(u64, u64); 3],
     /// Per octave: A's input factor, B's, the value factor (floats, as the kernels use them).
     pub f: [[f32; 3]; 9],
+    /// The first term is below `MAX_SCORE` exactly when its y offset's 24 bits are within this
+    /// of 2^23 (the term grows with their distance; `the_first_term_is_an_interval`).
+    span: u64,
+}
+
+/// The first term at 24 bits `j` from 2^23, as `Config::score` computes it.
+fn first_term(j: u32) -> f32 {
+    0.35 * (j as f32 * 5.960_464_5e-8)
 }
 
 impl Default for Config {
@@ -110,7 +118,17 @@ impl Default for Config {
             value *= 0.5;
         }
         let yo = std::array::from_fn(|i| step(oct[i]));
-        Config { cont: name_hash("minecraft:continentalness"), oct, yo, f }
+        // the least distance whose first term fails (the term never falls as the distance grows)
+        let (mut lo, mut hi) = (0u32, 1 << 23);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if first_term(mid) >= MAX_SCORE {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Config { cont: name_hash("minecraft:continentalness"), oct, yo, f, span: lo as u64 }
     }
 }
 
@@ -438,13 +456,27 @@ mod simd {
         cont: [__m512i; 2],
         yo: [[__m512i; 2]; 3],
         low24: __m512i,
+        /// The first term's pass as an unsigned range of its draw shifted left 8 (the 24 bits on
+        /// top): from `lo1`, `span1` wide.
+        lo1: __m512i,
+        span1: __m512i,
     }
 
     impl Keys {
         pub fn new(c: &Config) -> Keys {
             unsafe {
                 let v = |x: u64| _mm512_set1_epi64(x as i64);
-                Keys { silver: v(super::SILVER), golden: v(super::GOLDEN), m1: v(0xBF58_476D_1CE4_E5B9), m2: v(0x94D0_49BB_1331_11EB), cont: [v(c.cont.0), v(c.cont.1)], yo: c.yo.map(|y| [v(y.0), v(y.1)]), low24: v(0xFF_FFFF) }
+                Keys {
+                    silver: v(super::SILVER),
+                    golden: v(super::GOLDEN),
+                    m1: v(0xBF58_476D_1CE4_E5B9),
+                    m2: v(0x94D0_49BB_1331_11EB),
+                    cont: [v(c.cont.0), v(c.cont.1)],
+                    yo: c.yo.map(|y| [v(y.0), v(y.1)]),
+                    low24: v(0xFF_FFFF),
+                    lo1: v(((1 << 23) - c.span + 1) << 40),
+                    span1: v((2 * c.span - 1) << 40),
+                }
             }
         }
 
@@ -481,10 +513,35 @@ mod simd {
         }
 
         /// `Config::first` of 8 seeds.
+        #[cfg(test)]
         #[inline(always)]
         pub fn first(&self, s: __m512i) -> __m256 {
             let (a, _) = fork(self.noise(s));
             unsafe { _mm256_mul_ps(_mm256_set1_ps(0.35), self.dist(step(a), 0)) }
+        }
+
+        /// A seed's term from its first draw's y offset (octave -9's in fork `f`, unstepped) below
+        /// `MAX_SCORE`: its 24 bits within `Config::span` of 2^23, by integers.
+        #[inline(always)]
+        fn term_passes(&self, f: (__m512i, __m512i)) -> __mmask8 {
+            let f = step(f);
+            unsafe {
+                let r = out((_mm512_xor_si512(f.0, self.yo[0][0]), _mm512_xor_si512(f.1, self.yo[0][1])));
+                _mm512_cmplt_epu64_mask(_mm512_sub_epi64(_mm512_slli_epi64::<8>(r), self.lo1), self.span1)
+            }
+        }
+
+        /// `Config::first` below `MAX_SCORE`, 8 seeds.
+        #[inline(always)]
+        pub fn first_passes(&self, s: __m512i) -> __mmask8 {
+            self.term_passes(fork(self.noise(s)).0)
+        }
+
+        /// The second term (fork B's octave -9) alone below `MAX_SCORE`, 8 seeds: the score is at
+        /// least it (a fused multiply-add of non-negative terms), so a seed it fails fails.
+        #[inline(always)]
+        pub fn second_passes(&self, s: __m512i) -> __mmask8 {
+            self.term_passes(fork(fork(self.noise(s)).1).0)
         }
 
         /// `Config::score` of 8 seeds.
@@ -530,7 +587,8 @@ mod simd {
     }
 
     /// `filter_seeds_scalar` 8 seeds at a time: the first terms, the seeds left packed
-    /// (`vpcompressq`), their whole scores; the same seeds in the same order.
+    /// (`vpcompressq`), the second terms alone (a necessary condition), the seeds left packed
+    /// again, their whole scores; the same seeds in the same order.
     pub fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
         let k = Keys::new(c);
         let (mut cand, mut nc) = ([0i64; 256 + 8], 0);
@@ -539,7 +597,7 @@ mod simd {
             let lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
             for j in (0..full).step_by(8) {
                 let seeds = _mm512_add_epi64(_mm512_set1_epi64(s.wrapping_add(j as i64)), lanes);
-                let m = _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.first(seeds), _mm256_set1_ps(MAX_SCORE));
+                let m = k.first_passes(seeds);
                 _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
                 nc += m.count_ones() as usize;
             }
@@ -551,13 +609,21 @@ mod simd {
                 nc += 1;
             }
         }
-        let fullc = nc.div_ceil(8) * 8;
-        for j in (0..fullc).step_by(8) {
-            // the last group's lanes past nc hold seeds already passed (their bits dropped)
-            let live = if nc - j >= 8 { 0xFF } else { (1u8 << (nc - j)) - 1 };
-            let mut m = live & unsafe { _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.score(_mm512_loadu_si512(cand[j..].as_ptr() as *const _)), _mm256_set1_ps(MAX_SCORE)) };
+        // the last group's lanes past the count hold seeds already passed (their bits dropped)
+        let live = |n: usize, j: usize| if n - j >= 8 { 0xFF } else { (1u8 << (n - j)) - 1 };
+        let (mut cand2, mut nc2) = ([0i64; 256 + 8], 0);
+        for j in (0..nc.div_ceil(8) * 8).step_by(8) {
+            unsafe {
+                let seeds = _mm512_loadu_si512(cand[j..].as_ptr() as *const _);
+                let m = live(nc, j) & k.second_passes(seeds);
+                _mm512_storeu_si512(cand2[nc2..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
+                nc2 += m.count_ones() as usize;
+            }
+        }
+        for j in (0..nc2.div_ceil(8) * 8).step_by(8) {
+            let mut m = live(nc2, j) & unsafe { _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.score(_mm512_loadu_si512(cand2[j..].as_ptr() as *const _)), _mm256_set1_ps(MAX_SCORE)) };
             while m != 0 {
-                kept.push(cand[j + m.trailing_zeros() as usize]);
+                kept.push(cand2[j + m.trailing_zeros() as usize]);
                 m &= m - 1;
             }
         }
@@ -666,20 +732,21 @@ mod simd {
     pub fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
         let (xc, zc, cxy) = lattice(t);
         let (c, q) = (&*cv.0, &*cv.1);
+        let qp = [q[0][0].as_ptr(), q[0][1].as_ptr(), q[1][0].as_ptr(), q[1][1].as_ptr()];
         for nx in 0..256 {
-            let i0: [usize; 6] = std::array::from_fn(|x| cxy[0][nx + x]);
-            let i1: [usize; 6] = std::array::from_fn(|x| cxy[1][nx + x]);
-            // the centre's four columns (each run of 256 z starts within its 512)
-            let qb = [q[0][0][i0[2]..].as_ptr(), q[0][1][i0[3]..].as_ptr(), q[1][0][i1[2]..].as_ptr(), q[1][1][i1[3]..].as_ptr()];
+            // the centre's four columns' offsets (below 256: each run of 256 z ends within its 512)
+            let off = [cxy[0][nx + 2], cxy[0][nx + 3], cxy[1][nx + 2], cxy[1][nx + 3]];
             for z0 in (0..256).step_by(64) {
                 let mut m = unsafe {
-                    let ld = |k: usize| _mm512_loadu_si512(qb[k].add(z0) as *const _);
+                    let ld = |k: usize| _mm512_loadu_si512(qp[k].add(off[k] + z0) as *const _);
                     let s = _mm512_adds_epi8(_mm512_adds_epi8(_mm512_adds_epi8(ld(0), ld(1)), ld(2)), ld(3));
                     _mm512_cmpgt_epi8_mask(s, _mm512_set1_epi8(KEEP1 - 1))
                 };
                 while m != 0 {
                     let zz = z0 + (m.trailing_zeros() as usize & !15);
                     m &= !(0xFFFFu64 << (zz - z0));
+                    let i0: [usize; 6] = std::array::from_fn(|x| cxy[0][nx + x]);
+                    let i1: [usize; 6] = std::array::from_fn(|x| cxy[1][nx + x]);
                     unsafe {
                         let ld = |y: usize, x: usize, i: usize| _mm512_loadu_ps(c[y][x][i + zz..].as_ptr());
                         let gate = _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(ld(0, 2, i0[2]), ld(0, 3, i0[3])), ld(1, 2, i1[2])), ld(1, 3, i1[3]));
@@ -749,14 +816,16 @@ mod simd {
             }
         }
 
-        /// `xw` the samples' x (noise coordinates), `f` [input factor, value factor].
+        /// `xw` the samples' x (noise coordinates), `f` [input factor, value factor]; `FUSED`: the
+        /// lattice coordinate as one fused multiply-add (`filter_01`'s), else a product then a sum
+        /// (`Tab::sample`'s).
         #[inline(always)]
-        pub fn new(t: &Tab, f: [f32; 2], xw: __m512) -> Oct {
+        pub fn new<const FUSED: bool>(t: &Tab, f: [f32; 2], xw: __m512) -> Oct {
             let iy = t.o[1].floor() as i32;
             let ry = t.o[1] - iy as f32;
             unsafe {
                 let pt: [__m512i; 4] = std::array::from_fn(|k| _mm512_loadu_si512(t.p[64 * k..].as_ptr() as *const _));
-                let xv = _mm512_fmadd_ps(xw, _mm512_set1_ps(f[0]), _mm512_set1_ps(t.o[0]));
+                let xv = if FUSED { _mm512_fmadd_ps(xw, _mm512_set1_ps(f[0]), _mm512_set1_ps(t.o[0])) } else { _mm512_add_ps(_mm512_mul_ps(xw, _mm512_set1_ps(f[0])), _mm512_set1_ps(t.o[0])) };
                 let xf = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(xv);
                 let (ix, fx) = (_mm512_cvttps_epi32(xf), _mm512_sub_ps(xv, xf));
                 // the hashes in bytes (indices wrap at 256 as bytes do)
@@ -772,10 +841,10 @@ mod simd {
             }
         }
 
-        /// The noise at the row `zw` (noise coordinates; rows in increasing z).
+        /// The noise at the row `zw` (noise coordinates; rows in increasing z); `FUSED` as `new`.
         #[inline(always)]
-        pub fn row(&mut self, t: &Tab, f: [f32; 2], zw: f32) -> __m512 {
-            let zc = zw.mul_add(f[0], t.o[2]);
+        pub fn row<const FUSED: bool>(&mut self, t: &Tab, f: [f32; 2], zw: f32) -> __m512 {
+            let zc = if FUSED { zw.mul_add(f[0], t.o[2]) } else { zw * f[0] + t.o[2] };
             let iz = zc.floor() as i32;
             let rz = zc - iz as f32;
             let (ry, gy, gz) = (self.ry, self.ry - 1.0, rz - 1.0);
@@ -808,7 +877,7 @@ mod simd {
     /// One octave's noise at a row's 16 samples (x `xw`, z `zw`).
     #[cfg(test)]
     pub fn row(t: &Tab, f: [f32; 2], xw: __m512, zw: f32) -> __m512 {
-        Oct::new(t, f, xw).row(t, f, zw)
+        Oct::new::<true>(t, f, xw).row::<true>(t, f, zw)
     }
 
     /// The 16 x positions of a row at x (`count_01`'s x + 128 i - 960), as floats.
@@ -818,17 +887,48 @@ mod simd {
 
     pub fn count_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> u32 {
         let xw = xs(x);
-        let (mut a, mut b) = (Oct::new(t0, f0, xw), Oct::new(t1, f1, xw));
+        let (mut a, mut b) = (Oct::new::<true>(t0, f0, xw), Oct::new::<true>(t1, f1, xw));
         let mut n = 0;
         for j in 0..16 {
             let zw = (z + j * 128 - 960) as f32;
-            let (u, v) = (a.row(t0, f0, zw), b.row(t1, f1, zw));
+            let (u, v) = (a.row::<true>(t0, f0, zw), b.row::<true>(t1, f1, zw));
             unsafe {
                 let v = _mm512_fmadd_ps(v, _mm512_set1_ps(f1[1]), _mm512_mul_ps(u, _mm512_set1_ps(f0[1])));
                 n += _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(-0.55)).count_ones();
             }
         }
         n
+    }
+
+    /// `count_2_scalar` 16 samples (x) at a time: per layer an `Oct` along each 16, the layers
+    /// summed in order as fused multiply-adds.
+    pub fn count_2(tabs: &[Tab; 18], f: &[[f32; 3]; 9], g: &super::Grid, x: i32, z: i32) -> (u32, i32, i32) {
+        let off = -(g.step * (g.side - 1) / 2);
+        let (mut n, mut dx, mut dz) = (0u32, 0i32, 0i32);
+        for i0 in (0..g.side).step_by(16) {
+            unsafe {
+                let lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                // the samples' offsets from x, and their x
+                let ox = _mm512_add_epi32(_mm512_set1_epi32(i0 * g.step + off), _mm512_mullo_epi32(lane, _mm512_set1_epi32(g.step)));
+                let xw = _mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_set1_epi32(x), ox));
+                let mut oct: [Oct; 18] = std::array::from_fn(|l| if l < g.layers { Oct::new::<false>(&tabs[l], [f[l / 2][l % 2], f[l / 2][2]], xw) } else { Oct::new::<false>(&tabs[0], [0.0, 0.0], xw) });
+                for j in 0..g.side {
+                    let zs = z + j * g.step + off;
+                    let mut v = _mm512_setzero_ps();
+                    for (l, o) in oct[..g.layers].iter_mut().enumerate() {
+                        let fl = [f[l / 2][l % 2], f[l / 2][2]];
+                        v = _mm512_fmadd_ps(o.row::<false>(&tabs[l], fl, zs as f32), _mm512_set1_ps(fl[1]), v);
+                    }
+                    let m = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(-1.05));
+                    n += m.count_ones();
+                    if g.center {
+                        dx += _mm512_mask_reduce_add_epi32(m, ox);
+                        dz += m.count_ones() as i32 * (zs - z);
+                    }
+                }
+            }
+        }
+        (n, dx, dz)
     }
 }
 
@@ -855,6 +955,17 @@ pub const GRIDS: [Grid; 4] = [
 /// `g`'s samples around (x, z): where it passes, its place (moved for `g.center`; the mean by
 /// integer division, as COMMISSION's).
 fn filter_2(tabs: &[Tab; 18], f: &[[f32; 3]; 9], g: &Grid, x: i32, z: i32) -> Option<(i32, i32)> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    let (n, dx, dz) = simd::count_2(tabs, f, g, x, z);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
+    let (n, dx, dz) = count_2_scalar(tabs, f, g, x, z);
+    (n >= g.min).then(|| if g.center { (x + dx / n as i32, z + dz / n as i32) } else { (x, z) })
+}
+
+/// `g`'s samples around (x, z) below -1.05: how many, and the sums of their offsets from (x, z)
+/// (`g.center` only), one at a time.
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi", not(test)), allow(dead_code))]
+fn count_2_scalar(tabs: &[Tab; 18], f: &[[f32; 3]; 9], g: &Grid, x: i32, z: i32) -> (u32, i32, i32) {
     let off = -(g.step * (g.side - 1) / 2);
     let (mut n, mut dx, mut dz) = (0u32, 0i32, 0i32);
     for j in 0..g.side {
@@ -876,7 +987,7 @@ fn filter_2(tabs: &[Tab; 18], f: &[[f32; 3]; 9], g: &Grid, x: i32, z: i32) -> Op
             }
         }
     }
-    (n >= g.min).then(|| if g.center { (x + dx / n as i32, z + dz / n as i32) } else { (x, z) })
+    (n, dx, dz)
 }
 
 /// COMMISSION's stages, as its table names them (`init_seeds` here also holds the B tables,
@@ -1223,6 +1334,19 @@ mod tests {
         }
     }
 
+    /// The first term passes exactly on an interval of its 24 bits around 2^23 (`Config::span`),
+    /// which the AVX-512 filter tests by integers: checked on all 2^24.
+    #[test]
+    fn the_first_term_is_an_interval() {
+        let c = Config::default();
+        for k in 0..1u32 << 24 {
+            let t = 0.35 * ((k as f32 * 5.960_464_5e-8) - 0.5).abs();
+            let j = k.abs_diff(1 << 23);
+            assert_eq!(t.to_bits(), first_term(j).to_bits(), "{k}");
+            assert_eq!(t < MAX_SCORE, (j as u64) < c.span, "{k}");
+        }
+    }
+
     /// The AVX-512 seed filter is the scalar one: its first terms and scores bit for bit, the same
     /// seeds kept in the same order (whole blocks and a short one).
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
@@ -1235,14 +1359,16 @@ mod tests {
             for j in (0..40_000i64).step_by(8) {
                 let s = b.wrapping_add(j);
                 let (mut f, mut g) = ([0.0f32; 8], [0.0f32; 8]);
-                unsafe {
+                let passes = unsafe {
                     let seeds = _mm512_add_epi64(_mm512_set1_epi64(s), _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7));
                     _mm256_storeu_ps(f.as_mut_ptr(), k.first(seeds));
                     _mm256_storeu_ps(g.as_mut_ptr(), k.score(seeds));
-                }
+                    k.first_passes(seeds)
+                };
                 for l in 0..8 {
                     let x = s.wrapping_add(l as i64);
                     assert_eq!((f[l].to_bits(), g[l].to_bits()), (c.first(x).to_bits(), c.score(x).to_bits()), "seed {x}");
+                    assert_eq!((passes >> l) & 1 == 1, c.first(x) < MAX_SCORE, "seed {x}");
                 }
             }
             for n in [256, 77] {
@@ -1261,6 +1387,31 @@ mod tests {
     #[test]
     fn kernels_are_penalties() {
         assert!(kernels::A.iter().chain(kernels::B.iter()).flatten().flatten().flatten().all(|&v| v <= 0.0));
+    }
+
+    /// The AVX-512 sample grids of `filter_2a`..`filter_2d` are the scalar ones (counts and offset
+    /// sums), at the first-sum windows of 12 seeds.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    #[test]
+    fn its_vector_grids_are_its_scalar_ones() {
+        let c = Config::default();
+        let mut hit = 0;
+        for seed in 135200000001..135200000013i64 {
+            let f = c.forks(seed);
+            let tabs: Box<[Tab; 18]> = Box::new(std::array::from_fn(|l| Tab::new(f[l % 2], c.oct[l / 2])));
+            let mut cv = Conv::default();
+            cv.set(&tabs[0], &kernels::A);
+            let mut first = Vec::new();
+            gradvecs1(&tabs[0], &cv, &mut first);
+            for &(x, z) in first.iter().take(6) {
+                for g in &GRIDS {
+                    let (a, b) = (simd::count_2(&tabs, &c.f, g, x, z), count_2_scalar(&tabs, &c.f, g, x, z));
+                    assert_eq!(a, b, "seed {seed} at {x} {z}, {} layers", g.layers);
+                    hit += (a.0 > 0) as u32;
+                }
+            }
+        }
+        assert!(hit > 10, "{hit} grids with a sample below -1.05");
     }
 
     /// The AVX-512 second-sum windows with COMMISSION's kernels are the scalar ones: 20 seeds,
