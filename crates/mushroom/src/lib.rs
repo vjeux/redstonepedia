@@ -184,6 +184,10 @@ pub struct Opts {
     /// world against 0.004 on an idle core).
     pub rerank: usize,
     pub rerank_w: i64,
+    /// `big_phi_max2`'s margin for the first two-torus test (`phi_max`'s: none). -1.05 finds
+    /// 90.3% of the moved 8.4m+ islands against 90.0% for ~4% more time (its cap is what binds:
+    /// docs/seedfind.md), so none.
+    pub big_phi_max: f32,
 }
 
 impl Default for Opts {
@@ -228,6 +232,7 @@ impl Default for Opts {
             big_keep: 10,
             rerank: 600,
             rerank_w: 3328,
+            big_phi_max: -1.065,
         }
     }
 }
@@ -2601,8 +2606,15 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     // level for the area could not bring the sum to `phi_max` (at least -0.6 when its -0.6 basins
     // are all smaller than the area, else at least its minimum)
     sc.stage = 3;
-    if o.phi_area > 0 && o.coarse && two_tori(o, (o.phi_area, o.phi_max, o.phi_cap), a1, a2, !defer, sc).is_none() {
-        return (0, 0);
+    // the first two-torus test; a world past `big_phi_max` but not `phi_max` goes on with its big
+    // pairs alone (the tight bound asked only of the worlds past the loose one)
+    let mut big_only = false;
+    if o.phi_area > 0 && o.coarse {
+        let loose = o.phi_max.max(o.big_phi_max);
+        if two_tori(o, (o.phi_area, loose, o.phi_cap), a1, a2, !defer, sc).is_none() {
+            return (0, 0);
+        }
+        big_only = loose > o.phi_max && two_tori(o, (o.phi_area, o.phi_max, o.phi_cap), a1, a2, !defer, sc).is_none();
     }
     if defer {
         // both tori's basins again with their lowest cells, the second torus stored
@@ -2611,11 +2623,10 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     }
     // the second two-torus test, both tori stored now (`phi_area2`); a world past
     // `big_phi_max2` but not `phi_max2` goes on to its big pairs alone
-    let mut big_only = false;
     if o.phi_area2 > 0 && o.coarse {
         match two_tori(o, (o.phi_area2, o.phi_max2.max(o.big_phi_max2), o.phi_cap2), a1, a2, true, sc) {
             None => return (0, 0),
-            Some(s) => big_only = s > o.phi_max2,
+            Some(s) => big_only |= s > o.phi_max2,
         }
     }
     sc.stage = 4;

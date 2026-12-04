@@ -535,6 +535,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   which cost ~4%), the 10 8.4m+ islands 90.0% against 87.8%, the 8m+ ones 87.0% against 86.2%,
   every known 7.5m+ island at its own place the same (257 of 265), for ~0.4% more time (window
   counts 0.005 ms a world against 0.004 on an idle core; 4,000 places ~1%, no better).
+- **The first two-torus test after bin49, measured and left** (Dec 4 02:47-02:51). With every
+  other filter on, it alone off finds 93.1% of the 8.4m+ moves against 90.0% (the coarse test
+  off 91.6%, the second two-torus test off the same 90.0%: its margin already passes them, the
+  pre-tests and `region_min` off the same). Most of that is its per-torus cap (`phi_cap`): -0.47
+  finds 92.5% (-0.45 the same; 8m+: 88.3% against 87.0%), its sum's margin with big pairs alone
+  (`big_phi_max` -1.05, as `big_phi_max2`) only 90.3%. But a looser cap searches each torus's
+  level further in every world the test sees (~7%), not only in the few it lets through (4 of
+  40,000 more): an idle core 0.249-0.256 ms a world against 0.236-0.237 (~6%), and the margin
+  ~4%. Both cost more than they find: kept at -0.50 and none.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

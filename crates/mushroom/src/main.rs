@@ -62,6 +62,7 @@ fn main() {
         big_keep: arg(&args, "--big-keep", d.big_keep),
         rerank: arg(&args, "--rerank", d.rerank),
         rerank_w: arg(&args, "--rerank-w", d.rerank_w),
+        big_phi_max: arg(&args, "--big-phi-max", d.big_phi_max),
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {
