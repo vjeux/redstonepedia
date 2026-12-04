@@ -544,6 +544,15 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   level further in every world the test sees (~7%), not only in the few it lets through (4 of
   40,000 more): an idle core 0.249-0.256 ms a world against 0.236-0.237 (~6%), and the margin
   ~4%. Both cost more than they find: kept at -0.50 and none.
+- **The pre-score's ties broken by depth** (bin50, Dec 4 02:53-02:57). In a world of over 4,000
+  places (`prescore`) the places are first cut to the best 4,000 by their 1,024-block window
+  counts, as full for a big island as the 512-block ones, and the cut broke ties at random: a big
+  island's place could go before the wider ranking saw it (bin49 missed 44629435590, 8.459m, in
+  4 of 32 moves with 117,000-141,000 places). Ties now go to the lower probe (as in the 512-block
+  ranking): 90.9% of the 8.4m+ moves against 90.0% at no cost (window counts 0.005 ms a world on
+  an idle core either way), every known 7.5m+ island at its own place the same (257 of 265). A
+  larger pre-score finds more but costs about as much (10,000: 91.2%; 20,000 or none: 91.6%, for
+  0.007 and 0.008-0.009 ms of window counts).
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

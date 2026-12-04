@@ -72,7 +72,8 @@ pub struct Opts {
     /// instead of the 128-block one.
     pub coarse: bool,
     /// Window counts on the 512-block grid only for the best this many places by their
-    /// 1,024-block count (0: all).
+    /// 1,024-block count (0: all), ties to the lower probe (bin50: at random before, which lost a
+    /// big island's place in ~1 of 30 of the moved 8.4m+ islands' worlds).
     pub prescore: usize,
     /// A world is skipped unless each torus has a basin of at least this many 512-block cells
     /// (the first torus is tested before the second is computed). 10, the minimum of the 91 known
@@ -2813,7 +2814,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
             let p = &mut pre[i];
             p.0 = window::<10>(d1, d2, p.2, p.3, p.4, p.5).0;
         }
-        pre.select_nth_unstable_by(o.prescore, |a, b| b.0.cmp(&a.0));
+        pre.select_nth_unstable_by(o.prescore, |a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
         pre.truncate(o.prescore);
     }
     for i in 0..pre.len() {
