@@ -506,6 +506,16 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   stays at -1.7, `pair_below`'s. Tighter pre-tests: 9 cells below -0.45 lose recall (8m+ 81.5%,
   10 cells 71.7%); -0.40 with 12 cells keeps it (84.4%) but is 9% slower (5.26-5.43 s against
   4.87-5.02: a pass runs on to 12 cells before it stops, and labels more cells).
+- **A pre-test on the 2,048-block grid first, measured and not built** (Dec 4 01:15). The
+  pre-tests are two thirds of the time (bin47, an idle core: 0.147 of 0.222 ms a world; the
+  coarse two-torus test 0.023, the 512-block passes 0.021, the two-torus test 0.016). A basin of 3
+  cells below -0.45 on the 2,048-block grid from octaves 0 and 1 in both tori loses none of the
+  moved islands (`shifted --p0-area 3`: 84.8% of the 8m+ moves, 86.1% of the 8.4m+ ones; 4 cells,
+  which stops ~47% of random worlds, 82.1% and 82.6%). But `torus::<11>` is the strip path, and on
+  the lattice-class path every band's corners are hashed for all its samples (`band0c`), so a
+  quarter of the samples would cost ~40% of the pre-test: under 5% saved. Measuring rough floods
+  of 5M (`est_min`) finds 86.0% of the 8m+ moves, but an exact flood takes ~0.3 s per 5m island:
+  more than it finds.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

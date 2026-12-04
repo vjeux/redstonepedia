@@ -638,6 +638,7 @@ fn main() {
             let (min, shifts, rs): (u64, usize, u64) = (arg(&args, "--min", 8_000_000), arg(&args, "--shifts", 16), arg(&args, "--seed", 1));
             // --verbose 1: each shifted miss, with what the scan found instead
             let verbose = arg(&args, "--verbose", 0u8) != 0;
+            let p0: (u32, f32, usize) = (arg(&args, "--p0-area", 0), arg(&args, "--p0-below", -0.45), arg(&args, "--p0-octaves", 2));
             let text = std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("{list}: {e}"));
             let isl: Vec<(i64, u64)> = text
                 .lines()
@@ -668,7 +669,15 @@ fn main() {
                             let (places, pairs) = scan(seed, &o, &mut sc);
                             // found: measured at 97% of its area or more, or its rough flood at 95%
                             // (the offset noise is not moved, so the exact flood can lose a neck)
-                            let hit = sc.islands.iter().any(|j| j.area() as f64 >= 0.97 * area as f64 || j.est as f64 >= 0.95 * area as f64);
+                            let mut hit = sc.islands.iter().any(|j| j.area() as f64 >= 0.97 * area as f64 || j.est as f64 >= 0.95 * area as f64);
+                            // --p0-area A [--p0-below L] [--p0-octaves K]: and both tori hold a basin
+                            // of A cells below L on the 2,048-block grid from their first K octaves
+                            if p0.0 > 0 {
+                                sc.coarse_octaves = p0.2;
+                                let (a1, a2) = sc.coarse_basins(seed, p0.1, 11);
+                                sc.coarse_octaves = 0;
+                                hit &= a1 >= p0.0 && a2 >= p0.0;
+                            }
                             if verbose && !hit {
                                 let best = sc.islands.first().map_or(0.0, |j| j.area() as f64 / area as f64);
                                 let est = sc.islands.first().map_or(0.0, |j| j.est as f64 / area as f64);
