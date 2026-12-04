@@ -8,6 +8,8 @@
 
 use mushroom::{island, lcurve, level_at, scan, tick, Flood, Island, LCurve, Opts, Perlin, Scratch, World, K, PROF};
 use std::io::Write;
+
+mod tail;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -168,10 +170,34 @@ fn main() {
         Some("top") => {
             // top --files F1,D2,... [--n 200] [--min 6000000]: the largest islands of scan files
             // (a directory: its .tsv files), the best of each seed, largest first, as the files'
-            // own lines (seed area cells chunks x0 x1 z0 z1 lowest x z)
+            // own lines (seed area cells chunks x0 x1 z0 z1 lowest x z); --each 1: every island
+            // (one line per seed and box), and how many seeds hold more than one
             let (n, min): (usize, u64) = (arg(&args, "--n", 200), arg(&args, "--min", 6_000_000));
-            let best = best_by_seed(&arg(&args, "--files", String::new()), min);
-            let mut top: Vec<(u64, String)> = best.into_values().collect();
+            let files = arg(&args, "--files", String::new());
+            let mut top: Vec<(u64, String)> = if arg(&args, "--each", 0u8) != 0 {
+                let mut seen = std::collections::HashSet::new();
+                let mut all = Vec::new();
+                for f in scan_files(&files) {
+                    let text = std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+                    let ranked = text.starts_with("rank\t");
+                    for l in text.lines() {
+                        if let Some((s, a, line)) = scan_line(l, ranked) {
+                            let c: Vec<&str> = line.split('\t').collect();
+                            if a >= min && seen.insert((s, c.get(4).map(|v| v.to_string()), c.get(6).map(|v| v.to_string()))) {
+                                all.push((s, a, line));
+                            }
+                        }
+                    }
+                }
+                let mut per = std::collections::HashMap::<i64, u32>::new();
+                for (s, _, _) in &all {
+                    *per.entry(*s).or_default() += 1;
+                }
+                eprintln!("{} islands of {min}+ from {} seeds; {} seeds hold more than one", all.len(), per.len(), per.values().filter(|&&c| c > 1).count());
+                all.into_iter().map(|(_, a, l)| (a, l)).collect()
+            } else {
+                best_by_seed(&files, min).into_values().collect()
+            };
             top.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             // --ranked 1: a rank, the files' columns named, and the lowest cell as a /tp
             let ranked = arg(&args, "--ranked", 0u8) != 0;
@@ -583,6 +609,18 @@ fn main() {
                 .filter_map(|s| s.split_once(':').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))))
                 .collect();
             lcurve_report(&rows, &areas, &levels, min_island, arg(&args, "--show", 8), arg(&args, "--joint", 23), &also);
+        }
+        Some("tail") => {
+            // tail [--n 4000] [--p0 0.1] [--moves 300] [--max 14000000] [--seed 1] [--threads T]:
+            // the chance that a place's island reaches each size, by subset simulation over the
+            // noise's own inputs (src/tail.rs)
+            let threads = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
+            let cal: String = arg(&args, "--calibrate", String::new());
+            if !cal.is_empty() {
+                tail::calibrate(&cal, arg(&args, "--min", 8_000_000));
+                return;
+            }
+            tail::run(arg(&args, "--n", 4000), arg(&args, "--p0", 0.1), arg(&args, "--moves", 300), arg(&args, "--max", 14e6), arg(&args, "--seed", 1u64), threads);
         }
         Some("ceiling") => {
             // ceiling [--octaves 0,1,2,3,4,5,6,7,8] [--seed 1] [--nx 16] [--nz 33]: the island at

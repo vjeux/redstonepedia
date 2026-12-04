@@ -656,6 +656,44 @@ ceiling (another construction could do better), and no seed reaches them: a seed
 permutations through the game's random, and 2^64 seeds draw a vanishing sliver of the 256!^18
 possible sets.
 
+### The odds from the octaves (`mushroom tail`)
+
+How rare each size is, computed from the noise's inputs rather than extrapolated from the
+islands found. A place is a 2,048-block square window; its island is the one holding the
+window's lowest cell, counted only if its deepest cell lies in the window (so each island
+belongs to one window), measured on a 64-block grid, 8-connected (on the 39 known 8m+ islands
+of Dec 3 that reads 0.995 of the exact area on average, `tail --calibrate`). Octaves 0 to 4 of
+both tori are drawn corner by corner, each of the 16 gradients with chance 1/16, the lattices'
+phases and slices' heights uniform, and evaluated with the game's own Perlin formula (a test
+reads a seeded layer's gradients off its permutation and gets the game's values); octaves 5 to
+8 come from a seeded world. Subset simulation: from 4,000 random places, each level keeps the
+best tenth by island area and runs Markov chains from them (3,000 moves a state, each move
+redrawing one gradient of a layer picked by its octave's weight within 6,144 blocks of the
+window, or rarely a layer's phase or the fine octaves' seed, kept only if the island stays at
+the level), 30 levels from nothing to 14m in 10 minutes. A world has (59,999,968 / 2,048)^2 =
+8.6e8 windows, and the bank shows no clustering (220 islands of 7.5m+ in 220 seeds, 42 of 8m+ in
+42: `top --each 1`), so islands a world is the chance a world has one. Dec 4 00:15:
+
+| size | one in ... worlds (model) | measured (seeds 1 to 77.7B) |
+|---|---|---|
+| 7.5m | 2.3e8 | 3.5e8 (the scan's filters drop some islands this small) |
+| 8m | 2.0e9 | 1.85e9 (42 islands) |
+| 9m | 1.4e11 | 7.8e10 (1 island) |
+| 10m | 9.9e12 | |
+| 11m | 6.1e14 | |
+| 12m | 3.5e16 | |
+| 13m | 2.0e18 | |
+| 14m | 1.1e20 | |
+
+Each extra million blocks costs 55 to 70 times, steeper than the ~35 the island counts from 7m
+to 8m suggested (which the filters' losses below 7.5m flattened). Three runs put 10m at 1 in
+3.8e12, 6.2e12 and 9.9e12 worlds (the last with 4 times the states): about a factor of 2 either
+way. The model draws the gradients independently while the game deals each layer's from a
+permutation (16 of each), which makes long runs of favourable ones slightly rarer, so its tail is
+if anything optimistic. At the fleet's ~1.4e11 worlds a day, a 10m island takes ~70 days on
+average, 11m ~12 years, 12m ~700 years; the 2^64 seeds hold about 9 islands of 13m+ and likely
+none of 14m.
+
 ## Running a search
 
 On each box, with `MCTAS_HOME` holding the 26.3 server and JDK and `MCTAS_VANILLA_DIR` on disk

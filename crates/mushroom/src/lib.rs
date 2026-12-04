@@ -24,8 +24,7 @@
 //! Nothing is allocated per world once a thread's buffers have grown.
 
 mod noise;
-pub use noise::{is_mushroom, name_hash, Noise, Perlin, World, Xoro, K, MUSHROOM_MAX};
-use noise::{smooth, GRAD};
+pub use noise::{is_mushroom, name_hash, smooth, Noise, Perlin, World, Xoro, GRAD, K, MUSHROOM_MAX};
 use std::collections::{HashSet, VecDeque};
 
 pub const P: i64 = 524_288;
