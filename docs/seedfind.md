@@ -748,14 +748,25 @@ island of 2842694665392 again. Speed on the same algorithm:
 | | seeds a second |
 |---|---|
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on a 176-thread EPYC 9D64 (AVX-512) | 6.25 billion |
-| the same without its AVX-512 parts (one sample, window or offset at a time) | 1.98 billion |
-| this scan (`mushroom world --base B --worlds N`) on the same box | 250,000 |
+| `mushroom commission` on a 176-thread EPYC 9D64 at 2.37 GHz, tuned for the CPU (below) | 12.1 billion |
+| its stages as the GPU runs them, 16 lanes for its threads (3c507837), same box | 7.7 billion |
+| this scan (`mushroom world --base B --worlds N`), same box | 250,000 |
 
-The A100 is 3.2 times the box. The three stages that take the CPU's time, about 30% each: the
-seed filter (59.9 billion seeds a second on the GPU against 19.5 billion), the window scoring
-(590 billion windows against 239 billion) and the sampling of `filter_2_01a` (303 million places
-against 59.8 million). The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found
+The CPU tuning keeps exactly the seeds and places the GPU's stages keep (each part tested against
+the scalar code, lane for lane):
+- the seed filter computes the first term alone for every seed (78% fail on it, and the score
+  only grows), then the whole score of the rest, 8 seeds a vector;
+- the window scoring also keeps the centre's column sums in ninths as bytes: a saturating byte
+  sum, 64 windows at a time, keeps every window past -12 (the bound is in `simd::NINTHS`) and
+  floats are read only where one passes: 620 billion windows a second, against the A100's 590;
+- the second sum's windows use the same bytes, 64 places at a time by `vpermi2b`: 197 billion a
+  second against 103;
+- the sampling looks up the permutation by `vpermi2b` instead of gathers, and a row's y and z
+  terms come from 4 tables by gradient: 134 million places a second against 303.
+
+The A100 is now 1.7 times the box. Its lead is in the seed filter (59.9 billion seeds a second
+against 28.1, 44% of the CPU's time: 64-bit integer arithmetic only) and the sampling (26%). The
+A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found
 2842694665392, 9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three
 more of 8m+ (6129147219025 at 8.73m, 4538187296552 at 8,314,032, 4228938736336 at 8,120,080).
 
