@@ -561,8 +561,8 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~55B worlds (seeds 1 to 54,700,000,000, parts of the rest to 57.2B;
-Dec 2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
+The largest islands after ~58B worlds (seeds 1 to 57,700,000,000; Dec 2-3; the top 1,000 islands,
+one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
 `mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
 the official server in 300 of 300 sampled cells (`seedfind mushroom-check`; the record in 1,000
 of 1,000):
@@ -573,6 +573,7 @@ of 1,000):
 | 19751426931 | 8,735,344 | 545,959 | /tp -24386614 ~ -24882210 |
 | 37896649616 | 8,713,664 | 544,604 | /tp -249046 ~ 17189266 |
 | 41279959498 | 8,641,872 | 540,117 | /tp 26360938 ~ 12943322 |
+| 55877772055 | 8,486,128 | 530,383 | /tp 14053962 ~ 12772454 |
 | 44629435590 | 8,458,688 | 528,668 | /tp 6189330 ~ -19962306 |
 | 40978038860 | 8,453,184 | 528,324 | /tp 4303042 ~ -8594958 |
 | 44848362307 | 8,383,248 | 523,953 | /tp 6045386 ~ 10060170 |
@@ -583,9 +584,8 @@ of 1,000):
 | 42100273082 | 8,281,312 | 517,582 | /tp -22795034 ~ -9679150 |
 | 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
-| 53030253371 | 8,249,248 | 515,578 | /tp -9163478 ~ -4357914 |
 
-One island of 9m+, 34 of 8m+, 162 of 7.5m+, 1,174 of 7m+ and 8,764 of 6.5m+. 208 islands have been
+One island of 9m+, 35 of 8m+, 170 of 7.5m+, 1,219 of 7m+ and 9,189 of 6.5m+. 218 islands have been
 checked on the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check
 --list designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees
 in every sampled cell. The record, 6.4% above the one before (19751426931), fills 46% of its
