@@ -149,7 +149,10 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   cells, `realize8` and `Coarse8`: 0.000294 s, 0.65 s. Margins for the islands a record could be
   (coarse test at 7 cells, `region_min` 10, `keep` 150; Dec 3 10:46-11:00) cost it back:
   0.000320 s, 0.71 s. By 11:46, with the second two-torus test at 36 cells and `basin_min` 5:
-  0.000283 s, 0.65 s (~770M worlds an hour on a 174-thread box).
+  0.000283 s, 0.65 s (~770M worlds an hour on a 174-thread box). By 20:40, with the coarse and
+  second two-torus tests set by the 8m+ islands: 0.000243 s against 0.000288 the same day;
+  1,392,000 random worlds 4.59 s against 5.64 s (~1.1B worlds an hour on a 174-thread box
+  against ~890M).
 - **Skipping worlds by their basins' areas** (vjeux: "a property to test whether two tori can
   yield a big island cheaply"). A big island needs both tori low over a broad area at the same
   place, so a torus's sublevel sets say how good it can be: L(A), the level at which its largest
@@ -452,6 +455,20 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   lost and 9 more of the 2,920 6.5m+ ones. The pairs drop to a third (0.009 ms a world against
   0.025 at 6 cells); an idle core takes 0.284 ms a world against 0.303, 278,400 worlds on 174
   threads 1.21 s against 1.29-1.35.
+- **The bounds set by the 8m+ islands** (`cphi_max` -1.00, `phi_max2` -0.93; Dec 3 20:40). With
+  the record past 9m, the islands a record could be are the big ones: 37 of 8m+ are known (all
+  server-checked), and 176 of 7.5m+. Measured on them (`mushroom coarse`, `coarse-phi` and
+  `lcurve` with `--min-island 7500000` and `8000000`), the pre-tests have no room (37896649616,
+  8.714m, has 9 cells below -0.45 on the first torus and 41279959498, 8.642m, 9 on the second,
+  against a cutoff of 8), nor has the first two-torus test (the 7.5m+ and 8m+ worst at 23 cells
+  are -1.067 and -1.069, against -1.065), nor `region_min` (the 8m+ islands' 13 and 11 cells
+  below -0.6, against 10). Two bounds have: at 7 cells the coarse two-torus sums of the 8m+
+  islands reach -1.011 (37788458951, 8.237m; the 8.4m+ ones -1.041, the record -1.106) while
+  the 7.5m+ ones reach -0.974 (54057908866, 7.915m, which passed -0.979 only through the
+  fixed-point guard), and at 36 cells the 8m+ islands reach -0.948 (the 7.5m+ ones -0.915).
+  -1.00 and -0.93 keep all 37 8m+ islands, with 0.011 and 0.018 to spare, and lose 9 of the 176
+  7.5m+ ones, all under 7.93m. 1,392,000 random worlds on 174 threads take 4.93 s with the
+  first against 5.64 s, 4.59 s with both (1.23x); an idle core 0.243 ms a world against 0.288.
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors
@@ -591,8 +608,8 @@ checked on the server, among them every 7m+ island of seeds 1 to 2B (`seedfind m
 in every sampled cell. The record, 6.4% above the one before (19751426931), fills 46% of its
 5,731 x 3,535-block box like the other big islands (no thin neck joining two), and sits well
 inside every filter: 18 and 12 cells below -0.45 in the pre-tests (8), a coarse sum of -1.106 at
-7 cells (-0.979), 26 and 19 cells below -0.6 (`region_min` 10), -1.182 and -1.087 at 23 and 36
-cells (-1.065, -0.895), found with pairs of basins of 20 cells (`basin_min` 5).
+7 cells (-1.00), 26 and 19 cells below -0.6 (`region_min` 10), -1.182 and -1.087 at 23 and 36
+cells (-1.065, -0.93), found with pairs of basins of 20 cells (`basin_min` 5).
 
 ## Running a search
 

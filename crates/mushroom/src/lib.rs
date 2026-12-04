@@ -92,10 +92,14 @@ pub struct Opts {
     pub phi_max: f32,
     pub phi_cap: f32,
     /// A second two-torus test (0: off), once both tori are stored, on a larger area. At 36 cells
-    /// the 114 known 7.3m+ worlds' sum reaches -0.900 at most and each torus -0.387 / -0.431, the
-    /// 8 8m+ ones -0.948 and -0.453 / -0.443: -0.895 and -0.38 stop ~30% of the random worlds
-    /// past the first test (100,000 random worlds: 38.0% at -0.900, 25.2% at -0.890; `mushroom
-    /// lcurve --joint 23`), each ~29 ms in the pairs and window counts after it.
+    /// the 114 known 7.3m+ worlds' sum reached -0.900 at most and each torus -0.387 / -0.431, so
+    /// -0.895 and -0.38 kept them all (100,000 random worlds: ~30% of those past the first test
+    /// stopped; `mushroom lcurve --joint 23`), each ~29 ms in the pairs and window counts after it.
+    /// With the record past 9m (Dec 3) the bound is set by the islands a record could be: the 37
+    /// known 8m+ worlds reach -0.948 at most (each torus -0.438 / -0.439; the 176 7.5m+ ones
+    /// -0.915), so -0.93 keeps them all with 0.018 to spare and of 1,392,000 random worlds lets
+    /// 865 past the filters instead of 1,997 (4.86 s against 4.59 s on 174 threads); it loses
+    /// one known 7.5m+ world, 52506618864 (7.685m).
     pub phi_area2: u32,
     pub phi_max2: f32,
     pub phi_cap2: f32,
@@ -126,12 +130,17 @@ pub struct Opts {
     pub pre_below2: f32,
     /// The coarse two-torus test after the pre-tests (`coarse_two_tori`; 0: none): the levels at
     /// which the two tori's fields on the 1,024-block grid from octaves 0 and 1 first hold a
-    /// basin of `cphi_area` cells sum to at most `cphi_max`. At 7 cells the 91 known 7.3m+
-    /// islands' worst sum is -0.984 (4271620683, 7.354m), the 7 8m+ ones' -1.041 (14494097947,
-    /// 8.040m; the 8.37m record 9460184691 -1.102): -0.979 stops about 50% of the worlds past both
-    /// pre-tests (`mushroom coarse-phi`). At 8 cells (-0.95 from 9:30 to 10:46 Dec 3) more stop,
-    /// but that 8.040m island sits at -0.951 there: a bound one step from losing an island a
-    /// record's size.
+    /// basin of `cphi_area` cells sum to at most `cphi_max` (a cell counts up to GUARD steps early
+    /// on each torus, so the bound in effect is up to 0.006 higher). At 8 cells (-0.95 from 9:30 to
+    /// 10:46 Dec 3) more stop, but the 8.040m island of 14494097947 sits at -0.951 there; at 7 cells
+    /// -0.979 kept the 91 known 7.3m+ islands of then (worst -0.984, 4271620683, 7.354m). With the
+    /// record past 9m (Dec 3) the bound is set by the islands a record could be: at 7 cells the 37
+    /// known 8m+ islands' worst sum is -1.011 (37788458951, 8.237m; the 8.4m+ ones' -1.041, the
+    /// 9.29m record 49281598598 -1.106), so -1.00 keeps them all with 0.011 to spare (0.017 with
+    /// the guard). Of the worlds past both pre-tests a bound at that worst stops 80%, 0.01 above
+    /// it 72% and 0.02 above it 62% (`mushroom coarse-phi`); 1,392,000 random worlds take 4.93 s
+    /// on 174 threads against 5.64 s at -0.979. It loses 8 of the 176 known 7.5m+ islands, all
+    /// under 7.93m (54057908866, 7.915m, at -0.974, passed -0.979 only through the guard).
     pub cphi_area: u32,
     pub cphi_max: f32,
     /// The rough floods 8-connected (a neck narrower than their 128-block cells splits a
@@ -163,7 +172,7 @@ impl Default for Opts {
             phi_max: -1.065,
             phi_cap: -0.50,
             phi_area2: 36,
-            phi_max2: -0.895,
+            phi_max2: -0.93,
             phi_cap2: -0.38,
             basin_min: 5,
             pre_area: 8,
@@ -171,7 +180,7 @@ impl Default for Opts {
             pre_area2: 8,
             pre_below2: -0.45,
             cphi_area: 7,
-            cphi_max: -0.979,
+            cphi_max: -1.0,
             flood8: true,
         }
     }
