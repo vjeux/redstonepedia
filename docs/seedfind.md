@@ -561,10 +561,11 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
 `seedfind mushroom-check --seed S --x X --z Z` (the official server's `execute if biome` at
 sample cells, force-loaded; `MCTAS_VANILLA_DIR` on disk: a /dev/shm of 63 MB fills).
 
-The largest islands after ~51B worlds (seeds 1 to 50,200,000,000, parts of the rest to 52.7B;
+The largest islands after ~55B worlds (seeds 1 to 54,700,000,000, parts of the rest to 57.2B;
 Dec 2-3; every island of 6m+ found, one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
 `mushroom top --files <scan files or directories> --ranked 1`). Every one of these agrees with
-the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
+the official server in 300 of 300 sampled cells (`seedfind mushroom-check`; the record in 1,000
+of 1,000):
 
 | seed | island (blocks) | biome cells | centre (lowest cell) |
 |---|---|---|---|
@@ -578,13 +579,13 @@ the official server in 300 of 300 sampled cells (`seedfind mushroom-check`):
 | 9460184691 | 8,369,360 | 523,085 | /tp -2090450 ~ 27014878 |
 | 26192018135 | 8,357,296 | 522,331 | /tp 28939330 ~ -5752754 |
 | 35461517798 | 8,342,224 | 521,389 | /tp -13238478 ~ -24282882 |
+| 51861524117 | 8,307,840 | 519,240 | /tp 26604134 ~ 22066050 |
 | 42100273082 | 8,281,312 | 517,582 | /tp -22795034 ~ -9679150 |
 | 14491507699 | 8,266,272 | 516,642 | /tp 1084466 ~ 22965654 |
 | 8677882667 | 8,257,712 | 516,107 | /tp -2439922 ~ 17203294 |
-| 29774708272 | 8,243,120 | 515,195 | /tp -19105174 ~ 2271378 |
-| 37788458951 | 8,236,784 | 514,799 | /tp 18371626 ~ -29930206 |
+| 53030253371 | 8,249,248 | 515,578 | /tp -9163478 ~ -4357914 |
 
-One island of 9m+, 32 of 8m+, 147 of 7.5m+, 1,084 of 7m+ and 8,006 of 6.5m+. 194 islands have been
+One island of 9m+, 34 of 8m+, 162 of 7.5m+, 1,174 of 7m+ and 8,764 of 6.5m+. 208 islands have been
 checked on the server, among them every 7m+ island of seeds 1 to 2B (`seedfind mushroom-check
 --list designs/seedfind/mushroom-top1000.tsv --min 7000000`) and every 8m+ one: every one agrees
 in every sampled cell. The record, 6.4% above the one before (19751426931), fills 46% of its
