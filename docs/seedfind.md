@@ -525,6 +525,16 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   own place (215), and no measurable cost (1,392,000 random worlds, four interleaved runs:
   4.90-5.14 s against 4.87-5.13; on an idle core the rough floods 0.003 ms a world as before,
   0.006 with 150 of them).
+- **The places ranked again in a wider window** (bin49, Dec 4 02:37-02:42). Of bin48's misses of
+  the 8.4m+ moves, 22 had places and pairs but measured nothing or the world's second island
+  (40978038860 measured its 0.806 one in 7 moves; 44629435590 nothing of 138,000 places in 5).
+  The window counts that rank the places for the 150 rough floods use ±1,024 blocks (16 cells on
+  the 512-block grid), full for every island of ~4m, so a world's big island tied with its middling
+  ones. The best 600 places are now ranked again by their counts in ±3,328 blocks (`rerank`,
+  `rerank_w`): 91.4% of the 8.45m+ islands' moves against 89.8% (as many as 600 rough floods,
+  which cost ~4%), the 10 8.4m+ islands 90.0% against 87.8%, the 8m+ ones 87.0% against 86.2%,
+  every known 7.5m+ island at its own place the same (257 of 265), for ~0.4% more time (window
+  counts 0.005 ms a world against 0.004 on an idle core; 4,000 places ~1%, no better).
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

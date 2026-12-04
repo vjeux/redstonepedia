@@ -174,6 +174,16 @@ pub struct Opts {
     /// `keep` for the others): 150 made the margin's worlds' floods cost ~1.5% (0.006 ms a world
     /// against 0.003); 20 finds the same, 8 one move fewer of the 8m+ islands' 1,344, 3 four.
     pub big_keep: usize,
+    /// The best this many places by their window counts are ranked again by their counts in a
+    /// window of ±`rerank_w` blocks (0: none), before the rough floods take the best `keep`: the
+    /// first window (±1,024 blocks, 16 cells on the 512-block grid) is full for every island of
+    /// ~4m or more, so a world's big island tied with its middling ones and could miss the 150
+    /// floods (with 100,000+ places). 600 places in ±3,328 find 91.4% of the 8.45m+ islands'
+    /// moves against 89.8% (8m+: 87.0% against 86.2%; 4,000 places the same at ~1% of the time,
+    /// 150 more rough floods the same at ~4%) for ~0.4% more time (window counts 0.005 ms a
+    /// world against 0.004 on an idle core).
+    pub rerank: usize,
+    pub rerank_w: i64,
 }
 
 impl Default for Opts {
@@ -216,6 +226,8 @@ impl Default for Opts {
             big_pair: -1.7,
             big_phi_max2: -0.895,
             big_keep: 10,
+            rerank: 600,
+            rerank_w: 3328,
         }
     }
 }
@@ -2801,6 +2813,15 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         p.0 = window::<9>(d1, d2, p.2, p.3, p.4, p.5).0;
     }
     pre.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
+    // the best `rerank` places again by their counts in a window of ±`rerank_w` blocks: a big
+    // island fills the first window (±1,024 blocks, 16 cells) as a 4m one does
+    if o.rerank > 0 {
+        let n = pre.len().min(o.rerank);
+        for p in pre[..n].iter_mut() {
+            p.0 = window::<9>(d1, d2, p.2, p.3, o.rerank_w, o.rerank_w).0;
+        }
+        pre[..n].sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
+    }
     // the best places' coarse islands, each once
     let t10 = tick();
     prof[9] += t10 - t9;
