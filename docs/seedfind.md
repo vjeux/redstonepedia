@@ -675,11 +675,11 @@ Dec 4): its normal-world ("Small Biomes") record is -9149722601043664674, 12.61m
 measured here at 12,616,096 blocks (788,506 biome cells, at /tp -21904481 ~ 19756459) and agreeing
 with the official server in 300 of 300 sampled cells, as do -1676979387644548133 (12,527,984) and
 6420159496031114993 (12,045,168). Of the sheet's 47 normal-world rows (`mushroom island --list
-sheet.csv --cols 3,4,5`), 40 match its sizes to their rounding. Those come from scans of 10^13 to
-10^14 seeds and more by many people (its seeds show runs from round starting seeds), not from a
-shortcut: the world seed reaches the noise through a 64-bit mixer and xoroshiro forks, so nearby
-seeds share nothing. The octave model puts a 12.6m island at about 1 in 4 x 10^17 worlds, past
-what it was checked against (8-9m).
+sheet.csv --cols 3,4,5`), 40 match its sizes to their rounding. Since Sep 2025 they come from
+COMMISSION ([below](#commission)), a GPU search whose first filter skips all but 1 in 6,287 seeds
+from the noise's offsets alone and which checks 20 billion seeds a second on one A100, run by many
+people (the sheet's seeds show runs from round starting seeds). The octave model puts a 12.6m
+island at about 1 in 4 x 10^17 worlds, past what it was checked against (8-9m).
 
 The largest islands after ~135B worlds (seeds 1 to 135,200,000,000; Dec 2-4; the top 1,000 islands,
 one per seed, in `designs/seedfind/mushroom-top1000.tsv`:
@@ -713,6 +713,51 @@ in every sampled cell. The record, 6.4% above the one before (19751426931), fill
 inside every filter: 18 and 12 cells below -0.45 in the pre-tests (8), a coarse sum of -1.106 at
 7 cells (-1.00), 26 and 19 cells below -0.6 (`region_min` 10), -1.182 and -1.087 at 23 and 36
 cells (-1.065, -0.93), found with pairs of basins of 20 cells (`basin_min` 5).
+
+### COMMISSION
+
+Minecraft@Home's search behind the community's records since Sep 2025:
+[COMMISSION](https://github.com/MinecraftAtHome/COMMISSION) (CUDA; d5a0179f read Dec 4, 2026).
+`mushroom::commission` is its pipeline on CPU threads, the same stages, thresholds and float
+arithmetic (`mushroom commission --commission <its checkout>`: its repository has no license, so
+its two learned kernels are read from the checkout, not copied). Per seed:
+
+1. **A filter on the noise's offsets, before any table is built.** Octaves -9, -8 and -7's
+   fractional y offsets, both sums, from the random's draws alone; kept when 0.35, 0.11 and 0.04
+   times their distances to 0.5 add up to less than 0.038: 1 in 6,287 seeds. The continentalness
+   is read at y = 0, so an octave's y offset decides where that slice cuts its lattice: half way
+   between two layers of corners, both layers' gradients reach it. The filter keeps 10.9% of this
+   scan's 7.5m+ islands (48 of 441), 11.4% of its 8m+ ones (8 of 70) and its 9.29m record, against
+   0.016% of random seeds: 680 times their share (`mushroom filter-seeds`). Every normal-world
+   record on the community's sheet from #43 (Sep 17, 2025) on passes it (scores 0.0096 to
+   0.0375); #42, the first found with COMMISSION 1.1, which added the filter, scores 0.045, and
+   every earlier one 0.042 to 0.29. This scan never looked at the offsets: x's and z's only move
+   the pattern, and y's was taken for the same; it is not.
+2. **Every 6 x 6 window of octave -9's lattice**, scored by a learned kernel from its corners'
+   gradients: the gradient at lattice (X, Y, Z) is p[c_Y(X) + Z] & 15, so per seed a six-corner
+   column sum for each of the 256 offsets, then 4 lookups a window and 12 for those that pass
+   (1 in 3,709 windows kept). The second sum the same way at each of the 115 x 115 places where
+   the first's lattice repeats inside the border: this scan's two-torus pairs, by exhaustion.
+3. Counts of samples below -0.55 (octaves -9 and -8 of each sum, 16 x 16) and then below -1.05
+   (6 to all 9 octaves, up to 128 x 128 samples 80 blocks apart); its CPU threads measure what
+   passes (`mushroom commission` floods it exactly).
+
+On seeds 135,200,000,001 on, the CPU port's stage ratios agree with the A100's within 1% over the
+first five stages (1 in 6,287, 3,709, 257, 1,482 and 33), and it finds the A100's 9,370,288-block
+island of 2842694665392 again. Speed on the same algorithm:
+
+| | seeds a second |
+|---|---|
+| COMMISSION on an A100 (80 GB) | 20.3 billion |
+| `mushroom commission` on a 176-thread EPYC 9D64 | 1.98 billion |
+| this scan (`mushroom world --base B --worlds N`) on the same box | 250,000 |
+
+The GPU's lead is in the sampling (`filter_2_01a`: 303 million places a second against 10.7
+million, half the CPU's time) and the window scoring (590 billion windows a second against 65.5
+billion, a third); its seed filter is 3.2 times the CPU's (59.9 against 18.9 billion seeds a
+second). The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found 2842694665392,
+9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three more of 8m+
+(6129147219025 at 8.73m, 4538187296552 at 8,314,032, 4228938736336 at 8,120,080).
 
 ### The ceiling with perfect noise inputs (`mushroom ceiling`)
 

@@ -3,10 +3,12 @@
 //! 1,024 worlds, older files a line per world; F every island of at least --min-area: seed area
 //! cells chunks x0 x1 z0 z1 lowest x z).
 //! `mushroom world --seed S1,S2,...`: single worlds, one per thread. `mushroom island --seed S --x X --z Z`: the
-//! exact island holding a block. Settings: --pair-below --center-below --basin-below --tol
+//! exact island holding a block. `mushroom commission --commission DIR --base B --worlds N`:
+//! COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`); `mushroom filter-seeds`:
+//! its seed filter's pass rates. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
-use mushroom::{island, lcurve, level_at, scan, tick, Flood, Island, LCurve, Opts, Perlin, Scratch, World, K, PROF};
+use mushroom::{commission, island, lcurve, level_at, scan, tick, Flood, Island, LCurve, Opts, Perlin, Scratch, World, K, PROF};
 use std::io::Write;
 
 mod tail;
@@ -759,7 +761,71 @@ fn main() {
             }
             eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
         }
-        _ => eprintln!("usage: mushroom scan|world|island|lcurve (see the source's header)"),
+        Some("commission") => {
+            // commission --commission DIR --base B --worlds N [--threads T] [--size 8000000]:
+            // COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`; DIR a checkout of
+            // github.com/MinecraftAtHome/COMMISSION for its two kernels): its stage table, then each
+            // place that passed every stage with the exact island there and the world's largest
+            // (`scan`), marked * from --size
+            let dir: String = arg(&args, "--commission", String::new());
+            let k = commission::Kernels::load(std::path::Path::new(&dir)).unwrap_or_else(|e| panic!("--commission: a COMMISSION checkout ({e})"));
+            let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
+            let r = commission::search(arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32), threads, &k);
+            print!("{}", r.table());
+            let size: u64 = arg(&args, "--size", 8_000_000);
+            let mut sc = Scratch::default();
+            for &(seed, x, z) in &r.found {
+                let mut w = World::default();
+                w.seed(seed);
+                let here = island(&w, x, z, 64, u64::MAX, &mut Flood::default()).map_or(0, |i| i.area());
+                scan(seed, &o, &mut sc);
+                let (best, at) = sc.islands.first().map_or((0, [0, 0]), |i| (i.area(), i.at));
+                println!("{seed}\t{x}\t{z}\there {here}\tlargest {best} at {} {}{}", at[0], at[1], if here.max(best) >= size { "\t*" } else { "" });
+            }
+        }
+        Some("filter-seeds") => {
+            // filter-seeds --base B --worlds N | --seeds-from F1,D2 [--min-island 7200000]: how many
+            // seeds pass COMMISSION's seed filter (`commission::Config::score`) at five cuts (theirs:
+            // 0.038), of seeds B..B+N or of the files' seeds, by their largest island's size
+            let c = commission::Config::default();
+            let cuts = [0.025f32, 0.03, 0.035, commission::MAX_SCORE, 0.045];
+            let row = |label: String, counts: [u64; 5], n: u64| {
+                let parts: Vec<String> = cuts.iter().zip(counts).map(|(cut, k)| format!("< {cut}: {k} ({:.4}%)", 100.0 * k as f64 / n.max(1) as f64)).collect();
+                println!("{label}: {}", parts.join(", "));
+            };
+            let count = |scores: &mut dyn Iterator<Item = f32>| {
+                let mut m = [0u64; 5];
+                for s in scores {
+                    for (m, &cut) in m.iter_mut().zip(&cuts) {
+                        *m += (s < cut) as u64;
+                    }
+                }
+                m
+            };
+            let files: String = arg(&args, "--seeds-from", String::new());
+            if files.is_empty() {
+                let (b, n): (i64, i64) = (arg(&args, "--base", 1), arg(&args, "--worlds", 4_000_000));
+                let t = std::thread::available_parallelism().map_or(8, |n| n.get()) as i64;
+                let c = &c;
+                let m = std::thread::scope(|s| {
+                    let hs: Vec<_> = (0..t).map(|k| s.spawn(move || count(&mut (b + n * k / t..b + n * (k + 1) / t).map(|seed| c.score(seed))))).collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).fold([0u64; 5], |a, m| std::array::from_fn(|i| a[i] + m[i]))
+                });
+                row(format!("seeds {b} to {}", b + n - 1), m, n as u64);
+            } else {
+                let min_island: u64 = arg(&args, "--min-island", 7_200_000);
+                let best = best_by_seed(&files, min_island);
+                let mut floors = vec![min_island];
+                floors.extend([7_500_000, 8_000_000, 8_500_000, 9_000_000].into_iter().filter(|&f| f > min_island));
+                for floor in floors {
+                    let seeds: Vec<i64> = best.iter().filter(|(_, v)| v.0 >= floor).map(|(&s, _)| s).collect();
+                    if !seeds.is_empty() {
+                        row(format!("islands of {:.1}m+ ({} seeds)", floor as f64 / 1e6, seeds.len()), count(&mut seeds.iter().map(|&s| c.score(s))), seeds.len() as u64);
+                    }
+                }
+            }
+        }
+        _ => eprintln!("usage: mushroom scan|world|island|lcurve|commission|filter-seeds (see the source's header)"),
     }
 }
 
