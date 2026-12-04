@@ -158,6 +158,10 @@ pub struct Opts {
     pub big_area: u32,
     pub big_tol: f64,
     pub big_center: f32,
+    /// The sum of a big pair's basins' lowest values must be below this (`pair_below` for the
+    /// others). -1.6 finds 86.6% of the moved 8m+ islands against 84.8% for ~2% more time: a
+    /// wash (docs/seedfind.md), so it is `pair_below`'s.
+    pub big_pair: f32,
 }
 
 impl Default for Opts {
@@ -197,6 +201,7 @@ impl Default for Opts {
             big_area: 8,
             big_tol: 5000.0,
             big_center: -1.2,
+            big_pair: -1.7,
         }
     }
 }
@@ -2624,14 +2629,16 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     keys.clear();
     pre.clear();
     let (mut pairs, mut rx, mut rz) = (0u64, [(0i64, 0f64); 8], [(0i64, 0f64); 8]);
+    // the loosest pair bound (`big_pair` holds for the big pairs only)
+    let loose = if o.big_area > 0 { o.pair_below.max(o.big_pair) } else { o.pair_below };
     for a in b1.iter() {
         // the second basins deep enough for this one: a prefix
-        if b2s.partition_point(|b| b.0 < o.pair_below - a.m) == 0 {
+        if b2s.partition_point(|b| b.0 < loose - a.m) == 0 {
             break;
         }
         let (b2s, bvx, bvz) = if a.area >= o.basin_min { (&b2s[..], &bvx[..], &bvz[..]) } else { (&b2s_big[..], &bvx_big[..], &bvz_big[..]) };
         let cnt = b2s.partition_point(|b| b.0 < o.pair_below - a.m);
-        if cnt == 0 {
+        if cnt == 0 && (o.big_area == 0 || a.area < o.big_area) {
             continue;
         }
         pairs += cnt as u64;
@@ -2732,7 +2739,7 @@ pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
         if o.big_area > 0 && a.area >= o.big_area {
             let tb = tab_big.as_deref().unwrap();
             probes.clear();
-            let cnt = b2s_huge.partition_point(|b| b.0 < o.pair_below - a.m);
+            let cnt = b2s_huge.partition_point(|b| b.0 < o.big_pair - a.m);
             for &(_, d2b, vx, vz) in &b2s_huge[..cnt] {
                 let nx = tb.realize(a.x, offset(vx, kux), &mut rx);
                 if nx == 0 {

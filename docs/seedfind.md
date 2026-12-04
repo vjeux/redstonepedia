@@ -495,6 +495,17 @@ seed -238622667612756785 at -616 -748 is 11,917 cells = 190,672 blocks (`mushroo
   model (`tail --stats`) gives the pre-test the same picture without the selection: of its 9.3m+
   islands 80% have 8 cells in both tori around them, against 74% of the known 8m+ islands one
   half-cell off their grid, the rest kept when another basin of the torus passes it.
+- **The bounds after the big pairs, measured by moving the islands** (Dec 4 01:05-01:09; the 9
+  8.4m+ islands, 32 moves each, a rough flood of 95% or more counting as found since the offset
+  noise does not move): bin46's settings find 77.1%, bin47 85.8%, every filter off 94.8%. The
+  pre-tests and `region_min` lose none (off: the same 86.8% with `big_pair` -1.6), the coarse
+  test 1.7 points, the first two-torus test 2.1, the second 4.2. Loosening the second back to
+  -0.895 finds 91.0% (8m+: 88.7% against 86.6%) but costs ~6% (4.86 s against 4.59 at 20:40):
+  as much as it finds, so -0.93 stays. A big pair's own depth bound (`big_pair`) at -1.6 finds
+  86.6% of the 8m+ moves (with 6-cell big basins 88.1%) for ~2% (4%) more time: a wash, so it
+  stays at -1.7, `pair_below`'s. Tighter pre-tests: 9 cells below -0.45 lose recall (8m+ 81.5%,
+  10 cells 71.7%); -0.40 with 12 cells keeps it (84.4%) but is 9% slower (5.26-5.43 s against
+  4.87-5.02: a pass runs on to 12 cells before it stops, and labels more cells).
 - **The pairs are bound by memory now** (Dec 3 10:35): after `realize8` the probes' generation is
   0.021 of the pairs' 0.032 ms a world, most of it the 4 cache lines each probe asks for (~385K
   probes, ~1.5M lines a world that reaches them). Tried and dropped: the probes' cells in vectors

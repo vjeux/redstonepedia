@@ -57,6 +57,7 @@ fn main() {
         big_area: arg(&args, "--big-area", d.big_area),
         big_tol: arg(&args, "--big-tol", d.big_tol),
         big_center: arg(&args, "--big-center", d.big_center),
+        big_pair: arg(&args, "--big-pair", d.big_pair),
     };
     match args.get(1).map(String::as_str) {
         Some("world") => {
@@ -665,7 +666,9 @@ fn main() {
                             };
                             sc.world.shift = if k == 0 { [0.0; 2] } else { [(unit() * 1024.0).floor(), (unit() * 1024.0).floor()] };
                             let (places, pairs) = scan(seed, &o, &mut sc);
-                            let hit = sc.islands.iter().any(|j| j.area() as f64 >= 0.97 * area as f64);
+                            // found: measured at 97% of its area or more, or its rough flood at 95%
+                            // (the offset noise is not moved, so the exact flood can lose a neck)
+                            let hit = sc.islands.iter().any(|j| j.area() as f64 >= 0.97 * area as f64 || j.est as f64 >= 0.95 * area as f64);
                             if verbose && !hit {
                                 let best = sc.islands.first().map_or(0.0, |j| j.area() as f64 / area as f64);
                                 let est = sc.islands.first().map_or(0.0, |j| j.est as f64 / area as f64);
