@@ -4,8 +4,9 @@
 //! float arithmetic, run depth-first per seed and keeping exactly the seeds and places the GPU's
 //! stages keep, so the two compare on one algorithm (docs/seedfind.md#commission). The AVX-512
 //! parts (`simd`) are tuned for the CPU (early exits, byte prefilters with proven bounds, byte
-//! lookups instead of gathers) and tested lane for lane against the scalar code. Its two learned
-//! lattice kernels are in `kernels`.
+//! lookups instead of gathers, samples summed by lattice columns within a proven bound of the
+//! scalar ones and counted the scalar way where that bound is too close to call) and tested lane
+//! for lane against the scalar code. Its two learned lattice kernels are in `kernels`.
 //!
 //! Per seed, in noise coordinates (blocks / 4), "A" and "B" the continentalness' two sums:
 //! 1. `filter_seeds`: octaves -9, -8 and -7's fractional y offsets, from the random's draws alone
@@ -400,7 +401,7 @@ fn gradvecs2_scalar(t: &Tab, cv: &Conv, ifb: f32, x: i32, z: i32, out: &mut Vec<
 /// -9 and -8 (`t0`, `t1`, each [input factor, value factor]); at least `min` below -0.55.
 fn filter_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min: u32) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
-    return simd::count_01(t0, t1, f0, f1, x, z) >= min;
+    return simd::passes_01(t0, t1, f0, f1, x, z, min);
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
     return count_01(t0, t1, f0, f1, x, z) >= min;
 }
@@ -900,6 +901,149 @@ mod simd {
         n
     }
 
+    /// One octave of `filter_01`'s samples by lattice columns. With y fixed, `interp`'s sum over
+    /// a cell's corners groups by column: a sample's noise is
+    /// (1 - s_x) (f_x P_X + Q_X) + s_x ((f_x - 1) P_X+1 + Q_X+1) for its cell's columns X, X + 1,
+    /// where a row's P_X = sum over z, y of w_z w_y g_x and Q_X = sum of w_z w_y (g_y d_y + g_z d_z)
+    /// over the column's four corners. Per row the 16 columns' P and Q cost 6 operations, then the
+    /// 16 samples 4 lookups and 4 more, against 16 lookups and 28 for `Oct::row`. It rounds
+    /// otherwise than `interp`; `count_01_bounds` bounds the difference.
+    pub struct Cols {
+        fx: __m512,
+        gx: __m512,
+        sx: __m512,
+        /// each lane's column and the next (lanes of the column vectors)
+        lo: __m512i,
+        hi: __m512i,
+        pt: [__m512i; 4],
+        /// p[p[X] + iy] and p[p[X] + iy + 1] of the columns X = ix0 + l (bytes)
+        pre: [__m128i; 2],
+        sy: __m512,
+        g: [__m512; 3],
+        /// GRAD's y components times ry and times ry - 1 (exact: they are 0 or +-1)
+        gyr: [__m512; 2],
+        iz: i32,
+        /// the columns at lattice rows iz and iz + 1: their sums over y of g_x, g_z and g_y d_y
+        at: [[__m512; 3]; 2],
+    }
+
+    impl Cols {
+        /// `xw` the row's x (noise coordinates), `f` [input factor, value factor]; `None` if the
+        /// 16 samples span more than 15 columns (128 apart, octaves -9 and -8 span 3.75 and 7.5).
+        #[inline(always)]
+        pub fn new(t: &Tab, f: [f32; 2], xw: __m512) -> Option<Cols> {
+            let iy = t.o[1].floor() as i32;
+            let ry = t.o[1] - iy as f32;
+            unsafe {
+                let pt: [__m512i; 4] = std::array::from_fn(|k| _mm512_loadu_si512(t.p[64 * k..].as_ptr() as *const _));
+                // as `Oct::new::<true>`
+                let xv = _mm512_fmadd_ps(xw, _mm512_set1_ps(f[0]), _mm512_set1_ps(t.o[0]));
+                let xf = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(xv);
+                let (ix, fx) = (_mm512_cvttps_epi32(xf), _mm512_sub_ps(xv, xf));
+                let ix0 = _mm512_cvtsi512_si32(ix);
+                let lo = _mm512_sub_epi32(ix, _mm512_set1_epi32(ix0));
+                if _mm512_reduce_max_epi32(lo) > 14 {
+                    return None;
+                }
+                let hi = _mm512_add_epi32(lo, _mm512_set1_epi32(1));
+                let x3 = _mm512_mul_ps(_mm512_mul_ps(fx, fx), fx);
+                let sx = _mm512_mul_ps(x3, _mm512_add_ps(_mm512_mul_ps(fx, _mm512_sub_ps(_mm512_mul_ps(fx, _mm512_set1_ps(6.0)), _mm512_set1_ps(15.0))), _mm512_set1_ps(10.0)));
+                let gx = _mm512_sub_ps(fx, _mm512_set1_ps(1.0));
+                let cols = _mm_add_epi8(_mm_set1_epi8(ix0 as i8), _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+                let px = Oct::look(&pt, cols);
+                let pre = [Oct::look(&pt, _mm_add_epi8(px, _mm_set1_epi8(iy as i8))), Oct::look(&pt, _mm_add_epi8(px, _mm_set1_epi8((iy + 1) as i8)))];
+                let g = G.map(|k| _mm512_loadu_ps(k.as_ptr()));
+                let gyr = [_mm512_mul_ps(g[1], _mm512_set1_ps(ry)), _mm512_mul_ps(g[1], _mm512_set1_ps(ry - 1.0))];
+                Some(Cols { fx, gx, sx, lo, hi, pt, pre, sy: _mm512_set1_ps(smooth(ry)), g, gyr, iz: i32::MIN, at: [[_mm512_setzero_ps(); 3]; 2] })
+            }
+        }
+
+        /// The columns at lattice row `z`: their corners' sums over y (weights 1 - s_y, s_y) of
+        /// g_x, g_z and g_y d_y.
+        #[inline(always)]
+        fn level(&self, z: i32) -> [__m512; 3] {
+            unsafe {
+                let h = |p: __m128i| _mm512_cvtepu8_epi32(Oct::look(&self.pt, _mm_add_epi8(p, _mm_set1_epi8(z as i8))));
+                let (h0, h1) = (h(self.pre[0]), h(self.pre[1]));
+                let lerp = |a: __m512, b: __m512| _mm512_fmadd_ps(self.sy, _mm512_sub_ps(b, a), a);
+                let by = |t0: __m512, t1: __m512| lerp(_mm512_permutexvar_ps(h0, t0), _mm512_permutexvar_ps(h1, t1));
+                [by(self.g[0], self.g[0]), by(self.g[2], self.g[2]), by(self.gyr[0], self.gyr[1])]
+            }
+        }
+
+        /// The noise at the row `zw` (rows in increasing z; the lattice coordinate fused as
+        /// `filter_01`'s).
+        #[inline(always)]
+        pub fn row(&mut self, t: &Tab, f: [f32; 2], zw: f32) -> __m512 {
+            let zc = zw.mul_add(f[0], t.o[2]);
+            let iz = zc.floor() as i32;
+            let rz = zc - iz as f32;
+            if iz != self.iz {
+                self.at = if iz == self.iz.wrapping_add(1) { [self.at[1], self.level(iz + 1)] } else { [self.level(iz), self.level(iz + 1)] };
+                self.iz = iz;
+            }
+            unsafe {
+                let sz = _mm512_set1_ps(smooth(rz));
+                let [[x0, z0, y0], [x1, z1, y1]] = self.at;
+                let p = _mm512_fmadd_ps(sz, _mm512_sub_ps(x1, x0), x0);
+                let q0 = _mm512_fmadd_ps(z0, _mm512_set1_ps(rz), y0);
+                let q1 = _mm512_fmadd_ps(z1, _mm512_set1_ps(rz - 1.0), y1);
+                let q = _mm512_fmadd_ps(sz, _mm512_sub_ps(q1, q0), q0);
+                let l0 = _mm512_fmadd_ps(self.fx, _mm512_permutexvar_ps(self.lo, p), _mm512_permutexvar_ps(self.lo, q));
+                let l1 = _mm512_fmadd_ps(self.gx, _mm512_permutexvar_ps(self.hi, p), _mm512_permutexvar_ps(self.hi, q));
+                _mm512_fmadd_ps(self.sx, _mm512_sub_ps(l1, l0), l0)
+            }
+        }
+    }
+
+    /// Below `SURE`, a sample's `Cols` value says `count_01`'s is below -0.55; at or past `MAYBE`
+    /// that it is not: -0.55 -+ 2^-16 (256 units of 2^-24 from the float -0.55, exact).
+    const SURE: f32 = -0.55 - 1.0 / 65536.0;
+    const MAYBE: f32 = -0.55 + 1.0 / 65536.0;
+
+    /// Bounds (lo, hi) on `count_01` from `Cols`: lo <= count_01 <= hi; (0, 256) if `Cols`
+    /// declines. Why: both evaluate one real number, the corners' weighted sum N* (its inputs,
+    /// the fractions, d - 1 and the smoothsteps, are the same floats in both), so they differ
+    /// only in rounding, u = 2^-24 a step. Every corner term is at most 2 (two unit components
+    /// of at most 1 each) and every weighted sum a convex combination, so values stay within 2.
+    /// `interp`: a gradient dot is 2 roundings, within 4u; each of its 3 lerp levels
+    /// fma(t, b - a, a) keeps the larger input error and adds at most 4u (b - a, at most 4) and
+    /// 2u (its result): within 22u. `Cols`: a column's sums over y are within u (g_x, g_z) and 3u
+    /// (g_y d_y); P within 6u, the two z ends of Q within 6u and Q within 12u; each side
+    /// f_x P + Q within 6u + 12u + 2u, the lerp in x adds 6u: within 26u. So the octaves differ
+    /// by at most 48u, and the weighted sum (factors 0.752 and 0.376, sums within 2.26) by at most
+    /// 1.128 (22u + 26u) + 2 (1.5u + 2.3u) < 62u, under the 256u to either cut.
+    pub fn count_01_bounds(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> (u32, u32) {
+        let xw = xs(x);
+        let (Some(mut a), Some(mut b)) = (Cols::new(t0, f0, xw), Cols::new(t1, f1, xw)) else {
+            return (0, 256);
+        };
+        let (mut lo, mut hi) = (0, 0);
+        for j in 0..16 {
+            let zw = (z + j * 128 - 960) as f32;
+            let (u, v) = (a.row(t0, f0, zw), b.row(t1, f1, zw));
+            unsafe {
+                let v = _mm512_fmadd_ps(v, _mm512_set1_ps(f1[1]), _mm512_mul_ps(u, _mm512_set1_ps(f0[1])));
+                lo += _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(SURE)).count_ones();
+                hi += _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(MAYBE)).count_ones();
+            }
+        }
+        (lo, hi)
+    }
+
+    /// `count_01(..) >= min`: by `count_01_bounds`, and by `count_01` itself only where the
+    /// bounds straddle `min`.
+    pub fn passes_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min: u32) -> bool {
+        let (lo, hi) = count_01_bounds(t0, t1, f0, f1, x, z);
+        if lo >= min {
+            true
+        } else if hi < min {
+            false
+        } else {
+            count_01(t0, t1, f0, f1, x, z) >= min
+        }
+    }
+
     /// `count_2_scalar` 16 samples (x) at a time: per layer an `Oct` along each 16, the layers
     /// summed in order as fused multiply-adds.
     pub fn count_2(tabs: &[Tab; 18], f: &[[f32; 3]; 9], g: &super::Grid, x: i32, z: i32) -> (u32, i32, i32) {
@@ -1302,6 +1446,72 @@ mod tests {
             // 2^-16 apart, times the weights' sum (1)
             assert!((c.score(seed) - want).abs() < 2e-5, "seed {seed}: {} vs {want}", c.score(seed));
         }
+    }
+
+    /// The first seeds from `b` that pass `filter_seeds`.
+    fn passing_seeds(b: i64, n: usize) -> Vec<i64> {
+        let c = Config::default();
+        let mut kept = Vec::new();
+        let mut s = b;
+        while kept.len() < n {
+            filter_seeds(&c, s, 256, &mut kept);
+            s += 256;
+        }
+        kept.truncate(n);
+        kept
+    }
+
+    /// `simd::Cols` puts every sample of `count_01` within 48 units of 2^-24 of `interp` (the
+    /// bound `simd::count_01_bounds` proves), its bounds hold `count_01`, and `simd::passes_01`
+    /// decides as `count_01` does: both sums, at the first-sum windows of 60 seeds that pass the
+    /// seed filter and at places across the world.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    #[test]
+    fn its_column_rows_are_its_rows_within_the_bound() {
+        use core::arch::x86_64::*;
+        let c = Config::default();
+        let (mut worst, mut places, mut close) = (0.0f32, 0, 0);
+        for seed in passing_seeds(135200000001, 60) {
+            let f = c.forks(seed);
+            let tabs: Vec<Tab> = (0..4).map(|l| Tab::new(f[l % 2], c.oct[l / 2])).collect();
+            let mut cv = Conv::default();
+            cv.set(&tabs[0], &kernels::A);
+            let mut at = Vec::new();
+            gradvecs1(&tabs[0], &cv, &mut at);
+            at.extend((0..40i32).map(|k| (k * 1_234_567 % 14_800_000 - 7_400_000, k * 7_654_321 % 14_800_000 - 7_400_000)));
+            for &(x, z) in &at {
+                for s in 0..2 {
+                    let (t0, t1) = (&tabs[s], &tabs[2 + s]);
+                    let (f0, f1) = ([c.f[0][s], c.f[0][2]], [c.f[1][s], c.f[1][2]]);
+                    for (t, fl) in [(t0, f0), (t1, f1)] {
+                        let xw = simd::xs(x);
+                        let (mut a, mut b) = (simd::Oct::new::<true>(t, fl, xw), simd::Cols::new(t, fl, xw).expect("16 samples span at most 9 columns"));
+                        for j in 0..16 {
+                            let zw = (z + j * 128 - 960) as f32;
+                            let (mut u, mut v) = ([0.0f32; 16], [0.0f32; 16]);
+                            unsafe {
+                                _mm512_storeu_ps(u.as_mut_ptr(), a.row::<true>(t, fl, zw));
+                                _mm512_storeu_ps(v.as_mut_ptr(), b.row(t, fl, zw));
+                            }
+                            for (p, q) in u.iter().zip(&v) {
+                                worst = worst.max((p - q).abs());
+                            }
+                        }
+                    }
+                    let k = count_01(t0, t1, f0, f1, x, z);
+                    let (lo, hi) = simd::count_01_bounds(t0, t1, f0, f1, x, z);
+                    assert!(lo <= k && k <= hi, "seed {seed} sum {s} at {x} {z}: {k} outside {lo}..={hi}");
+                    close += (hi - lo) as u64;
+                    for min in [1, 10, 20, 27, 40] {
+                        assert_eq!(simd::passes_01(t0, t1, f0, f1, x, z, min), k >= min, "seed {seed} sum {s} at {x} {z}, min {min}");
+                    }
+                    places += 1;
+                }
+            }
+        }
+        assert!(places > 2000, "{places} places");
+        assert!(worst <= 48.0 / 16_777_216.0, "a sample {worst} off");
+        println!("{places} places: the samples at most {} units of 2^-24 apart; {close} samples near the cut", worst * 16_777_216.0);
     }
 
     /// The vector rows are the scalar samples bit for bit, and count what they count.
