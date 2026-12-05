@@ -192,6 +192,7 @@ impl Gpu {
         type Attr = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CuResult;
         type Name = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> CuResult;
         type Retain = unsafe extern "C" fn(*mut *mut c_void, c_int) -> CuResult;
+        type SetFlags = unsafe extern "C" fn(c_int, u32) -> CuResult;
         type Load = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> CuResult;
         let cu = Cu {
             cuGetErrorString: lib.get("cuGetErrorString")?,
@@ -223,6 +224,16 @@ impl Gpu {
             cu.check(attr(&mut minor, 76, dev), "compute capability")?;
             cu.check(attr(&mut sms, 16, dev), "multiprocessors")?;
             cu.check(name_of(name.as_mut_ptr(), 256, dev), "cuDeviceGetName")?;
+            // how a thread waits on the GPU (GPU_SCHED spin, yield or block): blocking by default,
+            // so the waiting pipeline threads leave the CPU to `search`'s seed filter workers
+            let flags = match std::env::var("GPU_SCHED").as_deref() {
+                Ok("spin") => 1,
+                Ok("yield") => 2,
+                Ok("auto") => 0,
+                _ => 4,
+            };
+            let set_flags: SetFlags = lib.get("cuDevicePrimaryCtxSetFlags_v2")?;
+            cu.check(set_flags(dev, flags), "cuDevicePrimaryCtxSetFlags")?;
             cu.check(retain(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
             cu.check((cu.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
         }
@@ -729,7 +740,18 @@ struct Grid2 {
 /// stages (with `GPU_CPU_TAIL`, those after `filter_2_01b` to the CPU worker by `tx`). Its stage
 /// counts and wall times, and its finds.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, next: &std::sync::atomic::AtomicU64, tx: std::sync::mpsc::Sender<Vec<(i64, i32, i32)>>) -> Result<Part, String> {
+/// Where a pipeline's seeds come from: batches of the range from `next` it filters itself, or the
+/// lists `search`'s CPU workers filtered, taken until SEEDS_BATCH seeds.
+enum Src<'a> {
+    Range(&'a std::sync::atomic::AtomicU64),
+    Seeds(std::sync::mpsc::Receiver<Vec<i64>>),
+}
+
+/// A `Src::Seeds` pipeline's batch: about the seeds 2^31 seeds leave (the tail at the end of a
+/// range is the GPU's work on one of them).
+const SEEDS_BATCH: usize = 1 << 18;
+
+fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, src: Src, tx: std::sync::mpsc::Sender<Vec<(i64, i32, i32)>>) -> Result<Part, String> {
     const BATCH: u64 = 1 << 32;
     let c = crate::commission::Config::default();
     let oct = c.oct();
@@ -746,7 +768,10 @@ fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, next: &std::s
     let mut found = Vec::new();
     // the octave tables: A's -9 and -8 of the batch's seeds, B's of its A windows' seeds
     let ta: Vec<(Buf<u8>, Buf<f32>)> = (0..2).map(|_| Ok((l.alloc::<u8>(256 * seeds_cap)?, l.alloc::<f32>(3 * seeds_cap)?))).collect::<Result<_, String>>()?;
-    let tb: Vec<(Buf<u8>, Buf<f32>)> = (0..2).map(|_| Ok((l.alloc::<u8>(256 * a_cap)?, l.alloc::<f32>(3 * a_cap)?))).collect::<Result<_, String>>()?;
+    // B's tables for every seed of the batch, indexed as A's: no download, sort and remap of the A
+    // windows on the host (whose time the CPU's seed filter workers need more than the GPU needs
+    // the extra tables')
+    let tb: Vec<(Buf<u8>, Buf<f32>)> = (0..2).map(|_| Ok((l.alloc::<u8>(256 * seeds_cap)?, l.alloc::<f32>(3 * seeds_cap)?))).collect::<Result<_, String>>()?;
     let mut stats = [[0u64; 3]; 14];
     let lap = |st: &mut [u64; 3], t: &mut std::time::Instant| {
         st[2] += t.elapsed().as_nanos() as u64;
@@ -754,17 +779,40 @@ fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, next: &std::s
     };
     let run = (|| -> Result<(), String> {
         loop {
-            let lo = next.fetch_add(BATCH, std::sync::atomic::Ordering::Relaxed);
-            if lo >= n {
-                return Ok(());
-            }
-            let len = BATCH.min(n - lo);
             let mut t = std::time::Instant::now();
-            let seeds = filter_seeds_on(l, base.wrapping_add(lo as i64), len, &sout, &count)?;
+            let seeds = match &src {
+                Src::Range(next) => {
+                    let lo = next.fetch_add(BATCH, std::sync::atomic::Ordering::Relaxed);
+                    if lo >= n {
+                        return Ok(());
+                    }
+                    let len = BATCH.min(n - lo);
+                    let seeds = filter_seeds_on(l, base.wrapping_add(lo as i64), len, &sout, &count)?;
+                    stats[0][0] += len;
+                    stats[0][1] += seeds.len() as u64;
+                    lap(&mut stats[0], &mut t);
+                    seeds
+                }
+                // the workers count filter_seeds
+                Src::Seeds(rx) => {
+                    let mut v = Vec::new();
+                    while v.len() < SEEDS_BATCH {
+                        match rx.recv() {
+                            Ok(s) => v.extend(s),
+                            Err(_) => break,
+                        }
+                    }
+                    if v.is_empty() {
+                        return Ok(());
+                    }
+                    if v.len() > seeds_cap {
+                        return Err(format!("{} seeds past the buffer's {seeds_cap}", v.len()));
+                    }
+                    t = std::time::Instant::now();
+                    v
+                }
+            };
             let ns = seeds.len() as u32;
-            stats[0][0] += len;
-            stats[0][1] += ns as u64;
-            lap(&mut stats[0], &mut t);
             if ns == 0 {
                 continue;
             }
@@ -796,17 +844,10 @@ fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, next: &std::s
             if na == 0 {
                 continue;
             }
-            // the A windows' seeds, their B tables
-            let a_win = l.download(&wa2, 3 * na as usize)?;
-            let mut bseeds: Vec<i64> = a_win.chunks(3).map(|w| seeds[w[0] as usize]).collect();
-            bseeds.sort();
-            bseeds.dedup();
-            let remap: Vec<i32> = a_win.chunks(3).flat_map(|w| [bseeds.binary_search(&seeds[w[0] as usize]).unwrap() as i32, w[1], w[2]]).collect();
-            l.upload(&wa2, &remap)?;
-            l.upload(&sb, &bseeds)?;
-            let nbs = bseeds.len() as u32;
-            tabs_into(l, &sb, nbs, 1, oct[0], &tb[0].0, &tb[0].1)?;
-            tabs_into(l, &sb, nbs, 1, oct[1], &tb[1].0, &tb[1].1)?;
+            // the B tables of the batch's seeds (the A windows keep their seed indices)
+            tabs_into(l, &sb, ns, 1, oct[0], &tb[0].0, &tb[0].1)?;
+            tabs_into(l, &sb, ns, 1, oct[1], &tb[1].0, &tb[1].1)?;
+            let bseeds: &[i64] = &seeds;
             // filter_gradvecs_2
             l.zero(&count)?;
             let (mut wp, mut nn, mut pp, mut op, mut kp, mut ifb, mut outp, mut cp, mut capv) = (wa2.ptr, na, tb[0].0.ptr, tb[0].1.ptr, kb.ptr, c.f[0][1], wb.ptr, count.ptr, b_cap as u32);
@@ -907,12 +948,15 @@ fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, next: &std::s
 }
 
 /// `commission::search` with the stages through `filter_2_01b` on the GPU, batches of 2^32
-/// seeds on `GPU_PIPES` (default 2) pipelines at once, each its own stream (one's seed filter
-/// keeps the ALU pipe busy while another's later stages use the FMA pipe and shared memory), and
-/// the rest on `threads` - 1 CPU threads beside them: the same stage counts and finds
-/// (`check_search`). Stage times are the pipelines' wall times summed (the CPU tail's in 2a).
+/// seeds on `GPU_PIPES` (default 3) pipelines at once, each its own stream (one's seed filter
+/// keeps the ALU pipe busy while another's later stages use the FMA pipe and shared memory); the
+/// CPU's seed filter on `GPU_CPU_FILTER` (default `threads` - 5) workers taking blocks of the same
+/// range, their seeds through one more pipeline; and the rest on `threads` - 1 CPU threads beside
+/// them: the same stage counts and finds (`check_search`). Stage times are the pipelines' wall
+/// times summed (the CPU tail's in 2a, the workers' filter_seeds in theirs).
 pub fn search(g: &Gpu, base: i64, n: u64, threads: usize) -> Result<crate::commission::Report, String> {
     let pipes: usize = std::env::var("GPU_PIPES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let cpu: usize = std::env::var("GPU_CPU_FILTER").ok().and_then(|v| v.parse().ok()).unwrap_or(threads.saturating_sub(5));
     let flat = |k: &crate::commission::Kernel| -> Vec<f32> { k.iter().flatten().flatten().flatten().copied().collect() };
     let (ka, kb) = (g.alloc::<f32>(1152)?, g.alloc::<f32>(1152)?);
     g.upload(&ka, &flat(&crate::commission::kernels::A))?;
@@ -968,12 +1012,68 @@ pub fn search(g: &Gpu, base: i64, n: u64, threads: usize) -> Result<crate::commi
                 s.spawn(move || -> Result<Part, String> {
                     g.bind()?;
                     let l = g.new_lane()?;
-                    pipe(&l, ka, kb, base, n, next, tx)
+                    pipe(&l, ka, kb, base, n, Src::Range(next), tx)
                 })
             })
             .collect();
-        drop(tx);
-        let parts: Vec<Result<Part, String>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        // the CPU's seed filter on `cpu` workers, in blocks of CBLOCK seeds from the same range,
+        // its seeds through one more pipeline (`Src::Seeds`)
+        let (stx, srx) = std::sync::mpsc::channel::<Vec<i64>>();
+        let seeds_pipe = (cpu > 0).then(|| {
+            let (tx, ka, kb) = (tx.clone(), &ka, &kb);
+            s.spawn(move || -> Result<Part, String> {
+                g.bind()?;
+                let l = g.new_lane()?;
+                pipe(&l, ka, kb, base, n, Src::Seeds(srx), tx)
+            })
+        });
+        let workers: Vec<_> = (0..cpu)
+            .map(|_| {
+                let (stx, next) = (stx.clone(), &next);
+                s.spawn(move || {
+                    const CBLOCK: u64 = 1 << 24;
+                    let (mut sf, mut st, mut kept) = (crate::commission::SeedFilter::new(c), [0u64; 3], Vec::new());
+                    loop {
+                        let lo = next.fetch_add(CBLOCK, std::sync::atomic::Ordering::Relaxed);
+                        if lo >= n {
+                            return st;
+                        }
+                        let hi = (lo + CBLOCK).min(n);
+                        let t = std::time::Instant::now();
+                        // in runs of 256 seeds from multiples of 256, as `commission::search`
+                        let mut s0 = lo;
+                        while s0 < hi {
+                            let seed = base.wrapping_add(s0 as i64);
+                            let len = (256 - (seed as u64 & 255)).min(hi - s0);
+                            sf.run(c, seed, len as usize, &mut kept);
+                            s0 += len;
+                        }
+                        st[0] += hi - lo;
+                        st[1] += kept.len() as u64;
+                        st[2] += t.elapsed().as_nanos() as u64;
+                        if !kept.is_empty() && stx.send(std::mem::take(&mut kept)).is_err() {
+                            return st;
+                        }
+                    }
+                })
+            })
+            .collect();
+        drop((tx, stx));
+        let mut parts: Vec<Result<Part, String>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut by_cpu = [0u64; 3];
+        for w in workers {
+            let st = w.join().unwrap();
+            for (a, b) in by_cpu.iter_mut().zip(st) {
+                *a += b;
+            }
+            parts.push(Ok((std::array::from_fn(|i| if i == 0 { st } else { [0; 3] }), Vec::new())));
+        }
+        if std::env::var_os("GPU_STATS").is_some() {
+            eprintln!("CPU seed filter: {} workers, {} seeds -> {} ({:.1}% of the range, {:.2} G seeds/s a worker)", cpu, by_cpu[0], by_cpu[1], 100.0 * by_cpu[0] as f64 / n.max(1) as f64, by_cpu[0] as f64 / by_cpu[2].max(1) as f64);
+        }
+        if let Some(h) = seeds_pipe {
+            parts.push(h.join().unwrap());
+        }
         (parts, worker.join().unwrap())
     });
     for p in gpu_parts {

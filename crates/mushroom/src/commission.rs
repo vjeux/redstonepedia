@@ -515,13 +515,12 @@ fn count_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> u
     n
 }
 
-/// The seed filter, `Conv::set`, both window scorings and `count_01` on AVX-512 (VBMI for the
-/// byte lookups): the same seeds, windows and counts as the scalar code, lane by lane
-/// (`its_vector_seeds_are_its_scalar_ones`, `its_vectors_are_its_scalars`, the window tests).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
-mod simd {
-    use super::{scores, Config, Conv, Kernel, Tab, CELL, MAX_SCORE};
-    use crate::{smooth, GRAD};
+/// The seed filter on AVX-512 (`filter_seeds`, 8 seeds a vector; no byte lookups, so no VBMI: the
+/// A100 box's Xeon runs it too): the same seeds as the scalar code
+/// (`its_vector_seeds_are_its_scalar_ones`, `its_aligned_first_terms_are_its_scalar_ones`).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
+mod sf {
+    use super::{Config, MAX_SCORE};
     use core::arch::x86_64::*;
 
     /// `Config`'s constants as vectors, for 8 seeds (u64 lanes) at a time.
@@ -671,13 +670,13 @@ mod simd {
 
     /// Xoroshiro128++'s output, 8 states at a time.
     #[inline(always)]
-    fn out(s: (__m512i, __m512i)) -> __m512i {
+    pub fn out(s: (__m512i, __m512i)) -> __m512i {
         unsafe { _mm512_add_epi64(_mm512_rol_epi64::<17>(_mm512_add_epi64(s.0, s.1)), s.0) }
     }
 
     /// Its state step.
     #[inline(always)]
-    fn step(s: (__m512i, __m512i)) -> (__m512i, __m512i) {
+    pub fn step(s: (__m512i, __m512i)) -> (__m512i, __m512i) {
         unsafe {
             let h = _mm512_xor_si512(s.1, s.0);
             (_mm512_xor_si512(_mm512_xor_si512(_mm512_rol_epi64::<49>(s.0), h), _mm512_slli_epi64::<21>(h)), _mm512_rol_epi64::<28>(h))
@@ -686,7 +685,7 @@ mod simd {
 
     /// A fork (two draws) from a random, and the random after them.
     #[inline(always)]
-    fn fork(s: (__m512i, __m512i)) -> ((__m512i, __m512i), (__m512i, __m512i)) {
+    pub fn fork(s: (__m512i, __m512i)) -> ((__m512i, __m512i), (__m512i, __m512i)) {
         let a1 = out(s);
         let s = step(s);
         let a2 = out(s);
@@ -798,6 +797,18 @@ mod simd {
             }
         }
     }
+}
+
+/// The rest on AVX-512 with VBMI (for the byte lookups): the seeds' tables, `Conv::set`, both
+/// window scorings and `count_01`, the same tables, windows and counts as the scalar code, lane by
+/// lane (`its_vector_tables_are_its_scalar_ones`, `its_vectors_are_its_scalars`, the window tests).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+mod simd {
+    pub use super::sf::Keys;
+    use super::sf::{fork, out, step};
+    use super::{scores, Config, Conv, Kernel, Tab, CELL};
+    use crate::{smooth, GRAD};
+    use core::arch::x86_64::*;
 
     /// `tabs8`'s result: per seed its forks (A, B) and its octave -9 and -8 A tables.
     pub type Tabs8 = ([[(u64, u64); 2]; 8], [[Tab; 2]; 8]);
@@ -1604,17 +1615,17 @@ struct Part {
     found: Vec<(i64, i32, i32)>,
 }
 
-/// `filter_seeds` for one thread: AVX-512's work space (`simd::Filter`), or none.
+/// `filter_seeds` for one thread: AVX-512's work space (`sf::Filter`), or none.
 pub(crate) struct SeedFilter {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
-    f: Box<simd::Filter>,
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
+    f: Box<sf::Filter>,
 }
 
 impl SeedFilter {
     pub(crate) fn new(c: &Config) -> SeedFilter {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
-        return SeedFilter { f: simd::Filter::new(c) };
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
+        return SeedFilter { f: sf::Filter::new(c) };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl")))]
         {
             let _ = c;
             SeedFilter {}
@@ -1623,12 +1634,12 @@ impl SeedFilter {
 
     /// `filter_seeds` over seeds s..s + n (n at most 256), those that pass into `kept` in order.
     pub(crate) fn run(&mut self, c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
         {
             let _ = c;
             self.f.run(s, n, kept);
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl")))]
         filter_seeds_scalar(c, s, n, kept);
     }
 }
@@ -1641,7 +1652,7 @@ pub(crate) fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
 
 /// `filter_seeds` without AVX-512 (and the reference it is tested against): the first terms (no
 /// branch, so the compiler vectorizes them), then the whole score of the ~22% left.
-#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi", not(test)), allow(dead_code))]
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", not(test)), allow(dead_code))]
 fn filter_seeds_scalar(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
     let (mut pass, mut cand, mut sc) = ([false; 256], [0i64; 256], [0.0f32; 256]);
     for (j, p) in pass[..n].iter_mut().enumerate() {
@@ -2000,12 +2011,12 @@ mod tests {
 
     /// The AVX-512 seed filter is the scalar one: its first terms and scores bit for bit, the same
     /// seeds kept in the same order (whole blocks and a short one).
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
     #[test]
     fn its_vector_seeds_are_its_scalar_ones() {
         use core::arch::x86_64::*;
         let c = Config::default();
-        let k = simd::Keys::new(&c);
+        let k = sf::Keys::new(&c);
         for b in [1i64, 135200000001, -9149722601043664674, i64::MAX - 40_000] {
             for j in (0..40_000i64).step_by(8) {
                 let s = b.wrapping_add(j);
@@ -2034,7 +2045,7 @@ mod tests {
             }
             // one work space for every block, as a search thread keeps it
             for n in [256, 77] {
-                let (mut a, mut d, mut sf) = (Vec::new(), Vec::new(), simd::Filter::new(&c));
+                let (mut a, mut d, mut sf) = (Vec::new(), Vec::new(), sf::Filter::new(&c));
                 for blk in 0..400i64 {
                     sf.run(b.wrapping_add(256 * blk), n, &mut a);
                     filter_seeds_scalar(&c, b.wrapping_add(256 * blk), n, &mut d);
@@ -2044,27 +2055,27 @@ mod tests {
         }
     }
 
-    /// `simd::first_aligned` passes the same seeds as `Config::first` (in its own order), on 256
+    /// `sf::first_aligned` passes the same seeds as `Config::first` (in its own order), on 256
     /// seeds from multiples of 256: from 0, 135.2B, 2^40, across 0 and near i64::MAX, and around
     /// a run whose second `mix13` shift is not one constant (which it declines); and
-    /// `simd::filter_seeds` keeps the scalar filter's seeds there.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    /// `sf::Filter` keeps the scalar filter's seeds there.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
     #[test]
     fn its_aligned_first_terms_are_its_scalar_ones() {
         let c = Config::default();
-        let k = simd::Keys::new(&c);
+        let k = sf::Keys::new(&c);
         // seed ^ SILVER + GOLDEN at 2^30 - 235 mod 2^30 for the run's first seed: the run crosses
         let l0 = (1u64 << 30).wrapping_sub(235).wrapping_sub(GOLDEN) & ((1 << 30) - 1);
         let edge = ((l0 ^ SILVER) & !255) as i64;
-        assert!(simd::first_aligned(&k, edge, &mut [0; 264], &mut [0; 264], &mut [0; 264]).is_none());
+        assert!(sf::first_aligned(&k, edge, &mut [0; 264], &mut [0; 264], &mut [0; 264]).is_none());
         let (mut runs, mut passed) = (0, 0);
-        let mut sf = simd::Filter::new(&c);
+        let mut sf = sf::Filter::new(&c);
         for b in [0i64, 135200000000, 1 << 40, -256 * 200, i64::MAX - 255 - 256 * 400, edge - 256 * 200] {
             for blk in 0..400i64 {
                 let s = b.wrapping_add(256 * blk);
                 let mut want: Vec<i64> = (0..256).map(|i| s.wrapping_add(i)).filter(|&x| c.first(x) < MAX_SCORE).collect();
                 let (mut cand, mut ca, mut cb) = ([0i64; 264], [0i64; 264], [0i64; 264]);
-                if let Some((n, cx)) = simd::first_aligned(&k, s, &mut cand, &mut ca, &mut cb) {
+                if let Some((n, cx)) = sf::first_aligned(&k, s, &mut cand, &mut ca, &mut cb) {
                     let mut got: Vec<i64> = cand[..n].iter().map(|&t| t ^ cx as i64).collect();
                     // each with the random after its first draw
                     for (i, &x) in got.iter().enumerate() {

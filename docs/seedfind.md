@@ -747,8 +747,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 33.0 billion |
-| the same at 8819f808 (before gv1's queue of flagged words), in turn with the row above | 32.6 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 34.1 billion |
+| the same at 62c72432 (before the box's Xeon filtering seeds beside it), in turn with the row above | 33.1 billion |
+| the same at 8819f808 (before gv1's queue of flagged words), in turn with deaed005 at 33.0 | 32.6 billion |
 | the same at 30397a63 (before count01c's rows by halves), in turn with 795b6d4e at 32.7 | 31.7 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
 | `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 29.9 billion |
@@ -850,7 +851,13 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   factors are powers of 2): 2_01a 1.14 times as fast, the whole 1.03;
 - the octave tables' shuffles in shared memory (in local memory they waited on L2), three
   pipelines of batches of 2^32 seeds on their own streams, so one's seed filter (the ALU pipe)
-  runs beside another's scoring and sampling (the FMA pipe and shared memory).
+  runs beside another's scoring and sampling (the FMA pipe and shared memory);
+- the box's own Xeon filters seeds too: 17 of its 22 threads run the CPU's vector seed filter
+  (which needs AVX-512 but not VBMI, so Cooper Lake runs it) on blocks of the same range, about
+  19% of it, and a fourth pipeline takes their seeds from the filter on; the pipelines' threads
+  wait on the GPU blocked rather than spinning, leaving the cores to them, and B's tables are
+  built for every seed of a batch (indexed as A's), so the host no longer sorts and remaps the A
+  windows between the GPU's stages: 1.028 times as fast on the A100 box.
 Tried on the A100 and slower, each exact: the seed filter's rotations or 64-bit adds on the FMA
 pipe by wide multiplies (the compiler keeps them, but at half rate they cost more than the ALU
 time they free), its runs in `first_aligned`'s order with per-run constants (fewer ALU operations,
