@@ -747,11 +747,13 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below) | 31.6 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
 | `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 24.7 billion |
 | the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with the row above | 23.4 billion |
 | the same at ec5fc28b (sampling by columns), in turn with 7a2ecf87 at 23.6 | 21.0 billion |
 | the same at 483dd618, in turn with the two above | 19.3 billion |
+| `mushroom commission` at 668822ff on a search box's EPYC 9D64 (Zen 4, 174 threads, its host loaded), chunk 957 | 17.65 billion |
 | `mushroom commission` on a 176-thread EPYC 9D64 at 2.37 GHz, tuned for the CPU (df6c0084) | 13.3 billion |
 | its stages as the GPU runs them, 16 lanes for its threads (3c507837), 9D64 | 7.7 billion |
 | this scan (`mushroom world --base B --worlds N`), 9D64 | 250,000 |
@@ -798,7 +800,33 @@ The 9D25 box now passes the A100. The A100's lead over the 9D64 (1.5 times at df
 seed filter (43% of that CPU's time, 51% of the 9D25's: 58 vector instructions for 8 seeds, all
 of them 64-bit integer arithmetic); the window scoring and the sampling take 25% and 16% of the
 9D25's.
-The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found
+
+On the GPU (`mushroom commission --gpu`, crates/mushroom/src/gpu.rs driving gpu.cu through the
+CUDA driver API, both libraries opened with `dlopen` so the crate keeps nothing but std): every
+stage runs on the GPU as the CPU's runs it, its integer stages with the same integers and its
+float stages with the same IEEE operations in the same order (`__fmul_rn`, `__fmaf_rn`, nothing
+contracted), so it keeps exactly the CPU's seeds, windows and places. `mushroom gpu-check` shows
+all 14 stages' counts equal to the CPU search's over 2^32 seeds from 135,200,000,001, and chunk
+957 (2^40 seeds from 1052232627781632) finds the 9 places, and the 17 of the next chunk, that a
+Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.3. The kernels:
+- the seed filter in warps whose lanes queue the seeds past each term in shared memory, so the
+  second term and the score run on full warps of candidates (45.5 billion seeds a second with
+  each lane alone, 60 with the queues; it is the ALU pipe's: 83% busy);
+- the window scoring by the centre's four columns in 5 bits each (q = max(floor(2 c), -31), four
+  windows a word, in four copies shifted by a byte so every read is aligned; a window passing the
+  float centre test has a q sum of at least -28, the bound beside `quant`), each lane noting the
+  words that pass in a bit of a register and the floats read only for those: 287 windows a seed
+  of the 65,536;
+- `filter_2_01a` and `2_01b` by `simd::Cols`'s columns (the same operations, so the same bound),
+  its lane per sample column of a row and its own lattice column's P and Q read by the others by
+  shuffles, then the corners' lerps only for the windows the bound cannot reject;
+- the octave tables' shuffles in shared memory (in local memory they waited on L2), three
+  pipelines of batches of 2^32 seeds on their own streams, so one's seed filter (the ALU pipe)
+  runs beside another's scoring and sampling (the FMA pipe and shared memory).
+The A100 box's 22 Xeon threads (Cooper Lake, no VBMI: built with target-cpu=cooperlake) measure
+each chunk's places, several at once: 3.3 s for chunk 957's 9.
+
+COMMISSION's own 5 minutes on the A100 from seed 135,200,000,001 (6.1 trillion seeds) found
 2842694665392, 9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three
 more of 8m+ (6129147219025 at 8.73m, 4538187296552 at 8,314,032, 4228938736336 at 8,120,080).
 

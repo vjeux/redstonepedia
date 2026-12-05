@@ -4,9 +4,10 @@
 //! cells chunks x0 x1 z0 z1 lowest x z).
 //! `mushroom world --seed S1,S2,...`: single worlds, one per thread. `mushroom island --seed S --x X --z Z`: the
 //! exact island holding a block. `mushroom commission --base B --worlds N`:
-//! COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`), with --out F a resumable
-//! run that switches to a new build appearing at --swap; `mushroom deploy`: a new build onto the
-//! search boxes; `mushroom filter-seeds`:
+//! COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`; with --gpu on an NVIDIA
+//! GPU, `mushroom::gpu`), with --out F a resumable run that switches to a new build appearing at
+//! --swap; `mushroom gpu-check`: the GPU's search against the CPU's; `mushroom deploy`: a new
+//! build onto the search boxes; `mushroom filter-seeds`:
 //! its seed filter's pass rates. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
@@ -764,19 +765,26 @@ fn main() {
             eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
         }
         Some("commission") => {
-            // commission --base B --worlds N [--threads T] [--size 8000000]: COMMISSION's GPU
-            // pipeline on CPU threads (`mushroom::commission`): its stage table, then each place
-            // that passed every stage with the exact island there and the world's largest (`scan`),
-            // marked * from --size. With --out F [--chunk 1099511627776] [--stop-at UNIX]
+            // commission --base B --worlds N [--threads T] [--size 8000000] [--gpu]: COMMISSION's
+            // GPU pipeline on CPU threads (`mushroom::commission`; with --gpu, on the machine's
+            // NVIDIA GPU, `mushroom::gpu`, the same counts and places): its stage table, then each
+            // place that passed every stage with the exact island there and the world's largest
+            // (`scan`), marked * from --size. With --out F [--chunk 1099511627776] [--stop-at UNIX]
             // [--swap PATH]: the same over the range in chunks, resumable (`commission_scan`)
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             let (base, n): (i64, u64) = (arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32));
             let out: String = arg(&args, "--out", String::new());
+            let gpu = args.iter().any(|a| a == "--gpu");
             if !out.is_empty() {
                 let (chunk, stop_at, swap) = (arg(&args, "--chunk", 1u64 << 40), arg(&args, "--stop-at", u64::MAX), arg(&args, "--swap", String::new()));
-                commission_scan(&o, &CommissionRun { base, n, threads, out, chunk, stop_at, swap });
+                commission_scan(&o, &CommissionRun { base, n, threads, out, chunk, stop_at, swap, gpu });
             } else {
-                let r = commission::search(base, n, threads);
+                let r = if gpu {
+                    let g = mushroom::gpu::Gpu::new().unwrap_or_else(|e| panic!("--gpu: {e}"));
+                    mushroom::gpu::search(&g, base, n, threads).unwrap_or_else(|e| panic!("--gpu: {e}"))
+                } else {
+                    commission::search(base, n, threads)
+                };
                 print!("{}", r.table());
                 let size: u64 = arg(&args, "--size", 8_000_000);
                 let mut sc = Scratch::default();
@@ -787,6 +795,19 @@ fn main() {
                     scan(seed, &o, &mut sc);
                     let (best, at) = sc.islands.first().map_or((0, [0, 0]), |i| (i.area(), i.at));
                     println!("{seed}\t{x}\t{z}\there {here}\tlargest {best} at {} {}{}", at[0], at[1], if here.max(best) >= size { "\t*" } else { "" });
+                }
+            }
+        }
+        Some("gpu-check") => {
+            // gpu-check --base B --worlds N: `commission --gpu`'s search against the CPU's on every
+            // thread over the same seeds: both stage tables, and whether every stage's counts and
+            // the places match (exit 1 if not; `gpu::check_search`)
+            let g = mushroom::gpu::Gpu::new().unwrap_or_else(|e| panic!("gpu-check: {e}"));
+            match mushroom::gpu::check_search(&g, arg(&args, "--base", 135_200_000_001i64), arg(&args, "--worlds", 1u64 << 32)) {
+                Ok(s) => println!("{s}"),
+                Err(s) => {
+                    println!("{s}");
+                    std::process::exit(1);
                 }
             }
         }
@@ -842,20 +863,21 @@ fn main() {
                 }
             }
         }
-        _ => eprintln!("usage: mushroom scan|world|island|lcurve|commission|filter-seeds (see the source's header)"),
+        _ => eprintln!("usage: mushroom scan|world|island|lcurve|commission|gpu-check|filter-seeds (see the source's header)"),
     }
 }
 
 /// `mushroom commission --out F`: seeds base..base + n in chunks of `chunk`, skipping those
-/// F.progress lists ("r LO HI", HI exclusive). A chunk's places are measured on a thread of
-/// their own while the next chunk runs (`commission_islands`), their islands appended to F as
-/// scan-file lines, then the chunk's line to F.progress: a chunk is done only once its islands
-/// are written. Stops before a chunk once the clock is past `stop_at` (unix seconds). When a file
-/// appears at `swap` (a new build, `mushroom deploy`), it is renamed to `swap`-UNIX and, once
-/// every measured chunk is written, run in this process's place with the same arguments: it
-/// resumes where this one stopped.
+/// F.progress lists ("r LO HI", HI exclusive). A chunk's places are measured on threads of their
+/// own while the next chunk runs (`measure_places`, on as many threads as places, up to the
+/// run's), their islands appended to F as scan-file lines in the places' order, then the chunk's
+/// line to F.progress: a chunk is done only once its islands are written. Stops before a chunk
+/// once the clock is past `stop_at` (unix seconds). When a file appears at `swap` (a new build,
+/// `mushroom deploy`), it is renamed to `swap`-UNIX and, once every measured chunk is written, run
+/// in this process's place with the same arguments: it resumes where this one stopped. With
+/// `gpu`, the chunks run on the GPU (`gpu::search`).
 fn commission_scan(o: &Opts, run: &CommissionRun) {
-    let &CommissionRun { base, n, threads, ref out, chunk, stop_at, ref swap } = run;
+    let &CommissionRun { base, n, threads, ref out, chunk, stop_at, ref swap, gpu } = run;
     let prog = format!("{out}.progress");
     // a run stopped mid-write can leave a partial last line: cut it (its chunk has no progress
     // line yet, so the chunk runs again)
@@ -880,10 +902,9 @@ fn commission_scan(o: &Opts, run: &CommissionRun) {
     let measurer = std::thread::spawn(move || {
         let open = |p: &str| std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap_or_else(|e| panic!("{p}: {e}"));
         let (mut f, mut pf) = (open(&out2), open(&format!("{out2}.progress")));
-        let mut sc = Scratch::default();
         for (lo, hi, found) in rx {
-            for (seed, x, z) in found {
-                let isl = commission_islands(&o2, seed, x, z, &mut sc);
+            let t = Instant::now();
+            for ((seed, x, z), isl) in found.iter().copied().zip(measure_places(&o2, &found, threads)) {
                 let best = isl.first().map_or(0, |i| i.area());
                 println!("found {seed} at {x} {z}: {}", isl.iter().map(|i| format!("{:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1])).collect::<Vec<_>>().join(", "));
                 for i in &isl {
@@ -894,8 +915,12 @@ fn commission_scan(o: &Opts, run: &CommissionRun) {
                 }
             }
             writeln!(pf, "r {lo} {hi}").expect("write --out progress");
+            if !found.is_empty() {
+                println!("measured chunk {lo}..{hi}'s {} places in {:.1} s", found.len(), t.elapsed().as_secs_f64());
+            }
         }
     });
+    let g = gpu.then(|| mushroom::gpu::Gpu::new().unwrap_or_else(|e| panic!("--gpu: {e}")));
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut total = commission::Report { stats: [[0; 3]; 14], found: Vec::new(), seeds: 0, threads, secs: 0.0 };
     let t0 = Instant::now();
@@ -912,7 +937,10 @@ fn commission_scan(o: &Opts, run: &CommissionRun) {
             swapped = Some(to);
             break;
         }
-        let r = commission::search(lo, len, threads);
+        let r = match &g {
+            Some(g) => mushroom::gpu::search(g, lo, len, threads).unwrap_or_else(|e| panic!("--gpu: {e}")),
+            None => commission::search(lo, len, threads),
+        };
         for (a, b) in total.stats.iter_mut().zip(r.stats) {
             for (x, y) in a.iter_mut().zip(b) {
                 *x += y;
@@ -959,6 +987,33 @@ struct CommissionRun {
     stop_at: u64,
     /// where a new build to switch to appears ("" = never)
     swap: String,
+    /// the chunks on the GPU (`gpu::search`) rather than the CPU (`commission::search`)
+    gpu: bool,
+}
+
+/// `commission_islands` of each place, on up to `threads` threads at once: the places' islands
+/// in the places' order.
+fn measure_places(o: &Opts, found: &[(i64, i32, i32)], threads: usize) -> Vec<Vec<Island>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, Vec<Island>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads.min(found.len()).max(1))
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let (mut sc, mut v) = (Scratch::default(), Vec::new());
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(seed, x, z)) = found.get(i) else { break };
+                        v.push((i, commission_islands(o, seed, x, z, &mut sc)));
+                    }
+                    v
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    out.sort_by_key(|&(i, _)| i);
+    out.into_iter().map(|(_, isl)| isl).collect()
 }
 
 /// `mushroom deploy`: builds the finder in `workspace` once per target CPU the fleet file names
@@ -1403,7 +1458,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("c.tsv");
         let out = out.to_str().unwrap();
-        let run = CommissionRun { base: 2842694665390, n: 5, threads: 4, out: out.to_string(), chunk: 2, stop_at: u64::MAX, swap: String::new() };
+        let run = CommissionRun { base: 2842694665390, n: 5, threads: 4, out: out.to_string(), chunk: 2, stop_at: u64::MAX, swap: String::new(), gpu: false };
         commission_scan(&Opts::default(), &run);
         let text = std::fs::read_to_string(out).unwrap();
         assert!(text.starts_with("2842694665392\t9370288\t"), "{text}");
@@ -1416,6 +1471,37 @@ mod tests {
         std::fs::write(out, format!("{text}2842694665392\t93")).unwrap();
         commission_scan(&Opts::default(), &run);
         assert_eq!(std::fs::read_to_string(out).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Places measured on several threads come back as one thread measures them, in order.
+    #[test]
+    fn measure_places_keeps_the_places_and_their_order() {
+        let o = Opts::default();
+        let found = [(2842694665392, 23990252, -18251016), (2842694665392, 23990300, -18251100), (2842694665391, 0, 0), (2842694665392, 23990252, -18251016)];
+        let key = |v: &[Island]| v.iter().map(|i| (i.area(), i.at)).collect::<Vec<_>>();
+        let mut sc = Scratch::default();
+        let one: Vec<_> = found.iter().map(|&(s, x, z)| key(&commission_islands(&o, s, x, z, &mut sc))).collect();
+        let many: Vec<_> = measure_places(&o, &found, 3).iter().map(|v| key(v)).collect();
+        assert_eq!(many, one);
+        assert_eq!(one[0].first().map(|i| i.0), Some(9_370_288));
+    }
+
+    /// Without --gpu the run is the CPU's: `commission::search`'s places, each measured as before
+    /// (`commission_islands`, in order), its islands' lines exactly.
+    #[test]
+    fn commission_scan_without_gpu_is_the_cpu_search() {
+        let dir = std::env::temp_dir().join(format!("mushroom-commission-cpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("c.tsv");
+        let out = out.to_str().unwrap();
+        let (base, n) = (2842694665390, 5);
+        let run = CommissionRun { base, n, threads: 4, out: out.to_string(), chunk: 5, stop_at: u64::MAX, swap: String::new(), gpu: false };
+        commission_scan(&Opts::default(), &run);
+        let mut sc = Scratch::default();
+        let want: String = commission::search(base, n, 4).found.iter().flat_map(|&(s, x, z)| commission_islands(&Opts::default(), s, x, z, &mut sc).iter().map(|i| line(s, i)).collect::<Vec<_>>()).collect();
+        assert!(!want.is_empty());
+        assert_eq!(std::fs::read_to_string(out).unwrap(), want);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

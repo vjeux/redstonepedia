@@ -134,6 +134,17 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The constants `gpu`'s kernels take: the continentalness name hash, the first three
+    /// octaves' stepped hashes, `span`.
+    pub(crate) fn keys(&self) -> ((u64, u64), [(u64, u64); 3], u64) {
+        (self.cont, self.yo, self.span)
+    }
+
+    /// The octaves' name hashes (`gpu`'s table kernels take them).
+    pub(crate) fn oct(&self) -> [(u64, u64); 9] {
+        self.oct
+    }
+
     /// The world's continentalness random (`XrsrRandom_seed_fork`, `from`), before its forks.
     #[inline(always)]
     fn noise(&self, seed: i64) -> Rng {
@@ -198,14 +209,25 @@ impl Default for Tab {
 impl Tab {
     /// `init_noise(noise, fork.from(name))`.
     pub fn new(fork: (u64, u64), name: (u64, u64)) -> Tab {
-        let mut r = Rng((fork.0 ^ name.0, fork.1 ^ name.1));
-        let o = [r.float() * 256.0, r.float() * 256.0, r.float() * 256.0];
-        let mut p: [u8; 256] = std::array::from_fn(|i| i as u8);
+        Tab::many(fork, [name])[0]
+    }
+
+    /// `new` for several names of one fork, their randoms' chains interleaved (each draw waits on
+    /// the one before it: alone, the shuffle is latency-bound).
+    pub fn many<const N: usize>(fork: (u64, u64), names: [(u64, u64); N]) -> [Tab; N] {
+        let mut r = names.map(|name| Rng((fork.0 ^ name.0, fork.1 ^ name.1)));
+        let o: [[f32; 3]; N] = std::array::from_fn(|k| {
+            let r = &mut r[k];
+            [r.float() * 256.0, r.float() * 256.0, r.float() * 256.0]
+        });
+        let mut p: [[u8; 256]; N] = [std::array::from_fn(|i| i as u8); N];
         for i in 0..256 {
-            let j = r.int(256 - i as u32) as usize;
-            p.swap(i, i + j);
+            for (r, p) in r.iter_mut().zip(p.iter_mut()) {
+                let j = r.int(256 - i as u32) as usize;
+                p.swap(i, i + j);
+            }
         }
-        Tab { p, o }
+        std::array::from_fn(|k| Tab { p: p[k], o: o[k] })
     }
 
     #[inline(always)]
@@ -277,7 +299,7 @@ impl Conv {
     fn set(&mut self, t: &Tab, k: &Kernel) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
         simd::conv(&mut self.0, &mut self.1, &mut self.2, t, k);
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
         self.set_scalar(t, k);
     }
 
@@ -334,8 +356,59 @@ fn lattice(t: &Tab) -> (i32, i32, [[usize; 262]; 2]) {
 fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
     simd::gradvecs1(t, cv, out);
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
     gradvecs1_scalar(t, cv, out);
+}
+
+/// The seed's `filter_gradvecs_1` windows, from its fork A to the windows (what `gpu` checks its
+/// kernels against).
+pub(crate) fn seed_gradvecs1(c: &Config, seed: i64, cv: &mut Conv, out: &mut Vec<(i32, i32)>) {
+    let t = Tab::new(c.forks(seed)[0], c.oct[0]);
+    cv.set(&t, &kernels::A);
+    gradvecs1(&t, cv, out);
+}
+
+/// Octave -9 A's table of a seed (`gpu`'s check of its `tabs` kernel).
+pub(crate) fn seed_tab(c: &Config, seed: i64) -> Tab {
+    Tab::new(c.forks(seed)[0], c.oct[0])
+}
+
+/// The seed's `filter_2_01a` survivors among its `filter_gradvecs_1` windows `a` (`gpu`'s check).
+pub(crate) fn seed_01a(c: &Config, seed: i64, a: &mut Vec<(i32, i32)>) {
+    let [t0, t1] = Tab::many(c.forks(seed)[0], [c.oct[0], c.oct[1]]);
+    a.retain(|&(x, z)| filter_01(&t0, &t1, [c.f[0][0], c.f[0][2]], [c.f[1][0], c.f[1][2]], x, z, 27));
+}
+
+/// `Worker::stages` after `filter_2_01b` for one seed (`gpu`'s search runs the stages before it
+/// on the GPU): `b` its windows past 2_01b; the stages' counts into `st` (`STAGES`' order) and
+/// what passes every stage into `found`, as `stages` counts and finds them.
+pub(crate) fn tail(c: &Config, seed: i64, b: &mut Vec<(i32, i32)>, st: &mut [[u64; 3]; 14], found: &mut Vec<(i64, i32, i32)>) {
+    let f = c.forks(seed);
+    let mut tabs: [Tab; 18] = std::array::from_fn(|_| Tab::default());
+    [tabs[0], tabs[2]] = Tab::many(f[0], [c.oct[0], c.oct[1]]);
+    [tabs[1], tabs[3]] = Tab::many(f[1], [c.oct[0], c.oct[1]]);
+    for (g, (grid, (lo, hi))) in GRIDS.iter().zip([(2, 6), (6, 7), (7, 8), (8, 9)]).enumerate() {
+        if b.is_empty() {
+            return;
+        }
+        for i in lo..hi {
+            tabs[2 * i] = Tab::new(f[0], c.oct[i]);
+            tabs[2 * i + 1] = Tab::new(f[1], c.oct[i]);
+        }
+        st[6 + 2 * g][0] += 1;
+        st[6 + 2 * g][1] += 1;
+        let n = b.len();
+        b.retain_mut(|p| match filter_2(&tabs, &c.f, grid, p.0, p.1) {
+            Some(q) => {
+                *p = q;
+                true
+            }
+            None => false,
+        });
+        st[7 + 2 * g][0] += n as u64;
+        st[7 + 2 * g][1] += b.len() as u64;
+    }
+    found.extend(b.iter().map(|&(x, z)| (seed, x * 4, z * 4)));
 }
 
 /// `gradvecs1` one window at a time (the reference the AVX-512 one is tested against).
@@ -404,7 +477,7 @@ fn gradvecs2_scalar(t: &Tab, cv: &Conv, ifb: f32, x: i32, z: i32, out: &mut Vec<
 fn filter_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min: u32) -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
     return simd::passes_01(t0, t1, f0, f1, x, z, min);
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
     return count_01(t0, t1, f0, f1, x, z) >= min;
 }
 
@@ -611,8 +684,8 @@ mod simd {
         const M1: u64 = 0xBF58_476D_1CE4_E5B9;
         let s = s as u64;
         let kk = (s ^ super::SILVER) >> 30;
-        let c = super::SILVER ^ kk;
-        let t0 = (s ^ c) & !255;
+        let cx = super::SILVER ^ kk;
+        let t0 = (s ^ cx) & !255;
         // seed ^ SILVER + GOLDEN over the 256: from z0 (those of seed ^ SILVER are t ^ K)
         let z0 = ((t0 ^ kk) & !255).wrapping_add(super::GOLDEN);
         if z0 >> 30 != z0.wrapping_add(255) >> 30 {
@@ -634,7 +707,7 @@ mod simd {
                 y = _mm512_add_epi64(y, v(M1.wrapping_mul(8)));
             }
         }
-        Some((nc, c))
+        Some((nc, cx))
     }
 
     /// `filter_seeds_scalar` 8 seeds at a time: the first terms (`first_aligned` for 256 seeds
@@ -802,10 +875,12 @@ mod simd {
     /// groups where any passes listed without a branch; there the whole window's bytes
     /// (`KEEP_ALL`); then floats one window at a time where both pass, in its order.
     pub fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
+        use std::mem::MaybeUninit;
         let (xc, zc, cxy) = lattice(t);
         let (c, q, q6) = (&*cv.0, &*cv.1, &*cv.2);
         let qp = [q[0][0].as_ptr(), q[0][1].as_ptr(), q[1][0].as_ptr(), q[1][1].as_ptr()];
-        let (mut at, mut masks, mut n) = ([0u16; 1024], [0u64; 1024], 0);
+        // the listed groups, written before read (not zeroed: 10 KB a seed)
+        let (mut at, mut masks, mut n) = ([MaybeUninit::<u16>::uninit(); 1024], [MaybeUninit::<u64>::uninit(); 1024], 0);
         for nx in 0..256 {
             // the centre's four columns' offsets (below 256: each run of 256 z ends within its 512)
             let off = [cxy[0][nx + 2], cxy[0][nx + 3], cxy[1][nx + 2], cxy[1][nx + 3]];
@@ -815,11 +890,14 @@ mod simd {
                     let s = _mm512_adds_epi8(_mm512_adds_epi8(_mm512_adds_epi8(ld(0), ld(1)), ld(2)), ld(3));
                     _mm512_cmpgt_epi8_mask(s, _mm512_set1_epi8(KEEP1 - 1))
                 };
-                (at[n], masks[n]) = ((4 * nx + g) as u16, m);
+                at[n].write((4 * nx + g) as u16);
+                masks[n].write(m);
                 n += (m != 0) as usize;
             }
         }
-        for (&a, &m) in at[..n].iter().zip(&masks[..n]) {
+        for (a, m) in at[..n].iter().zip(&masks[..n]) {
+            // SAFETY: entries below n were written above
+            let (a, m) = unsafe { (a.assume_init(), m.assume_init()) };
             let (nx, z0) = (a as usize / 4 % 256, a as usize % 4 * 64);
             // the saturating sum of non-positive bytes is max(sum, -128) in any order: a tree
             let mut m = m & unsafe {
@@ -986,8 +1064,8 @@ mod simd {
         lo: __m512i,
         hi: __m512i,
         pt: [__m512i; 4],
-        /// p[p[X] + iy] and p[p[X] + iy + 1] of the columns X = ix0 + l (bytes)
-        pre: [__m128i; 2],
+        /// p[p[X] + iy] and p[p[X] + iy + 1] of the columns X = ix0 + l (bytes 0-15 and 16-31)
+        pre: __m512i,
         sy: __m512,
         g: [__m512; 3],
         /// GRAD's y components times ry and times ry - 1 (exact: they are 0 or +-1)
@@ -1021,7 +1099,7 @@ mod simd {
                 let gx = _mm512_sub_ps(fx, _mm512_set1_ps(1.0));
                 let cols = _mm_add_epi8(_mm_set1_epi8(ix0 as i8), _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
                 let px = Oct::look(&pt, cols);
-                let pre = [Oct::look(&pt, _mm_add_epi8(px, _mm_set1_epi8(iy as i8))), Oct::look(&pt, _mm_add_epi8(px, _mm_set1_epi8((iy + 1) as i8)))];
+                let pre = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(Oct::look(&pt, _mm_add_epi8(px, _mm_set1_epi8(iy as i8)))), Oct::look(&pt, _mm_add_epi8(px, _mm_set1_epi8((iy + 1) as i8))));
                 let g = G.map(|k| _mm512_loadu_ps(k.as_ptr()));
                 let gyr = [_mm512_mul_ps(g[1], _mm512_set1_ps(ry)), _mm512_mul_ps(g[1], _mm512_set1_ps(ry - 1.0))];
                 Some(Cols { fx, gx, sx, lo, hi, pt, pre, sy: _mm512_set1_ps(smooth(ry)), g, gyr, iz: i32::MIN, at: [[_mm512_setzero_ps(); 3]; 2] })
@@ -1033,8 +1111,9 @@ mod simd {
         #[inline(always)]
         fn level(&self, z: i32) -> [__m512; 3] {
             unsafe {
-                let h = |p: __m128i| _mm512_cvtepu8_epi32(Oct::look(&self.pt, _mm_add_epi8(p, _mm_set1_epi8(z as i8))));
-                let (h0, h1) = (h(self.pre[0]), h(self.pre[1]));
+                // both y layers' hashes in one lookup: bytes 0-15 and 16-31
+                let hb = look64(&self.pt, _mm512_add_epi8(self.pre, _mm512_set1_epi8(z as i8)));
+                let (h0, h1) = (_mm512_cvtepu8_epi32(_mm512_castsi512_si128(hb)), _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(hb)));
                 let lerp = |a: __m512, b: __m512| _mm512_fmadd_ps(self.sy, _mm512_sub_ps(b, a), a);
                 let by = |t0: __m512, t1: __m512| lerp(_mm512_permutexvar_ps(h0, t0), _mm512_permutexvar_ps(h1, t1));
                 [by(self.g[0], self.g[0]), by(self.g[2], self.g[2]), by(self.gyr[0], self.gyr[1])]
@@ -1294,7 +1373,8 @@ impl Worker<'_> {
     fn stages(&mut self, seed: i64, a: &mut Vec<(i32, i32)>, b: &mut Vec<(i32, i32)>) {
         let c = self.c;
         let f = c.forks(seed);
-        self.tabs[0] = Tab::new(f[0], c.oct[0]);
+        // octave -8's table too: nearly every seed past the filter has windows to sample
+        [self.tabs[0], self.tabs[2]] = Tab::many(f[0], [c.oct[0], c.oct[1]]);
         self.count(1, 1, 1);
         self.lap(1);
         self.conv.set(&self.tabs[0], &kernels::A);
@@ -1305,8 +1385,6 @@ impl Worker<'_> {
         if a.is_empty() {
             return;
         }
-        self.tabs[2] = Tab::new(f[0], c.oct[1]);
-        self.lap(1);
         let n = a.len();
         let (t0, t1) = (&self.tabs[0], &self.tabs[2]);
         a.retain(|&(x, z)| filter_01(t0, t1, [c.f[0][0], c.f[0][2]], [c.f[1][0], c.f[1][2]], x, z, 27));
@@ -1315,8 +1393,7 @@ impl Worker<'_> {
         if a.is_empty() {
             return;
         }
-        self.tabs[1] = Tab::new(f[1], c.oct[0]);
-        self.tabs[3] = Tab::new(f[1], c.oct[1]);
+        [self.tabs[1], self.tabs[3]] = Tab::many(f[1], [c.oct[0], c.oct[1]]);
         self.lap(1);
         self.conv.set(&self.tabs[1], &kernels::B);
         b.clear();
@@ -1378,7 +1455,7 @@ struct Part {
 }
 
 /// `filter_seeds` over seeds s..s + n (n at most 256), those that pass into `kept` in order.
-fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
+pub(crate) fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
     simd::filter_seeds(c, s, n, kept);
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
