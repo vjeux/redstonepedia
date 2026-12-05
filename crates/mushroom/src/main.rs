@@ -765,19 +765,26 @@ fn main() {
             // commission --base B --worlds N [--threads T] [--size 8000000]: COMMISSION's GPU
             // pipeline on CPU threads (`mushroom::commission`): its stage table, then each place
             // that passed every stage with the exact island there and the world's largest (`scan`),
-            // marked * from --size
+            // marked * from --size. With --out F [--chunk 1099511627776] [--stop-at UNIX]: the
+            // same over the range in chunks, resumable (`commission_scan`)
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
-            let r = commission::search(arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32), threads);
-            print!("{}", r.table());
-            let size: u64 = arg(&args, "--size", 8_000_000);
-            let mut sc = Scratch::default();
-            for &(seed, x, z) in &r.found {
-                let mut w = World::default();
-                w.seed(seed);
-                let here = island(&w, x, z, 64, u64::MAX, &mut Flood::default()).map_or(0, |i| i.area());
-                scan(seed, &o, &mut sc);
-                let (best, at) = sc.islands.first().map_or((0, [0, 0]), |i| (i.area(), i.at));
-                println!("{seed}\t{x}\t{z}\there {here}\tlargest {best} at {} {}{}", at[0], at[1], if here.max(best) >= size { "\t*" } else { "" });
+            let (base, n): (i64, u64) = (arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32));
+            let out: String = arg(&args, "--out", String::new());
+            if !out.is_empty() {
+                commission_scan(&o, base, n, threads, &out, arg(&args, "--chunk", 1u64 << 40), arg(&args, "--stop-at", u64::MAX));
+            } else {
+                let r = commission::search(base, n, threads);
+                print!("{}", r.table());
+                let size: u64 = arg(&args, "--size", 8_000_000);
+                let mut sc = Scratch::default();
+                for &(seed, x, z) in &r.found {
+                    let mut w = World::default();
+                    w.seed(seed);
+                    let here = island(&w, x, z, 64, u64::MAX, &mut Flood::default()).map_or(0, |i| i.area());
+                    scan(seed, &o, &mut sc);
+                    let (best, at) = sc.islands.first().map_or((0, [0, 0]), |i| (i.area(), i.at));
+                    println!("{seed}\t{x}\t{z}\there {here}\tlargest {best} at {} {}{}", at[0], at[1], if here.max(best) >= size { "\t*" } else { "" });
+                }
             }
         }
         Some("filter-seeds") => {
@@ -824,6 +831,112 @@ fn main() {
         }
         _ => eprintln!("usage: mushroom scan|world|island|lcurve|commission|filter-seeds (see the source's header)"),
     }
+}
+
+/// `mushroom commission --out F`: seeds base..base + n in chunks of `chunk`, skipping those
+/// F.progress lists ("r LO HI", HI exclusive). A chunk's places are measured on a thread of
+/// their own while the next chunk runs (`commission_islands`), their islands appended to F as
+/// scan-file lines, then the chunk's line to F.progress: a chunk is done only once its islands
+/// are written. Stops before a chunk once the clock is past `stop_at` (unix seconds).
+fn commission_scan(o: &Opts, base: i64, n: u64, threads: usize, out: &str, chunk: u64, stop_at: u64) {
+    let prog = format!("{out}.progress");
+    let done: std::collections::HashSet<(i64, i64)> = std::fs::read_to_string(&prog)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() == 3 && f[0] == "r" { Some((f[1].parse().ok()?, f[2].parse().ok()?)) } else { None }
+        })
+        .collect();
+    let chunks = n.div_ceil(chunk);
+    let todo: Vec<(i64, u64)> = (0..chunks)
+        .map(|i| (base + (i * chunk) as i64, chunk.min(n - i * chunk)))
+        .filter(|&(lo, len)| !done.contains(&(lo, lo + len as i64)))
+        .collect();
+    println!("{chunks} chunks of {chunk} seeds from {base}, {} done before; {threads} threads", chunks - todo.len() as u64);
+    let (tx, rx) = std::sync::mpsc::channel::<(i64, i64, Vec<(i64, i32, i32)>)>();
+    let (o2, out2) = (o.clone(), out.to_string());
+    let measurer = std::thread::spawn(move || {
+        let open = |p: &str| std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let (mut f, mut pf) = (open(&out2), open(&format!("{out2}.progress")));
+        let mut sc = Scratch::default();
+        for (lo, hi, found) in rx {
+            for (seed, x, z) in found {
+                let isl = commission_islands(&o2, seed, x, z, &mut sc);
+                let best = isl.first().map_or(0, |i| i.area());
+                println!("found {seed} at {x} {z}: {}", isl.iter().map(|i| format!("{:.3}m at {} {}", i.area() as f64 / 1e6, i.at[0], i.at[1])).collect::<Vec<_>>().join(", "));
+                for i in &isl {
+                    f.write_all(line(seed, i).as_bytes()).expect("write --out");
+                }
+                if best == 0 {
+                    println!("  (no island measured at {seed} {x} {z})");
+                }
+            }
+            writeln!(pf, "r {lo} {hi}").expect("write --out progress");
+        }
+    });
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut total = commission::Report { stats: [[0; 3]; 14], found: Vec::new(), seeds: 0, threads, secs: 0.0 };
+    let t0 = Instant::now();
+    for (k, &(lo, len)) in todo.iter().enumerate() {
+        if now() >= stop_at {
+            println!("stopping: past --stop-at {stop_at}");
+            break;
+        }
+        let r = commission::search(lo, len, threads);
+        for (a, b) in total.stats.iter_mut().zip(r.stats) {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        }
+        (total.seeds, total.secs) = (total.seeds + r.seeds, total.secs + r.secs);
+        total.found.extend(&r.found);
+        let wall = t0.elapsed().as_secs_f64();
+        println!(
+            "chunk {lo}..{}: {:.1} s, {:.2} G seeds/s, {} places; {} of {} chunks, {:.3e} seeds in {wall:.0} s ({:.2} G/s)",
+            lo + len as i64,
+            r.secs,
+            len as f64 / r.secs / 1e9,
+            r.found.len(),
+            k + 1,
+            todo.len(),
+            total.seeds as f64,
+            total.seeds as f64 / wall / 1e9
+        );
+        tx.send((lo, lo + len as i64, r.found)).expect("measurer gone");
+    }
+    drop(tx);
+    measurer.join().expect("measurer panicked");
+    if total.seeds > 0 {
+        total.secs = t0.elapsed().as_secs_f64();
+        print!("{}", total.table());
+    }
+}
+
+/// The islands of a place that passed COMMISSION's stages, largest first: every island holding a
+/// cell of a 128-block lattice within 4,096 blocks of it (the place is a mean of low samples and
+/// can sit beside its island), and the scan's islands of the world, each once.
+fn commission_islands(o: &Opts, seed: i64, x: i32, z: i32, sc: &mut Scratch) -> Vec<Island> {
+    let mut w = World::default();
+    w.seed(seed);
+    let mut f = Flood::default();
+    let mut v: Vec<Island> = Vec::new();
+    for dz in (-4096..=4096).step_by(128) {
+        for dx in (-4096..=4096).step_by(128) {
+            v.extend(island(&w, x + dx, z + dz, 0, u64::MAX, &mut f));
+        }
+    }
+    // the near islands of at least 1M blocks, and the largest
+    v.sort_by_key(|i| std::cmp::Reverse(i.cells));
+    let mut keep: Vec<Island> = v.iter().enumerate().filter(|(k, i)| *k == 0 || i.area() >= 1_000_000).map(|(_, i)| i.clone()).collect();
+    scan(seed, o, sc);
+    for i in &sc.islands {
+        if !keep.iter().any(|k| k.at == i.at) {
+            keep.push(i.clone());
+        }
+    }
+    keep.sort_by_key(|i| std::cmp::Reverse(i.cells));
+    keep
 }
 
 /// A permutation being built (`design`): its entries and the indices and values taken.
@@ -1110,5 +1223,35 @@ fn lcurve_report(rows: &[Row], areas: &[u32], levels: &[f32], min_island: u64, s
     for r in top.iter().take(show) {
         let phis: Vec<String> = areas.iter().enumerate().map(|(k, a)| format!("phi({a}) {:.3}", r.l1[k] + r.l2[k])).collect();
         println!("  {:.3}m seed {}: S1 {:?} S2 {:?} {}", r.best as f64 / 1e6, r.seed, r.s1, r.s2, phis.join(" "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// COMMISSION's place for seed 2842694665392 measures to its 9,370,288-block island, first.
+    #[test]
+    fn commission_islands_measure_the_9_37m_island() {
+        let isl = commission_islands(&Opts::default(), 2842694665392, 23990252, -18251016, &mut Scratch::default());
+        assert_eq!(isl.first().map(|i| (i.area(), i.at)), Some((9_370_288, [23987778, -18253178])));
+    }
+
+    /// The resumable run writes a chunk's islands, then its progress line, and skips done chunks.
+    #[test]
+    fn commission_scan_resumes() {
+        let dir = std::env::temp_dir().join(format!("mushroom-commission-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("c.tsv");
+        let out = out.to_str().unwrap();
+        commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
+        let text = std::fs::read_to_string(out).unwrap();
+        assert!(text.starts_with("2842694665392\t9370288\t"), "{text}");
+        let prog = std::fs::read_to_string(format!("{out}.progress")).unwrap();
+        assert_eq!(prog, "r 2842694665390 2842694665392\nr 2842694665392 2842694665394\nr 2842694665394 2842694665395\n");
+        // again: every chunk done, nothing written
+        commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
+        assert_eq!(std::fs::read_to_string(out).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
