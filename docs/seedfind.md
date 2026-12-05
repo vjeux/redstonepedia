@@ -747,8 +747,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 32.7 billion |
-| the same at 30397a63 (before count01c's rows by halves), in turn with the row above | 31.7 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 33.0 billion |
+| the same at 8819f808 (before gv1's queue of flagged words), in turn with the row above | 32.6 billion |
+| the same at 30397a63 (before count01c's rows by halves), in turn with 795b6d4e at 32.7 | 31.7 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
 | `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 28.4 billion |
 | the same at 795b6d4e (before the lattice offsets by `vpermi2b`), in turn with the row above | 28.0 billion |
@@ -826,12 +827,15 @@ all 14 stages' counts equal to the CPU search's over 2^32 seeds from 135,200,000
 Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.3. The kernels:
 - the seed filter in warps whose lanes queue the seeds past each term in shared memory, so the
   second term and the score run on full warps of candidates (45.5 billion seeds a second with
-  each lane alone, 60 with the queues; it is the ALU pipe's: 83% busy);
+  each lane alone, 60 with the queues; it is the ALU pipe's: 83% busy), each term tested on its
+  draw's output word as the CPU tests it ((h << 8) - L < S, no mask and absolute value);
 - the window scoring by the centre's four columns in 5 bits each (q = max(floor(2 c), -31), four
   windows a word, in four copies shifted by a byte so every read is aligned; a window passing the
   float centre test has a q sum of at least -28, the bound beside `quant`), each lane noting the
-  words that pass in a bit of a register and the floats read only for those: 287 windows a seed
-  of the 65,536;
+  words that pass in a bit of a register; the block's flagged words then go to a queue in shared
+  memory (each warp's places by its lanes' prefix sums, one atomic a warp) and their windows'
+  floats are checked a thread each, so that a lane with many no longer holds up its warp: 287
+  windows a seed of the 65,536;
 - `filter_2_01a` and `2_01b` by `simd::Cols`'s columns (the same operations, so the same bound),
   its lane per sample column of a row and its own lattice column's P and Q read by the others by
   shuffles, then the corners' lerps only for the windows the bound cannot reject; each half-warp
@@ -841,6 +845,11 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
 - the octave tables' shuffles in shared memory (in local memory they waited on L2), three
   pipelines of batches of 2^32 seeds on their own streams, so one's seed filter (the ALU pipe)
   runs beside another's scoring and sampling (the FMA pipe and shared memory).
+Tried on the A100 and slower, each exact: the seed filter's rotations or 64-bit adds on the FMA
+pipe by wide multiplies (the compiler keeps them, but at half rate they cost more than the ALU
+time they free), its runs in `first_aligned`'s order with per-run constants (fewer ALU operations,
+3% slower), smaller queues so other kernels fit beside it, the kernel table transposed for wide
+loads, a window's rows' z data shared through shared memory, two tables a thread.
 The A100 box's 22 Xeon threads (Cooper Lake, no VBMI: built with target-cpu=cooperlake) measure
 each chunk's places, several at once: 3.3 s for chunk 957's 9.
 

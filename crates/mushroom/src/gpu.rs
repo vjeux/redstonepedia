@@ -773,6 +773,9 @@ fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, next: &std::s
             tabs_into(l, &sb, ns, 0, oct[1], &ta[1].0, &ta[1].1)?;
             stats[1][0] += ns as u64;
             stats[1][1] += ns as u64;
+            // the tables' time as init_seeds (as the CPU counts it), not gv1's: one wait a batch
+            l.wait("tabs")?;
+            lap(&mut stats[1], &mut t);
             // filter_gradvecs_1
             l.zero(&count)?;
             let (mut pp, mut op, mut nn, mut kp, mut outp, mut cp, mut capv, mut st) = (ta[0].0.ptr, ta[0].1.ptr, ns, ka.ptr, wa.ptr, count.ptr, win_cap as u32, 0u64);

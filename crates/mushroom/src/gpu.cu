@@ -59,6 +59,21 @@ __device__ __forceinline__ bool near(const Keys& k, u32 f) {
     return (u32)(d < 0 ? -d : d) < k.span;
 }
 
+// `near` of a draw's 24 bits from its output's high word h (the bits are its low 24, as `field`
+// takes them): f within span of 2^23 is f - l < s for l = 2^23 - span + 1, s = 2 span - 1; h << 8
+// is f 256 exactly (the 8 bits above shifted out), so with L and S those times 256 the test is
+// (h << 8) - L < S, the CPU's own (`simd::Keys::term_passes`).
+__device__ __forceinline__ bool near_hi(const Keys& k, u64 out) {
+    u32 L = ((1u << 23) - k.span + 1) << 8, S = (2 * k.span - 1) << 8;
+    return ((u32)(out >> 32) << 8) - L < S;
+}
+
+// a stepped fork's octave i draw's output (`field` takes its 24 bits)
+__device__ __forceinline__ u64 fieldo(const Keys& k, S f, int i) {
+    S s = {f.a ^ k.yo[2 * i], f.b ^ k.yo[2 * i + 1]};
+    return outp(s);
+}
+
 // `filter_seeds`: the seeds of base..base + n whose score is below 0.038 into out (count), by
 // the first term alone, then the second alone, then the whole score (`Config::score`'s order)
 extern "C" __global__ void seeds(Keys k, i64 base, u64 n, i64* out, u32* count, u32 cap) {
@@ -137,8 +152,9 @@ __device__ __forceinline__ void pass2(const Keys& k, Q1& q1, Q2& q2, int n1, int
     }
     S s2 = stepp(s1);
     S fb = stepp(S{outp(s2), outp(stepp(s2))});
-    u32 b0 = field(k, fb, 0);
-    bool p = live && near(k, b0);
+    u64 ob = fieldo(k, fb, 0);
+    bool p = live && near_hi(k, ob);
+    u32 b0 = (u32)(ob >> 32) & 0xFFFFFFu;
     u32 m = __ballot_sync(FULL, p);
     __syncwarp();
     if (p) {
@@ -180,7 +196,7 @@ extern "C" __global__ void __launch_bounds__(QWARPS * 32) seeds_q(Keys k, i64 ba
             S nn = noise(k, seed);
             S s1 = stepp(nn);
             S fa = stepp(S{outp(nn), outp(s1)});
-            bool p = valid && near(k, field(k, fa, 0));
+            bool p = valid && near_hi(k, fieldo(k, fa, 0));
             u32 m = __ballot_sync(FULL, p);
             if (p) {
                 int at = n1 + __popc(m & below(lane));
@@ -314,9 +330,13 @@ __device__ __forceinline__ bool window(const float (*c)[6][256], const unsigned 
 // corners p[w..w + 6], `Conv::set_scalar`'s order); the centre's four columns quantized four
 // windows to a word (`quant`), in four copies shifted by 0..3 bytes so every word read is
 // aligned; each word's four windows by the quantized cut, each lane noting the words it keeps
-// (a bit each, no branch), then those words' windows checked as the CPU does (`window`), the
-// windows kept into out as (seed index, x, z).
+// (a bit each, no branch), then those words into a queue for the block and their windows checked
+// as the CPU does (`window`) a thread each, the windows kept into out as (seed index, x, z).
 #define GWARPS 8
+// the block's queue of flagged words (`gv1`): past it, each lane checks its own
+#ifndef GQ1
+#define GQ1 1024
+#endif
 extern "C" __global__ void __launch_bounds__(GWARPS * 32) gv1(const unsigned char* p_all, const float* o_all, u32 n, const float* kern, int* out, u32* count, u32 cap, u32* stats) {
     __shared__ float c[2][6][256];
     __shared__ float kk[2 * 6 * 6 * 16];
@@ -326,11 +346,15 @@ extern "C" __global__ void __launch_bounds__(GWARPS * 32) gv1(const unsigned cha
     __shared__ unsigned short cxy[2][264];
     // per nx, the centre columns' word offsets into qb (copy off & 3, word off >> 2), 4 x 16 bits
     __shared__ uint2 wo[256];
+    // the flagged words (nx | word << 8) and their count
+    __shared__ unsigned short gq[GQ1];
+    __shared__ u32 gn;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     for (int j = tid; j < 2 * 6 * 6 * 16; j += GWARPS * 32) kk[j] = kern[j];
     for (u32 s = blockIdx.x; s < n; s += gridDim.x) {
         __syncthreads();
         p[tid] = p_all[256 * (u64)s + tid];
+        if (tid == 0) gn = 0;
         float o0 = o_all[3 * s], o1 = o_all[3 * s + 1], o2 = o_all[3 * s + 2];
         __syncthreads();
         int ny = (int)o1;
@@ -398,7 +422,51 @@ extern "C" __global__ void __launch_bounds__(GWARPS * 32) gv1(const unsigned cha
         }
         if (stats) atomicAdd(&stats[0], (u32)__popcll(flags));
         int xc = (int)__fmul_rn(__fsub_rn(2.5f, o0), (float)CELL), zc = (int)__fmul_rn(__fsub_rn(2.5f, o2), (float)CELL);
-        // each of them again for its four windows' bits, those the cut keeps checked as the CPU
+        // the flagged words into the block's queue (a warp's offsets by its prefix sums, one
+        // atomic a warp), then checked a thread each: a lane with several no longer holds up its
+        // warp. Past GQ1 of them (about 1 seed in 800 at 512), each lane checks its own as below.
+        u32 nf = __popcll(flags), incl = nf;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            u32 t = __shfl_up_sync(FULL, incl, o);
+            if (lane >= o) incl += t;
+        }
+        u32 wb = 0;
+        if (lane == 31) wb = atomicAdd(&gn, incl);
+        wb = __shfl_sync(FULL, wb, 31);
+        u32 at = wb + incl - nf;
+        for (u64 f = flags; f; f &= f - 1, at++)
+            if (at < GQ1) {
+                int b = __ffsll(f) - 1;
+                gq[at] = (unsigned short)((warp + GWARPS * (b >> 1)) | ((lane + 32 * (b & 1)) << 8));
+            }
+        __syncthreads();
+        u32 total = gn;
+        if (total <= GQ1) {
+            for (u32 j = tid; j < total; j += GWARPS * 32) {
+                u32 e = gq[j];
+                int nx = e & 255, word = e >> 8;
+                uint2 v = wo[nx];
+                const u32* qf = &qb[0][0][0] + word;
+                u32 m = (QKEEP + qf[v.x & 0xffff] + qf[v.x >> 16] + qf[v.y & 0xffff] + qf[v.y >> 16]) & QTOP;
+                for (u32 bits = ((m >> 7) & 1) | ((m >> 14) & 2) | ((m >> 21) & 4) | ((m >> 28) & 8); bits; bits &= bits - 1) {
+                    int nz = 4 * word + __ffs(bits) - 1;
+                    if (stats) atomicAdd(&stats[1], 1u);
+                    if (window(c, cxy, nx, nz)) {
+                        u32 jo = atomicAdd(count, 1u);
+                        if (jo < cap) {
+                            out[3 * jo] = (int)s;
+                            out[3 * jo + 1] = xc + nx * CELL;
+                            out[3 * jo + 2] = zc + nz * CELL;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if (stats && tid == 0) atomicAdd(&stats[2], 1u);
+        // past the queue: each lane its own flagged words, again for their four windows' bits,
+        // those the cut keeps checked as the CPU
         while (flags) {
             int b = __ffsll(flags) - 1;
             flags &= flags - 1;
