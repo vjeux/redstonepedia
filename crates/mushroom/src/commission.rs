@@ -977,7 +977,7 @@ mod simd {
     /// where a row's P_X = sum over z, y of w_z w_y g_x and Q_X = sum of w_z w_y (g_y d_y + g_z d_z)
     /// over the column's four corners. Per row the 16 columns' P and Q cost 6 operations, then the
     /// 16 samples 4 lookups and 4 more, against 16 lookups and 28 for `Oct::row`. It rounds
-    /// otherwise than `interp`; `count_01_bounds` bounds the difference.
+    /// otherwise than `interp`; `count_01_most` bounds the difference.
     pub struct Cols {
         fx: __m512,
         gx: __m512,
@@ -1043,21 +1043,28 @@ mod simd {
 
         /// The noise at the row `zw` (rows in increasing z; the lattice coordinate fused as
         /// `filter_01`'s).
+        #[cfg(test)]
         #[inline(always)]
         pub fn row(&mut self, t: &Tab, f: [f32; 2], zw: f32) -> __m512 {
             let zc = zw.mul_add(f[0], t.o[2]);
             let iz = zc.floor() as i32;
             let rz = zc - iz as f32;
+            self.row_at(iz, rz, smooth(rz), rz - 1.0)
+        }
+
+        /// `row` from the row's lattice z, its fraction, smoothstep and fraction - 1.
+        #[inline(always)]
+        fn row_at(&mut self, iz: i32, rz: f32, sz: f32, gz: f32) -> __m512 {
             if iz != self.iz {
                 self.at = if iz == self.iz.wrapping_add(1) { [self.at[1], self.level(iz + 1)] } else { [self.level(iz), self.level(iz + 1)] };
                 self.iz = iz;
             }
             unsafe {
-                let sz = _mm512_set1_ps(smooth(rz));
+                let sz = _mm512_set1_ps(sz);
                 let [[x0, z0, y0], [x1, z1, y1]] = self.at;
                 let p = _mm512_fmadd_ps(sz, _mm512_sub_ps(x1, x0), x0);
                 let q0 = _mm512_fmadd_ps(z0, _mm512_set1_ps(rz), y0);
-                let q1 = _mm512_fmadd_ps(z1, _mm512_set1_ps(rz - 1.0), y1);
+                let q1 = _mm512_fmadd_ps(z1, _mm512_set1_ps(gz), y1);
                 let q = _mm512_fmadd_ps(sz, _mm512_sub_ps(q1, q0), q0);
                 let l0 = _mm512_fmadd_ps(self.fx, _mm512_permutexvar_ps(self.lo, p), _mm512_permutexvar_ps(self.lo, q));
                 let l1 = _mm512_fmadd_ps(self.gx, _mm512_permutexvar_ps(self.hi, p), _mm512_permutexvar_ps(self.hi, q));
@@ -1066,52 +1073,78 @@ mod simd {
         }
     }
 
-    /// Below `SURE`, a sample's `Cols` value says `count_01`'s is below -0.55; at or past `MAYBE`
-    /// that it is not: -0.55 -+ 2^-16 (256 units of 2^-24 from the float -0.55, exact).
-    const SURE: f32 = -0.55 - 1.0 / 65536.0;
+    /// The 16 rows' z data of one octave, as `Cols::row` computes it for one (the same floats),
+    /// 16 at a time: lattice z, fraction, smoothstep, fraction - 1.
+    pub struct Zs {
+        pub iz: [i32; 16],
+        pub rz: [f32; 16],
+        pub sz: [f32; 16],
+        pub gz: [f32; 16],
+    }
+
+    impl Zs {
+        #[inline(always)]
+        pub fn new(t: &Tab, f: [f32; 2], zw: __m512) -> Zs {
+            let mut z = Zs { iz: [0; 16], rz: [0.0; 16], sz: [0.0; 16], gz: [0.0; 16] };
+            unsafe {
+                let zc = _mm512_fmadd_ps(zw, _mm512_set1_ps(f[0]), _mm512_set1_ps(t.o[2]));
+                let zf = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(zc);
+                let rz = _mm512_sub_ps(zc, zf);
+                // `smooth`, unfused as there
+                let r3 = _mm512_mul_ps(_mm512_mul_ps(rz, rz), rz);
+                let sz = _mm512_mul_ps(r3, _mm512_add_ps(_mm512_mul_ps(rz, _mm512_sub_ps(_mm512_mul_ps(rz, _mm512_set1_ps(6.0)), _mm512_set1_ps(15.0))), _mm512_set1_ps(10.0)));
+                _mm512_storeu_si512(z.iz.as_mut_ptr() as *mut _, _mm512_cvttps_epi32(zf));
+                _mm512_storeu_ps(z.rz.as_mut_ptr(), rz);
+                _mm512_storeu_ps(z.sz.as_mut_ptr(), sz);
+                _mm512_storeu_ps(z.gz.as_mut_ptr(), _mm512_sub_ps(rz, _mm512_set1_ps(1.0)));
+            }
+            z
+        }
+    }
+
+    /// At or past `MAYBE` (-0.55 + 2^-16: 256 units of 2^-24 above the float -0.55, exact), a
+    /// sample's `Cols` value says `count_01`'s is not below -0.55.
     const MAYBE: f32 = -0.55 + 1.0 / 65536.0;
 
-    /// Bounds (lo, hi) on `count_01` from `Cols`: lo <= count_01 <= hi; (0, 256) if `Cols`
-    /// declines. Why: both evaluate one real number, the corners' weighted sum N* (its inputs,
-    /// the fractions, d - 1 and the smoothsteps, are the same floats in both), so they differ
-    /// only in rounding, u = 2^-24 a step. Every corner term is at most 2 (two unit components
-    /// of at most 1 each) and every weighted sum a convex combination, so values stay within 2.
-    /// `interp`: a gradient dot is 2 roundings, within 4u; each of its 3 lerp levels
+    /// An upper bound on `count_01` from `Cols`: its samples below `MAYBE`, stopping before the
+    /// last row when even 16 more would stay under `min` (then the count so far plus 16); 256 if
+    /// `Cols` declines. Why it bounds: both evaluate one real number, the corners' weighted sum N*
+    /// (its inputs, the fractions, d - 1 and the smoothsteps, are the same floats in both), so they
+    /// differ only in rounding, u = 2^-24 a step. Every corner term is at most 2 (two unit
+    /// components of at most 1 each) and every weighted sum a convex combination, so values stay
+    /// within 2. `interp`: a gradient dot is 2 roundings, within 4u; each of its 3 lerp levels
     /// fma(t, b - a, a) keeps the larger input error and adds at most 4u (b - a, at most 4) and
     /// 2u (its result): within 22u. `Cols`: a column's sums over y are within u (g_x, g_z) and 3u
     /// (g_y d_y); P within 6u, the two z ends of Q within 6u and Q within 12u; each side
     /// f_x P + Q within 6u + 12u + 2u, the lerp in x adds 6u: within 26u. So the octaves differ
     /// by at most 48u, and the weighted sum (factors 0.752 and 0.376, sums within 2.26) by at most
-    /// 1.128 (22u + 26u) + 2 (1.5u + 2.3u) < 62u, under the 256u to either cut.
-    pub fn count_01_bounds(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> (u32, u32) {
+    /// 1.128 (22u + 26u) + 2 (1.5u + 2.3u) < 62u, under the 256u to `MAYBE`.
+    pub fn count_01_most(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min: u32) -> u32 {
         let xw = xs(x);
         let (Some(mut a), Some(mut b)) = (Cols::new(t0, f0, xw), Cols::new(t1, f1, xw)) else {
-            return (0, 256);
+            return 256;
         };
-        let (mut lo, mut hi) = (0, 0);
+        // the rows' z (`count_01`'s z + 128 j - 960, as `xs` puts x)
+        let zw = xs(z);
+        let (za, zb) = (Zs::new(t0, f0, zw), Zs::new(t1, f1, zw));
+        let mut hi = 0;
         for j in 0..16 {
-            let zw = (z + j * 128 - 960) as f32;
-            let (u, v) = (a.row(t0, f0, zw), b.row(t1, f1, zw));
+            if j == 15 && hi + 16 < min {
+                return hi + 16;
+            }
+            let (u, v) = (a.row_at(za.iz[j], za.rz[j], za.sz[j], za.gz[j]), b.row_at(zb.iz[j], zb.rz[j], zb.sz[j], zb.gz[j]));
             unsafe {
                 let v = _mm512_fmadd_ps(v, _mm512_set1_ps(f1[1]), _mm512_mul_ps(u, _mm512_set1_ps(f0[1])));
-                lo += _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(SURE)).count_ones();
                 hi += _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_set1_ps(MAYBE)).count_ones();
             }
         }
-        (lo, hi)
+        hi
     }
 
-    /// `count_01(..) >= min`: by `count_01_bounds`, and by `count_01` itself only where the
-    /// bounds straddle `min`.
+    /// `count_01(..) >= min`: false where `count_01_most` is under `min` (99.6% of
+    /// `filter_2_01a`'s windows), else as `count_01` says.
     pub fn passes_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32, min: u32) -> bool {
-        let (lo, hi) = count_01_bounds(t0, t1, f0, f1, x, z);
-        if lo >= min {
-            true
-        } else if hi < min {
-            false
-        } else {
-            count_01(t0, t1, f0, f1, x, z) >= min
-        }
+        count_01_most(t0, t1, f0, f1, x, z, min) >= min && count_01(t0, t1, f0, f1, x, z) >= min
     }
 
     /// `count_2_scalar` 16 samples (x) at a time: per layer an `Oct` along each 16, the layers
@@ -1537,9 +1570,9 @@ mod tests {
     }
 
     /// `simd::Cols` puts every sample of `count_01` within 48 units of 2^-24 of `interp` (the
-    /// bound `simd::count_01_bounds` proves), its bounds hold `count_01`, and `simd::passes_01`
-    /// decides as `count_01` does: both sums, at the first-sum windows of 60 seeds that pass the
-    /// seed filter and at places across the world.
+    /// bound `simd::count_01_most` proves), `count_01_most` is at least `count_01` for every
+    /// `min`, and `simd::passes_01` decides as `count_01` does: both sums, at the first-sum
+    /// windows of 60 seeds that pass the seed filter and at places across the world.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
     #[test]
     fn its_column_rows_are_its_rows_within_the_bound() {
@@ -1561,8 +1594,14 @@ mod tests {
                     for (t, fl) in [(t0, f0), (t1, f1)] {
                         let xw = simd::xs(x);
                         let (mut a, mut b) = (simd::Oct::new::<true>(t, fl, xw), simd::Cols::new(t, fl, xw).expect("16 samples span at most 9 columns"));
+                        let zs = simd::Zs::new(t, fl, simd::xs(z));
                         for j in 0..16 {
-                            let zw = (z + j * 128 - 960) as f32;
+                            let zw = (z + j as i32 * 128 - 960) as f32;
+                            // the rows' z data as the scalar code has it, bit for bit
+                            let zc = zw.mul_add(fl[0], t.o[2]);
+                            let iz = zc.floor() as i32;
+                            let rz = zc - iz as f32;
+                            assert_eq!((zs.iz[j], zs.rz[j].to_bits(), zs.sz[j].to_bits(), zs.gz[j].to_bits()), (iz, rz.to_bits(), smooth(rz).to_bits(), (rz - 1.0).to_bits()), "seed {seed} at {x} {z}, row {j}");
                             let (mut u, mut v) = ([0.0f32; 16], [0.0f32; 16]);
                             unsafe {
                                 _mm512_storeu_ps(u.as_mut_ptr(), a.row::<true>(t, fl, zw));
@@ -1574,12 +1613,12 @@ mod tests {
                         }
                     }
                     let k = count_01(t0, t1, f0, f1, x, z);
-                    let (lo, hi) = simd::count_01_bounds(t0, t1, f0, f1, x, z);
-                    assert!(lo <= k && k <= hi, "seed {seed} sum {s} at {x} {z}: {k} outside {lo}..={hi}");
-                    close += (hi - lo) as u64;
-                    for min in [1, 10, 20, 27, 40] {
+                    for min in [0, 1, 10, 20, 27, 40, 257] {
+                        let most = simd::count_01_most(t0, t1, f0, f1, x, z, min);
+                        assert!(k <= most, "seed {seed} sum {s} at {x} {z}, min {min}: {k} above {most}");
                         assert_eq!(simd::passes_01(t0, t1, f0, f1, x, z, min), k >= min, "seed {seed} sum {s} at {x} {z}, min {min}");
                     }
+                    close += (simd::count_01_most(t0, t1, f0, f1, x, z, 0) - k) as u64;
                     places += 1;
                 }
             }

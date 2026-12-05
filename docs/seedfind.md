@@ -748,15 +748,16 @@ island of 2842694665392 again. Speed on the same algorithm:
 | | seeds a second |
 |---|---|
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 23.6 billion |
-| the same at ec5fc28b (sampling by columns), same box, measured in turn with the rows around it | 21.0 billion |
-| the same at 483dd618, same box, in turn | 19.3 billion |
+| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 24.7 billion |
+| the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with the row above | 23.4 billion |
+| the same at ec5fc28b (sampling by columns), in turn with 7a2ecf87 at 23.6 | 21.0 billion |
+| the same at 483dd618, in turn with the two above | 19.3 billion |
 | `mushroom commission` on a 176-thread EPYC 9D64 at 2.37 GHz, tuned for the CPU (df6c0084) | 13.3 billion |
 | its stages as the GPU runs them, 16 lanes for its threads (3c507837), 9D64 | 7.7 billion |
 | this scan (`mushroom world --base B --worlds N`), 9D64 | 250,000 |
 
 The 9D25 is shared and its rates drift by up to 10% with the load of its other tenants, so its rows
-come from runs taken in turn (3 each); their ratios hold within 2%.
+come from runs taken in turn with their neighbours (3 to 5 each); their ratios hold within 3%.
 
 The CPU tuning keeps exactly the seeds and places the GPU's stages keep (each part tested against
 the scalar code, lane for lane, or bounded against it and decided by it where the bound is too
@@ -785,14 +786,17 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   sample's noise is (1 - s_x) (f_x P + Q) + s_x ((f_x - 1) P' + Q') from its cell's two columns,
   whose sums over their corners, P and Q, serve every sample of the row beside them: 4 lookups
   and 10 operations a row of 16 an octave, against 16 lookups and 28. It rounds otherwise than the
-  corners' lerps, within 62 units of 2^-24 of them (the proof is at `simd::count_01_bounds`; 4 at
-  most seen), so it counts the samples below -0.55 - 2^-16 and those below -0.55 + 2^-16, and
-  counts a window the old way only when those two straddle its cut: the same windows pass, 329
-  million places a second against 210 on the 9D25.
+  corners' lerps, within 62 units of 2^-24 of them (the proof is at `simd::count_01_most`; 4 at
+  most seen), so it counts the samples below -0.55 + 2^-16, an upper bound, and only a window
+  whose bound reaches its cut (0.4%) is counted the old way: the same windows pass, 329 million
+  places a second against 210 on the 9D25. The 16 rows' z data (lattice row, fraction,
+  smoothstep) then come from one pass of vectors (`simd::Zs`, bit for bit the scalar ones)
+  instead of scalar float code each row, as long as the row's vector arithmetic, and the last
+  row is skipped where even 16 more would not reach the cut: 453 million places a second.
 
 The 9D25 box now passes the A100. The A100's lead over the 9D64 (1.5 times at df6c0084) is in the
-seed filter (43% of that CPU's time, 48% of the 9D25's: 58 vector instructions for 8 seeds, all
-of them 64-bit integer arithmetic); the window scoring and the sampling take 23% and 22% of the
+seed filter (43% of that CPU's time, 51% of the 9D25's: 58 vector instructions for 8 seeds, all
+of them 64-bit integer arithmetic); the window scoring and the sampling take 25% and 16% of the
 9D25's.
 The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found
 2842694665392, 9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three
