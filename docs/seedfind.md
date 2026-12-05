@@ -747,7 +747,8 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below) | 31.6 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 32.7 billion |
+| the same at 30397a63 (before count01c's rows by halves), in turn with the row above | 31.7 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
 | `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 25.9 billion |
 | the same at 0cb559d5 (before the second term from the first's random), in turn with the row above | 23.5 billion |
@@ -827,7 +828,10 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   of the 65,536;
 - `filter_2_01a` and `2_01b` by `simd::Cols`'s columns (the same operations, so the same bound),
   its lane per sample column of a row and its own lattice column's P and Q read by the others by
-  shuffles, then the corners' lerps only for the windows the bound cannot reject;
+  shuffles, then the corners' lerps only for the windows the bound cannot reject; each half-warp
+  takes 8 consecutive rows (not every other row), so a lane's lattice row, and the column sums it
+  keeps from row to row, changes every 2 or 4 rows, on the same rows in both halves (A's input
+  factors are powers of 2): 2_01a 1.14 times as fast, the whole 1.03;
 - the octave tables' shuffles in shared memory (in local memory they waited on L2), three
   pipelines of batches of 2^32 seeds on their own streams, so one's seed filter (the ALU pipe)
   runs beside another's scoring and sampling (the FMA pipe and shared memory).

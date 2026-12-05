@@ -694,7 +694,7 @@ __device__ __forceinline__ float colrow(const float4* g, const ColLane& c, float
 
 // One warp per window (seed index, x, z) of `win`: an upper bound on `count_01` by `Cols`
 // (`count_01_most`), and for the windows it cannot reject the exact count (`count8`); those
-// with at least `min` into out. Lane (i, h): sample column i, rows h, h + 2, ..; its own lattice
+// with at least `min` into out. Lane (i, h): sample column i, rows 8 h .. 8 h + 7; its own lattice
 // column i's sums for its row, which the lanes of its half read by shuffles.
 #ifndef C2BLOCKS
 #define C2BLOCKS 4
@@ -724,7 +724,10 @@ extern "C" __global__ void __launch_bounds__(CWARPS * 32, C2BLOCKS) count01c(con
             int pza = 0, pzb = 0;
             u32 k = 0;
             for (int m = 0; m < 8; m++) {
-                float zw = (float)(z - 960 + 128 * (2 * m + h));
+                // half h: rows 8 h .. 8 h + 7, consecutive, so a lane's lattice row moves every
+                // few rows and both halves (2 or 4 lattice rows apart for A's factors 2^-9 and
+                // 2^-8) move on the same ones: the level updates are warp-uniform
+                float zw = (float)(z - 960 + 128 * (8 * h + m));
                 float va = colrow(g, ca, la, pza, m == 0, zw, half);
                 float vb = colrow(g, cb, lb, pzb, m == 0, zw, half);
                 k += __fmaf_rn(vb, fv1, __fmul_rn(va, fv0)) < MAYBE;
