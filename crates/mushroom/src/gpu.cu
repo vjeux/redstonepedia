@@ -286,7 +286,9 @@ extern "C" __global__ void __launch_bounds__(TABT) tabs(TabKeys k, const i64* se
 // real sum C of the four stored floats; the gate (((a + b) + d) + e) >= -12 rounds three times
 // at magnitudes below 16, within 3 2^-20 of C, so C >= -12 - 3 2^-20 and the q sum > -28.00001,
 // at least -28: the u sum is at least 96, and adding 32 sets the byte's top bit.
+#ifndef QKEEP
 #define QKEEP 0x20202020u
+#endif
 #define QTOP 0x80808080u
 
 __device__ __forceinline__ u32 quant(float c) {

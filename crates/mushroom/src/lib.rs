@@ -493,6 +493,8 @@ use core::arch::x86_64::*;
 /// the offsets to the corners fixed, a corner's weighted term is a 16-entry table read by the
 /// corner's gradient hash (one `vpermps` for 16 samples), and the hashes
 /// perm(perm(perm(cell + dx) + iy + dy) + iz + dz) of 64 cells take three `vpermi2b`s.
+// without VBMI the classes are prepared but the octaves go strip by strip (`torus`'s `fast`)
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(dead_code))]
 struct Cls {
     /// classes per axis (m); cells a period row reads (256, octave 3: 128); lattice units per
     /// grid step and the z offset (grid row z is in lattice row floor(z zm + zo))
@@ -1604,8 +1606,10 @@ pub struct Scratch {
     o1b: Vec<f32>,
     o1bw: Vec<i16>,
     /// The coarse two-torus test's field (`coarse_store`)
+    #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(dead_code))]
     cd: Vec<i16>,
     /// The pre-tests' labels' areas (`ccl_area_row`)
+    #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(dead_code))]
     parea: Vec<u32>,
     /// The second basins' places by axis (`realize8`)
     bvx: Vec<f64>,
@@ -1735,6 +1739,7 @@ fn ccl_row<const MIN: bool>(row: &[f32], bits: &[u64], z: usize, first_row: bool
 /// `ccl_row` for the areas alone (`pretest`): each label's area in `area` (a root holds its
 /// component's, `union_area`), no row values or minima read. Returns the largest area so far of
 /// the components the row's runs joined, as `ccl_row`.
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(dead_code))]
 fn ccl_area_row(bits: &[u64], n: usize, first_row: bool, runs: &mut [Vec<Run>; 3], parent: &mut Vec<u32>, area: &mut Vec<u32>) -> u32 {
     let [prev, cur, first] = runs;
     let words = n / 64;
@@ -1843,6 +1848,8 @@ fn union_merge(parent: &mut [u32], lmin: &mut [(f32, u32, u32)], a: u32, b: u32)
 /// octaves come by lattice-cell classes (`Cls`, AVX-512 VBMI), otherwise strip by strip (which
 /// always stores and labels, with minima). A pass for the areas alone (no store, no minima)
 /// stops once a component has `stop` cells, returning u32::MAX (its basins are then unfinished).
+// without VBMI the class path (and what only it reads) is compiled out
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(unused_variables))]
 fn torus<const LS: u32>(sc: &mut Scratch, second: bool, below: f32, store: bool, basins: bool, minima: bool, stop: u32) -> u32 {
     let Scratch { world, octs, cls, abef, strip, tiles, tilesw, d1, d2, runs, runs2, o1b, o1bw, parent, lmin, b1, b2, prof, slow, float_bits, coarse_octaves, .. } = sc;
     let t0 = tick();
@@ -2082,6 +2089,7 @@ fn unisolated_n(p: &[u64; 16], r: &[u64; 16], q: &[u64; 16], words: usize) -> [u
 
 /// The cells of a 512-cell row (8 words, wrapping) with a set 8-neighbor in it or in the rows
 /// `p` above and `q` below: the others are components of one cell, part of no larger one.
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(dead_code))]
 fn unisolated(p: &[u64; 8], r: &[u64; 8], q: &[u64; 8]) -> [u64; 8] {
     let v: [u64; 8] = std::array::from_fn(|i| p[i] | q[i]);
     std::array::from_fn(|i| {
@@ -2552,6 +2560,8 @@ fn two_tori(o: &Opts, (phi_area, phi_max, phi_cap): (u32, f32, f32), a1: u32, a2
 
 /// One world: its islands into `sc.islands`, largest first; returns (places, pairs), (0, 0) for
 /// a world skipped for its basins' areas (`Opts::region_min`).
+// without VBMI the pairs' vector tests (and what only they read) are compiled out
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512vbmi")), allow(unused_variables))]
 pub fn scan(seed: i64, o: &Opts, sc: &mut Scratch) -> (usize, u64) {
     let t = tick();
     // each pass seeds the noise's layers it reads (`World::need`): 2 of 24 for most worlds
@@ -3319,6 +3329,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
     fn the_class_tori_match_the_strip_tori() {
         // (the passes for the areas alone in f32 here: `the_fixed_point_bits_hold_the_f32_ones`
         // checks fixed point against them)
@@ -3355,6 +3366,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
     fn the_fixed_point_bits_hold_the_f32_ones() {
         // the passes for the areas alone in fixed point (`band0w`, the bound GUARD steps up)
         // against f32: every f32 cell below the bound is one in fixed point, so no world the f32
@@ -3461,6 +3473,8 @@ mod tests {
         }
     }
 
+    // `pretest` exists only with VBMI
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
     #[test]
     fn the_pretest_holds_the_f32_coarse_basins() {
         // the fast pre-test (fixed point, the 512-block grid's even samples, its bound GUARD

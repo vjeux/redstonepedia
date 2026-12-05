@@ -875,9 +875,23 @@ fn main() {
 /// once the clock is past `stop_at` (unix seconds). When a file appears at `swap` (a new build,
 /// `mushroom deploy`), it is renamed to `swap`-UNIX and, once every measured chunk is written, run
 /// in this process's place with the same arguments: it resumes where this one stopped. With
-/// `gpu`, the chunks run on the GPU (`gpu::search`).
+/// `gpu`, the chunks run on the GPU (`gpu::search`), after a check of this build's GPU search
+/// against its CPU one on `GPU_CHECK` (any stage's counts off: exit 1, the --out files untouched),
+/// so every build a --swap brings onto a GPU box checks itself there first.
 fn commission_scan(o: &Opts, run: &CommissionRun) {
     let &CommissionRun { base, n, threads, ref out, chunk, stop_at, ref swap, gpu } = run;
+    // on the GPU, first this build's GPU against its CPU on a fixed range, before --out is touched
+    let g = gpu.then(|| {
+        let g = mushroom::gpu::Gpu::new().unwrap_or_else(|e| panic!("--gpu: {e}"));
+        match mushroom::gpu::check_search(&g, GPU_CHECK.0, GPU_CHECK.1) {
+            Ok(s) => println!("gpu check: {}", s.lines().next().unwrap_or_default()),
+            Err(s) => {
+                println!("gpu check FAILED, nothing written:\n{s}");
+                std::process::exit(1);
+            }
+        }
+        g
+    });
     let prog = format!("{out}.progress");
     // a run stopped mid-write can leave a partial last line: cut it (its chunk has no progress
     // line yet, so the chunk runs again)
@@ -920,7 +934,6 @@ fn commission_scan(o: &Opts, run: &CommissionRun) {
             }
         }
     });
-    let g = gpu.then(|| mushroom::gpu::Gpu::new().unwrap_or_else(|e| panic!("--gpu: {e}")));
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut total = commission::Report { stats: [[0; 3]; 14], found: Vec::new(), seeds: 0, threads, secs: 0.0 };
     let t0 = Instant::now();
@@ -976,6 +989,10 @@ fn commission_scan(o: &Opts, run: &CommissionRun) {
         panic!("swap: exec {to}: {err}");
     }
 }
+
+/// The range `commission --gpu --out` checks its GPU's search against its CPU's on before its
+/// first chunk (`gpu::check_search`): 2^32 seeds, 0.2 s on an A100, 12 s on its box's 22 threads.
+const GPU_CHECK: (i64, u64) = (135_200_000_001, 1 << 32);
 
 /// A resumable `commission --out` run (`commission_scan`).
 struct CommissionRun {

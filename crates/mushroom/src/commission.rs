@@ -287,6 +287,7 @@ pub mod kernels;
 /// w runs fastest, so a window row's 256 z read four contiguous runs. Then, for the AVX-512
 /// prefilters, the centre's sums in ninths and all 12 in sixths, as bytes (`simd::NINTHS`,
 /// `simd::SIXTHS`).
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")), allow(dead_code))]
 pub struct Conv(Box<[[[f32; 512]; 6]; 2]>, Box<[[[i8; 512]; 2]; 2]>, Box<[[[i8; 512]; 6]; 2]>);
 
 impl Default for Conv {
@@ -1634,6 +1635,7 @@ mod tests {
     }
 
     /// The first seeds from `b` that pass `filter_seeds`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
     fn passing_seeds(b: i64, n: usize) -> Vec<i64> {
         let c = Config::default();
         let mut kept = Vec::new();
