@@ -840,6 +840,10 @@ fn main() {
 /// are written. Stops before a chunk once the clock is past `stop_at` (unix seconds).
 fn commission_scan(o: &Opts, base: i64, n: u64, threads: usize, out: &str, chunk: u64, stop_at: u64) {
     let prog = format!("{out}.progress");
+    // a run stopped mid-write can leave a partial last line: cut it (its chunk has no progress
+    // line yet, so the chunk runs again)
+    trim_partial_line(out);
+    trim_partial_line(&prog);
     let done: std::collections::HashSet<(i64, i64)> = std::fs::read_to_string(&prog)
         .unwrap_or_default()
         .lines()
@@ -910,6 +914,17 @@ fn commission_scan(o: &Opts, base: i64, n: u64, threads: usize, out: &str, chunk
     if total.seeds > 0 {
         total.secs = t0.elapsed().as_secs_f64();
         print!("{}", total.table());
+    }
+}
+
+/// Cuts a file back to its last complete line (what a run stopped mid-write leaves).
+fn trim_partial_line(path: &str) {
+    let Ok(bytes) = std::fs::read(path) else { return };
+    if bytes.last().is_some_and(|&b| b != b'\n') {
+        let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        f.set_len(keep as u64).unwrap_or_else(|e| panic!("{path}: {e}"));
+        println!("{path}: cut a partial last line ({} bytes)", bytes.len() - keep);
     }
 }
 
@@ -1250,6 +1265,10 @@ mod tests {
         let prog = std::fs::read_to_string(format!("{out}.progress")).unwrap();
         assert_eq!(prog, "r 2842694665390 2842694665392\nr 2842694665392 2842694665394\nr 2842694665394 2842694665395\n");
         // again: every chunk done, nothing written
+        commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
+        assert_eq!(std::fs::read_to_string(out).unwrap(), text);
+        // a partial last line (a run stopped mid-write) is cut before the run appends
+        std::fs::write(out, format!("{text}2842694665392\t93")).unwrap();
         commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
         assert_eq!(std::fs::read_to_string(out).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
