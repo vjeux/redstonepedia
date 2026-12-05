@@ -748,11 +748,15 @@ island of 2842694665392 again. Speed on the same algorithm:
 | | seeds a second |
 |---|---|
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 22.4 billion |
-| the same before `filter_2_01a`'s column sums (483dd618), same box | 20.1 billion |
+| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 23.6 billion |
+| the same at ec5fc28b (sampling by columns), same box, measured in turn with the rows around it | 21.0 billion |
+| the same at 483dd618, same box, in turn | 19.3 billion |
 | `mushroom commission` on a 176-thread EPYC 9D64 at 2.37 GHz, tuned for the CPU (df6c0084) | 13.3 billion |
 | its stages as the GPU runs them, 16 lanes for its threads (3c507837), 9D64 | 7.7 billion |
 | this scan (`mushroom world --base B --worlds N`), 9D64 | 250,000 |
+
+The 9D25 is shared and its rates drift by up to 10% with the load of its other tenants, so its rows
+come from runs taken in turn (3 each); their ratios hold within 2%.
 
 The CPU tuning keeps exactly the seeds and places the GPU's stages keep (each part tested against
 the scalar code, lane for lane, or bounded against it and decided by it where the bound is too
@@ -760,10 +764,18 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
 - the seed filter tests the first term alone for every seed, as an integer range of its draw's
   24 bits (equivalent to the float test on all 2^24, `the_first_term_is_an_interval`; 78% fail on
   it, and the score only grows), then the second term alone the same way, then the whole score
-  of the 4.7% left, 8 seeds a vector: 31 billion seeds a second, against the A100's 59.9;
+  of the 4.7% left, 8 seeds a vector: 31 billion seeds a second, against the A100's 59.9. Runs of
+  256 seeds from a multiple of 256 go in another order (`simd::first_aligned`): there `mix13`'s
+  first shift is one constant K, so its first product is t m1 for t = seed ^ SILVER ^ K, 256
+  consecutive values whose products come by additions, and the second `mix13`'s first shift is
+  one constant too: 4 fewer of the 62 instructions, 6% more seeds a second on the 9D25;
 - the window scoring also keeps the centre's column sums in ninths as bytes: a saturating byte
   sum, 64 windows at a time, keeps every window past -12 (the bound is in `simd::NINTHS`) and
-  floats are read only where one passes: 630 billion windows a second, against 590;
+  floats are read only where one passes: 630 billion windows a second, against 590. The 12.5% of
+  the groups of 64 where a byte sum passes are listed without a branch, and there all 12 column
+  sums in sixths as bytes (`simd::SIXTHS`) leave 45 windows a seed of the 150 for floats, one at
+  a time: the scoring 1.4 times as fast on the 9D25 (its branches on the groups had cost three
+  times its byte sums);
 - the second sum's windows use the same bytes, 64 places at a time by `vpermi2b`: 197 billion a
   second against 103;
 - the sampling looks up the permutation by `vpermi2b` instead of gathers, and a row's y and z
@@ -779,8 +791,9 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   million places a second against 210 on the 9D25.
 
 The 9D25 box now passes the A100. The A100's lead over the 9D64 (1.5 times at df6c0084) is in the
-seed filter (43% of that CPU's time, 46% of the 9D25's: 62 vector instructions for 8 seeds, all
-of them 64-bit integer arithmetic) and the window scoring (29% of the 9D25's).
+seed filter (43% of that CPU's time, 48% of the 9D25's: 58 vector instructions for 8 seeds, all
+of them 64-bit integer arithmetic); the window scoring and the sampling take 23% and 22% of the
+9D25's.
 The A100's 5 minutes from seed 135,200,000,001 (6.1 trillion seeds) found
 2842694665392, 9,370,288 blocks (/tp 23987778 ~ -18253178), above this scan's record, and three
 more of 8m+ (6129147219025 at 8.73m, 4538187296552 at 8,314,032, 4228938736336 at 8,120,080).
