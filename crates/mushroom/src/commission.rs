@@ -520,7 +520,7 @@ fn count_01(t0: &Tab, t1: &Tab, f0: [f32; 2], f1: [f32; 2], x: i32, z: i32) -> u
 /// (`its_vector_seeds_are_its_scalar_ones`, `its_vectors_are_its_scalars`, the window tests).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
 mod simd {
-    use super::{lattice, scores, Config, Conv, Kernel, Tab, CELL, MAX_SCORE};
+    use super::{scores, Config, Conv, Kernel, Tab, CELL, MAX_SCORE};
     use crate::{smooth, GRAD};
     use core::arch::x86_64::*;
 
@@ -913,6 +913,37 @@ mod simd {
     /// `gradvecs1_scalar` in three passes: the centre's bytes 64 windows at a time (`KEEP1`), the
     /// groups where any passes listed without a branch; there the whole window's bytes
     /// (`KEEP_ALL`); then floats one window at a time where both pass, in its order.
+    /// `lattice` (the scalar one is the reference): p[p[x] + ny] and p[p[x] + ny + 1] for 64
+    /// lattice columns x at a time, by `vpermi2b` over p's four 64-byte quarters (byte indices wrap
+    /// at 256 as the scalar `& 255` does; p[x] for x below 256 is p itself), widened to the table.
+    #[inline(always)]
+    pub fn lattice(t: &Tab) -> (i32, i32, [[usize; 262]; 2]) {
+        use std::mem::MaybeUninit;
+        let (xc, zc) = (((2.5f32 - t.o[0]) * super::CELL as f32) as i32, ((2.5f32 - t.o[2]) * super::CELL as f32) as i32);
+        let ny = t.o[1] as i32;
+        let mut cxy = [[MaybeUninit::<usize>::uninit(); 262]; 2];
+        unsafe {
+            let pt: [__m512i; 4] = std::array::from_fn(|k| _mm512_loadu_si512(t.p[64 * k..].as_ptr() as *const _));
+            let look = |i: __m512i| _mm512_mask_blend_epi8(_mm512_movepi8_mask(i), _mm512_permutex2var_epi8(pt[0], i, pt[1]), _mm512_permutex2var_epi8(pt[2], i, pt[3]));
+            for (y, row) in cxy.iter_mut().enumerate() {
+                let dy = _mm512_set1_epi8((ny + y as i32) as i8);
+                for (q, &px) in pt.iter().enumerate() {
+                    let mut b = [0u8; 64];
+                    _mm512_storeu_si512(b.as_mut_ptr() as *mut _, look(_mm512_add_epi8(px, dy)));
+                    for j in 0..8 {
+                        _mm512_storeu_si512(row[64 * q + 8 * j..].as_mut_ptr() as *mut _, _mm512_cvtepu8_epi64(_mm_loadl_epi64(b[8 * j..].as_ptr() as *const _)));
+                    }
+                }
+                // columns 256.. wrap to 0..
+                for x in 256..262 {
+                    row[x] = row[x - 256];
+                }
+            }
+            // SAFETY: every entry was written above
+            (xc, zc, std::mem::transmute::<[[MaybeUninit<usize>; 262]; 2], [[usize; 262]; 2]>(cxy))
+        }
+    }
+
     pub fn gradvecs1(t: &Tab, cv: &Conv, out: &mut Vec<(i32, i32)>) {
         use std::mem::MaybeUninit;
         let (xc, zc, cxy) = lattice(t);
@@ -1651,6 +1682,16 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    /// `simd::lattice` is the scalar `lattice`, for 2,000 seeds' octave -9 A tables.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    #[test]
+    fn its_vector_lattice_is_its_scalar_one() {
+        let c = Config::default();
+        for s in 0..2000i64 {
+            let t = Tab::new(c.forks(135200000001 + 7919 * s)[0], c.oct[0]);
+            assert!(simd::lattice(&t) == lattice(&t), "seed {}", 135200000001 + 7919 * s);
+        }
+    }
     use super::*;
     use crate::World;
 

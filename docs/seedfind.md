@@ -750,8 +750,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 | `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 32.7 billion |
 | the same at 30397a63 (before count01c's rows by halves), in turn with the row above | 31.7 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 25.9 billion |
-| the same at 0cb559d5 (before the second term from the first's random), in turn with the row above | 23.5 billion |
+| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 28.4 billion |
+| the same at 795b6d4e (before the lattice offsets by `vpermi2b`), in turn with the row above | 28.0 billion |
+| the same at 0cb559d5 (before the second term from the first's random), in turn with 30397a63 at 25.9 | 23.5 billion |
 | the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with 668822ff at 24.7 | 23.4 billion |
 | the same at ec5fc28b (sampling by columns), in turn with 7a2ecf87 at 23.6 | 21.0 billion |
 | the same at 483dd618, in turn with the two above | 19.3 billion |
@@ -787,7 +788,12 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   the groups of 64 where a byte sum passes are listed without a branch, and there all 12 column
   sums in sixths as bytes (`simd::SIXTHS`) leave 45 windows a seed of the 150 for floats, one at
   a time: the scoring 1.4 times as fast on the 9D25 (its branches on the groups had cost three
-  times its byte sums);
+  times its byte sums). The lattice columns' offsets p[p[X] + Y] it reads by (`simd::lattice`)
+  come 64 at a time by `vpermi2b` instead of one by one: 67 ns a seed instead of 322, the scoring
+  6% faster, the search 1.4%. At the full box's load its parts take (in a 20 billion seed run's
+  stage times) the sums 11%, the centre's bytes 44%, the 12 columns' bytes 23% and the floats
+  23%: split loads and gathers bound them, and neither aligned loads with `vpermt2b` shifts nor
+  the floats 16 windows at a time by gathers gained;
 - the second sum's windows use the same bytes, 64 places at a time by `vpermi2b`: 197 billion a
   second against 103;
 - the sampling looks up the permutation by `vpermi2b` instead of gathers, and a row's y and z
