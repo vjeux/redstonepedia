@@ -4,7 +4,9 @@
 //! cells chunks x0 x1 z0 z1 lowest x z).
 //! `mushroom world --seed S1,S2,...`: single worlds, one per thread. `mushroom island --seed S --x X --z Z`: the
 //! exact island holding a block. `mushroom commission --base B --worlds N`:
-//! COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`); `mushroom filter-seeds`:
+//! COMMISSION's GPU pipeline on CPU threads (`mushroom::commission`), with --out F a resumable
+//! run that switches to a new build appearing at --swap; `mushroom deploy`: a new build onto the
+//! search boxes; `mushroom filter-seeds`:
 //! its seed filter's pass rates. Settings: --pair-below --center-below --basin-below --tol
 //! --keep --measure --est-min (`mushroom::Opts`).
 
@@ -765,13 +767,14 @@ fn main() {
             // commission --base B --worlds N [--threads T] [--size 8000000]: COMMISSION's GPU
             // pipeline on CPU threads (`mushroom::commission`): its stage table, then each place
             // that passed every stage with the exact island there and the world's largest (`scan`),
-            // marked * from --size. With --out F [--chunk 1099511627776] [--stop-at UNIX]: the
-            // same over the range in chunks, resumable (`commission_scan`)
+            // marked * from --size. With --out F [--chunk 1099511627776] [--stop-at UNIX]
+            // [--swap PATH]: the same over the range in chunks, resumable (`commission_scan`)
             let threads: usize = arg(&args, "--threads", std::thread::available_parallelism().map_or(8, |n| n.get()));
             let (base, n): (i64, u64) = (arg(&args, "--base", 1i64), arg(&args, "--worlds", 1u64 << 32));
             let out: String = arg(&args, "--out", String::new());
             if !out.is_empty() {
-                commission_scan(&o, base, n, threads, &out, arg(&args, "--chunk", 1u64 << 40), arg(&args, "--stop-at", u64::MAX));
+                let (chunk, stop_at, swap) = (arg(&args, "--chunk", 1u64 << 40), arg(&args, "--stop-at", u64::MAX), arg(&args, "--swap", String::new()));
+                commission_scan(&o, &CommissionRun { base, n, threads, out, chunk, stop_at, swap });
             } else {
                 let r = commission::search(base, n, threads);
                 print!("{}", r.table());
@@ -786,6 +789,16 @@ fn main() {
                     println!("{seed}\t{x}\t{z}\there {here}\tlargest {best} at {} {}{}", at[0], at[1], if here.max(best) >= size { "\t*" } else { "" });
                 }
             }
+        }
+        Some("deploy") => {
+            // deploy --fleet F --workspace W --copy 'PROGRAM ... {src} {node}:{path}' [--state
+            // deploy-state] [--baseline BIN] [--base 135200000001] [--worlds 20000000000]: a new
+            // finder build onto the search boxes, each build checked first (`deploy`)
+            let s = |k: &str| arg(&args, k, String::new());
+            let (fleet, workspace, copy) = (s("--fleet"), s("--workspace"), s("--copy"));
+            assert!(!fleet.is_empty() && !workspace.is_empty() && !copy.is_empty(), "deploy needs --fleet, --workspace and --copy");
+            let state = arg(&args, "--state", String::from("deploy-state"));
+            deploy(&fleet, &workspace, &state, &s("--baseline"), &copy, arg(&args, "--base", 135_200_000_001i64), arg(&args, "--worlds", 20_000_000_000u64));
         }
         Some("filter-seeds") => {
             // filter-seeds --base B --worlds N | --seeds-from F1,D2 [--min-island 7200000]: how many
@@ -837,8 +850,12 @@ fn main() {
 /// F.progress lists ("r LO HI", HI exclusive). A chunk's places are measured on a thread of
 /// their own while the next chunk runs (`commission_islands`), their islands appended to F as
 /// scan-file lines, then the chunk's line to F.progress: a chunk is done only once its islands
-/// are written. Stops before a chunk once the clock is past `stop_at` (unix seconds).
-fn commission_scan(o: &Opts, base: i64, n: u64, threads: usize, out: &str, chunk: u64, stop_at: u64) {
+/// are written. Stops before a chunk once the clock is past `stop_at` (unix seconds). When a file
+/// appears at `swap` (a new build, `mushroom deploy`), it is renamed to `swap`-UNIX and, once
+/// every measured chunk is written, run in this process's place with the same arguments: it
+/// resumes where this one stopped.
+fn commission_scan(o: &Opts, run: &CommissionRun) {
+    let &CommissionRun { base, n, threads, ref out, chunk, stop_at, ref swap } = run;
     let prog = format!("{out}.progress");
     // a run stopped mid-write can leave a partial last line: cut it (its chunk has no progress
     // line yet, so the chunk runs again)
@@ -882,9 +899,17 @@ fn commission_scan(o: &Opts, base: i64, n: u64, threads: usize, out: &str, chunk
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut total = commission::Report { stats: [[0; 3]; 14], found: Vec::new(), seeds: 0, threads, secs: 0.0 };
     let t0 = Instant::now();
+    let mut swapped = None;
     for (k, &(lo, len)) in todo.iter().enumerate() {
         if now() >= stop_at {
             println!("stopping: past --stop-at {stop_at}");
+            break;
+        }
+        if !swap.is_empty() && std::path::Path::new(swap).exists() {
+            let to = format!("{swap}-{}", now());
+            std::fs::rename(swap, &to).unwrap_or_else(|e| panic!("swap: {swap} -> {to}: {e}"));
+            println!("swap: new binary {to}; it takes over once this one's places are written");
+            swapped = Some(to);
             break;
         }
         let r = commission::search(lo, len, threads);
@@ -915,6 +940,125 @@ fn commission_scan(o: &Opts, base: i64, n: u64, threads: usize, out: &str, chunk
         total.secs = t0.elapsed().as_secs_f64();
         print!("{}", total.table());
     }
+    if let Some(to) = swapped {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap_or_else(|e| panic!("swap: {to}: {e}"));
+        std::io::stdout().flush().expect("stdout");
+        let err = std::process::Command::new(&to).args(std::env::args_os().skip(1)).exec();
+        panic!("swap: exec {to}: {err}");
+    }
+}
+
+/// A resumable `commission --out` run (`commission_scan`).
+struct CommissionRun {
+    base: i64,
+    n: u64,
+    threads: usize,
+    out: String,
+    chunk: u64,
+    stop_at: u64,
+    /// where a new build to switch to appears ("" = never)
+    swap: String,
+}
+
+/// `mushroom deploy`: builds the finder in `workspace` once per target CPU the fleet file names
+/// (lines: node, target CPU, path, tab-separated; # comments), checks every build against
+/// `baseline` (identical stage counts on seeds base..base + worlds, and the speed of each, here),
+/// then copies each node its CPU's build to its path with `copy` (its {src}, {node}, {path}
+/// replaced; split on spaces, no shell), all nodes at once. The first build becomes the next
+/// baseline (`state`/current) and the deploy a line of `state`/deploys.tsv.
+fn deploy(fleet: &str, workspace: &str, state: &str, baseline: &str, copy: &str, base: i64, worlds: u64) {
+    let rows: Vec<[String; 3]> = std::fs::read_to_string(fleet)
+        .unwrap_or_else(|e| panic!("{fleet}: {e}"))
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+            [node, cpu, path] => [node.to_string(), cpu.to_string(), path.to_string()],
+            _ => panic!("{fleet}: want node, target CPU, path: {l}"),
+        })
+        .collect();
+    let mut cpus: Vec<&str> = rows.iter().map(|r| r[1].as_str()).collect();
+    cpus.sort_unstable();
+    cpus.dedup();
+    std::fs::create_dir_all(state).unwrap_or_else(|e| panic!("{state}: {e}"));
+    let mut builds: Vec<(String, String)> = Vec::new();
+    for cpu in cpus {
+        let target = format!("{state}/target-{cpu}");
+        let st = std::process::Command::new("cargo")
+            .args(["build", "--release", "--offline", "-p", "mushroom"])
+            .current_dir(workspace)
+            .env("RUSTFLAGS", format!("-C target-cpu={cpu}"))
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("cargo");
+        assert!(st.success(), "cargo build for {cpu} failed");
+        let bin = format!("{state}/mushroom-{cpu}");
+        std::fs::copy(format!("{target}/release/mushroom"), &bin).unwrap_or_else(|e| panic!("{bin}: {e}"));
+        builds.push((cpu.to_string(), bin));
+    }
+    let baseline = if baseline.is_empty() { format!("{state}/current") } else { baseline.to_string() };
+    let (want, t0) = stage_counts(&baseline, base, worlds);
+    println!("baseline {baseline}: {} stages, {:.2} G seeds/s", want.len(), worlds as f64 / t0 / 1e9);
+    let mut rates = Vec::new();
+    for (cpu, bin) in &builds {
+        let (got, t) = stage_counts(bin, base, worlds);
+        assert!(got == want, "the {cpu} build's stage counts differ from the baseline's:\n{got:?}\n{want:?}");
+        println!("{cpu} build: stage counts identical, {:.2} G seeds/s ({:.3}x)", worlds as f64 / t / 1e9, t0 / t);
+        rates.push(format!("{cpu} {:.3}x", t0 / t));
+    }
+    let jobs: Vec<_> = rows
+        .iter()
+        .map(|[node, cpu, path]| {
+            let src = &builds.iter().find(|b| &b.0 == cpu).expect("built").1;
+            let argv: Vec<String> = copy.split(' ').filter(|w| !w.is_empty()).map(|w| w.replace("{src}", src).replace("{node}", node).replace("{path}", path)).collect();
+            let label = format!("{node}:{path}");
+            std::thread::spawn(move || (label, std::process::Command::new(&argv[0]).args(&argv[1..]).output()))
+        })
+        .collect();
+    let mut failed = 0;
+    for j in jobs {
+        let (label, r) = j.join().expect("copy thread");
+        match r {
+            Ok(o) if o.status.success() => println!("{label}: copied"),
+            Ok(o) => {
+                failed += 1;
+                println!("{label}: FAILED ({}) {}", o.status, String::from_utf8_lossy(&o.stderr).trim());
+            }
+            Err(e) => {
+                failed += 1;
+                println!("{label}: FAILED {e}");
+            }
+        }
+    }
+    std::fs::copy(&builds[0].1, format!("{state}/current")).expect("new baseline");
+    let head = std::process::Command::new("git").args(["-C", &format!("{workspace}/crates/mushroom"), "rev-parse", "HEAD"]).output().map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(format!("{state}/deploys.tsv")).expect("deploys.tsv");
+    writeln!(log, "{now}\t{head}\t{}\t{} of {} nodes", rates.join(", "), rows.len() - failed, rows.len()).expect("deploys.tsv");
+    println!("{} of {} nodes have the new build ({head}); each --swap run switches to it at its next chunk", rows.len() - failed, rows.len());
+    assert!(failed == 0, "{failed} copies failed");
+}
+
+/// `bin commission --base B --worlds N`: its stage table's (stage, inputs, outputs), and the
+/// run's wall time.
+fn stage_counts(bin: &str, base: i64, worlds: u64) -> (Vec<(String, u64, u64)>, f64) {
+    let t = Instant::now();
+    let out = std::process::Command::new(bin).args(["commission", "--base", &base.to_string(), "--worlds", &worlds.to_string()]).output().unwrap_or_else(|e| panic!("{bin}: {e}"));
+    let secs = t.elapsed().as_secs_f64();
+    assert!(out.status.success(), "{bin}: {}", out.status);
+    (stage_lines(&String::from_utf8_lossy(&out.stdout)), secs)
+}
+
+/// The (stage, inputs, outputs) of a `commission` stage table: its lines with "inputs -> outputs".
+fn stage_lines(table: &str) -> Vec<(String, u64, u64)> {
+    table
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let p = f.iter().position(|&w| w == "->")?;
+            Some((f.first()?.to_string(), f.get(p.checked_sub(1)?)?.parse().ok()?, f.get(p + 1)?.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Cuts a file back to its last complete line (what a run stopped mid-write leaves).
@@ -1259,18 +1403,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("c.tsv");
         let out = out.to_str().unwrap();
-        commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
+        let run = CommissionRun { base: 2842694665390, n: 5, threads: 4, out: out.to_string(), chunk: 2, stop_at: u64::MAX, swap: String::new() };
+        commission_scan(&Opts::default(), &run);
         let text = std::fs::read_to_string(out).unwrap();
         assert!(text.starts_with("2842694665392\t9370288\t"), "{text}");
         let prog = std::fs::read_to_string(format!("{out}.progress")).unwrap();
         assert_eq!(prog, "r 2842694665390 2842694665392\nr 2842694665392 2842694665394\nr 2842694665394 2842694665395\n");
         // again: every chunk done, nothing written
-        commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
+        commission_scan(&Opts::default(), &run);
         assert_eq!(std::fs::read_to_string(out).unwrap(), text);
         // a partial last line (a run stopped mid-write) is cut before the run appends
         std::fs::write(out, format!("{text}2842694665392\t93")).unwrap();
-        commission_scan(&Opts::default(), 2842694665390, 5, 4, out, 2, u64::MAX);
+        commission_scan(&Opts::default(), &run);
         assert_eq!(std::fs::read_to_string(out).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stage table's (stage, inputs, outputs), as `deploy` compares them.
+    #[test]
+    fn stage_lines_read_the_table() {
+        let t = "filter_seeds         -    523.001 ms |  46.000 % |      20000000000 ->      3181137 |       38.24 Gips |  0.000 ops\n\
+                 junk line\n\
+                 total                -    999.081 ms |   0.000 % |                5 ->            1 |                  |   5.005  ips\n";
+        assert_eq!(stage_lines(t), vec![("filter_seeds".to_string(), 20_000_000_000, 3_181_137), ("total".to_string(), 5, 1)]);
     }
 }
