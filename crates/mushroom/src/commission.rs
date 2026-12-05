@@ -584,7 +584,7 @@ mod simd {
 
         /// `Config::noise`: the continentalness random of 8 seeds.
         #[inline(always)]
-        fn noise(&self, s: __m512i) -> (__m512i, __m512i) {
+        pub fn noise(&self, s: __m512i) -> (__m512i, __m512i) {
             unsafe {
                 let lo = _mm512_xor_si512(s, self.silver);
                 self.noise_of((self.mix(lo), self.mix(_mm512_add_epi64(lo, self.golden))))
@@ -620,17 +620,35 @@ mod simd {
             }
         }
 
-        /// `Config::first` below `MAX_SCORE`, 8 seeds.
+        /// `Config::first` below `MAX_SCORE`, 8 seeds (the search takes it with the random after
+        /// it, `first_and_state`).
+        #[cfg(test)]
         #[inline(always)]
         pub fn first_passes(&self, s: __m512i) -> __mmask8 {
             self.term_passes(fork(self.noise(s)).0)
         }
 
         /// The second term (fork B's octave -9) alone below `MAX_SCORE`, 8 seeds: the score is at
-        /// least it (a fused multiply-add of non-negative terms), so a seed it fails fails.
+        /// least it (a fused multiply-add of non-negative terms), so a seed it fails fails (the
+        /// search takes it from the first's random, `second_from`).
+        #[cfg(test)]
         #[inline(always)]
         pub fn second_passes(&self, s: __m512i) -> __mmask8 {
             self.term_passes(fork(fork(self.noise(s)).1).0)
+        }
+
+        /// `first_passes` of 8 seeds' noise `n`, and the noise's random after its first draw
+        /// (`step(n)`), from which `second_from` goes on.
+        #[inline(always)]
+        pub fn first_and_state(&self, n: (__m512i, __m512i)) -> (__mmask8, (__m512i, __m512i)) {
+            let s1 = step(n);
+            (self.term_passes((out(n), out(s1))), s1)
+        }
+
+        /// `second_passes` from `first_and_state`'s random: fork A's random after it is its step.
+        #[inline(always)]
+        pub fn second_from(&self, s1: (__m512i, __m512i)) -> __mmask8 {
+            self.term_passes(fork(step(s1)).0)
         }
 
         /// `Config::score` of 8 seeds.
@@ -680,8 +698,9 @@ mod simd {
     /// t * m1 for t = seed ^ C (C = SILVER ^ K): t runs over 256 consecutive values, and the
     /// products by additions. The second `mix13`'s first shift, of seed ^ SILVER + GOLDEN, is one
     /// constant too unless those 256 values cross a multiple of 2^30 (then `None`). The values t of
-    /// the seeds that pass into `cand`, their count and C.
-    pub fn first_aligned(k: &Keys, s: i64, cand: &mut [i64; 256 + 8]) -> Option<(usize, u64)> {
+    /// the seeds that pass into `cand`, with the randoms the second term starts from
+    /// (`first_and_state`) in `ca` and `cb`; their count and C.
+    pub fn first_aligned(k: &Keys, s: i64, cand: &mut [i64; 256 + 8], ca: &mut [i64; 256 + 8], cb: &mut [i64; 256 + 8]) -> Option<(usize, u64)> {
         const M1: u64 = 0xBF58_476D_1CE4_E5B9;
         let s = s as u64;
         let kk = (s ^ super::SILVER) >> 30;
@@ -701,8 +720,10 @@ mod simd {
             for _ in 0..32 {
                 let z = _mm512_add_epi64(_mm512_xor_si512(t, kv), k.golden);
                 let w = (k.mix_tail(y), k.mix_tail(_mm512_mullo_epi64(_mm512_xor_si512(z, k2), k.m1)));
-                let m = k.term_passes(fork(k.noise_of(w)).0);
+                let (m, s1) = k.first_and_state(k.noise_of(w));
                 _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, t));
+                _mm512_storeu_si512(ca[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.0));
+                _mm512_storeu_si512(cb[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.1));
                 nc += m.count_ones() as usize;
                 t = _mm512_add_epi64(t, v(8));
                 y = _mm512_add_epi64(y, v(M1.wrapping_mul(8)));
@@ -711,52 +732,69 @@ mod simd {
         Some((nc, cx))
     }
 
-    /// `filter_seeds_scalar` 8 seeds at a time: the first terms (`first_aligned` for 256 seeds
-    /// from a multiple of 256), the seeds left packed (`vpcompressq`), the second terms alone (a
-    /// necessary condition), the seeds left packed again, their whole scores; the same seeds, in
-    /// the same order unless `first_aligned` took them.
-    pub fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
-        let k = Keys::new(c);
-        let mut cand = [0i64; 256 + 8];
-        let aligned = if n == 256 && s & 255 == 0 { first_aligned(&k, s, &mut cand) } else { None };
-        // the candidates are the seeds xor `cx`
-        let (nc, cx) = aligned.unwrap_or_else(|| {
-            let mut nc = 0;
-            let full = n / 8 * 8;
-            unsafe {
-                let lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
-                for j in (0..full).step_by(8) {
-                    let seeds = _mm512_add_epi64(_mm512_set1_epi64(s.wrapping_add(j as i64)), lanes);
-                    let m = k.first_passes(seeds);
-                    _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
-                    nc += m.count_ones() as usize;
-                }
-            }
-            for j in full..n {
-                let x = s.wrapping_add(j as i64);
-                if c.first(x) < MAX_SCORE {
-                    cand[nc] = x;
-                    nc += 1;
-                }
-            }
-            (nc, 0)
-        });
-        // the last group's lanes past the count hold seeds already passed (their bits dropped)
-        let live = |n: usize, j: usize| if n - j >= 8 { 0xFF } else { (1u8 << (n - j)) - 1 };
-        let (mut cand2, mut nc2) = ([0i64; 256 + 8], 0);
-        for j in (0..nc.div_ceil(8) * 8).step_by(8) {
-            unsafe {
-                let seeds = _mm512_xor_si512(_mm512_loadu_si512(cand[j..].as_ptr() as *const _), _mm512_set1_epi64(cx as i64));
-                let m = live(nc, j) & k.second_passes(seeds);
-                _mm512_storeu_si512(cand2[nc2..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
-                nc2 += m.count_ones() as usize;
-            }
+    /// The lanes of group j (8 entries from j) below a count n.
+    #[inline(always)]
+    fn live(n: usize, j: usize) -> __mmask8 {
+        if n - j >= 8 { 0xFF } else { (1u8 << (n - j)) - 1 }
+    }
+
+    /// `filter_seeds`'s work space for one thread: the keys and the passes' candidates (the
+    /// first's seeds, or values t, with the randoms the second starts from; the second's seeds),
+    /// kept from call to call: a pass reads entries past its count only in lanes its masks drop.
+    pub struct Filter {
+        k: Keys,
+        cand: [i64; 256 + 8],
+        ca: [i64; 256 + 8],
+        cb: [i64; 256 + 8],
+        cand2: [i64; 256 + 8],
+    }
+
+    impl Filter {
+        pub fn new(c: &Config) -> Box<Filter> {
+            Box::new(Filter { k: Keys::new(c), cand: [0; 264], ca: [0; 264], cb: [0; 264], cand2: [0; 264] })
         }
-        for j in (0..nc2.div_ceil(8) * 8).step_by(8) {
-            let mut m = live(nc2, j) & unsafe { _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.score(_mm512_loadu_si512(cand2[j..].as_ptr() as *const _)), _mm256_set1_ps(MAX_SCORE)) };
-            while m != 0 {
-                kept.push(cand2[j + m.trailing_zeros() as usize]);
-                m &= m - 1;
+
+        /// `filter_seeds_scalar` 8 seeds at a time: the first terms (`first_aligned` for 256 seeds
+        /// from a multiple of 256), the seeds left packed (`vpcompressq`) with their randoms after
+        /// fork A's first draw, the second terms alone from those (a necessary condition), the
+        /// seeds left packed again, their whole scores; the same seeds, in the same order unless
+        /// `first_aligned` took them.
+        pub fn run(&mut self, s: i64, n: usize, kept: &mut Vec<i64>) {
+            let Filter { k, cand, ca, cb, cand2 } = self;
+            let aligned = if n == 256 && s & 255 == 0 { first_aligned(k, s, cand, ca, cb) } else { None };
+            // the candidates are the seeds xor `cx`
+            let (nc, cx) = aligned.unwrap_or_else(|| {
+                let mut nc = 0;
+                unsafe {
+                    let lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
+                    for j in (0..n).step_by(8) {
+                        let seeds = _mm512_add_epi64(_mm512_set1_epi64(s.wrapping_add(j as i64)), lanes);
+                        let (m, s1) = k.first_and_state(k.noise(seeds));
+                        let m = m & live(n, j);
+                        _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
+                        _mm512_storeu_si512(ca[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.0));
+                        _mm512_storeu_si512(cb[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.1));
+                        nc += m.count_ones() as usize;
+                    }
+                }
+                (nc, 0)
+            });
+            let mut nc2 = 0;
+            for j in (0..nc.div_ceil(8) * 8).step_by(8) {
+                unsafe {
+                    let seeds = _mm512_xor_si512(_mm512_loadu_si512(cand[j..].as_ptr() as *const _), _mm512_set1_epi64(cx as i64));
+                    let s1 = (_mm512_loadu_si512(ca[j..].as_ptr() as *const _), _mm512_loadu_si512(cb[j..].as_ptr() as *const _));
+                    let m = live(nc, j) & k.second_from(s1);
+                    _mm512_storeu_si512(cand2[nc2..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
+                    nc2 += m.count_ones() as usize;
+                }
+            }
+            for j in (0..nc2.div_ceil(8) * 8).step_by(8) {
+                let mut m = live(nc2, j) & unsafe { _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.score(_mm512_loadu_si512(cand2[j..].as_ptr() as *const _)), _mm256_set1_ps(MAX_SCORE)) };
+                while m != 0 {
+                    kept.push(cand2[j + m.trailing_zeros() as usize]);
+                    m &= m - 1;
+                }
             }
         }
     }
@@ -1455,12 +1493,39 @@ struct Part {
     found: Vec<(i64, i32, i32)>,
 }
 
-/// `filter_seeds` over seeds s..s + n (n at most 256), those that pass into `kept` in order.
-pub(crate) fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
+/// `filter_seeds` for one thread: AVX-512's work space (`simd::Filter`), or none.
+pub(crate) struct SeedFilter {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
-    simd::filter_seeds(c, s, n, kept);
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
-    filter_seeds_scalar(c, s, n, kept);
+    f: Box<simd::Filter>,
+}
+
+impl SeedFilter {
+    pub(crate) fn new(c: &Config) -> SeedFilter {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+        return SeedFilter { f: simd::Filter::new(c) };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
+        {
+            let _ = c;
+            SeedFilter {}
+        }
+    }
+
+    /// `filter_seeds` over seeds s..s + n (n at most 256), those that pass into `kept` in order.
+    pub(crate) fn run(&mut self, c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+        {
+            let _ = c;
+            self.f.run(s, n, kept);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
+        filter_seeds_scalar(c, s, n, kept);
+    }
+}
+
+/// `filter_seeds` over seeds s..s + n (n at most 256), those that pass into `kept` in order (a
+/// `SeedFilter` of its own: for checks; a search keeps one a thread).
+pub(crate) fn filter_seeds(c: &Config, s: i64, n: usize, kept: &mut Vec<i64>) {
+    SeedFilter::new(c).run(c, s, n, kept);
 }
 
 /// `filter_seeds` without AVX-512 (and the reference it is tested against): the first terms (no
@@ -1498,6 +1563,7 @@ pub fn search(base: i64, n: u64, threads: usize) -> Report {
                 s.spawn(|| {
                     let mut w = Worker { c: &c, tabs: Box::new([Tab::default(); 18]), conv: Conv::default(), st: [[0; 3]; 14], found: Vec::new(), a: Vec::new(), b: Vec::new(), t: Instant::now() };
                     let mut kept = Vec::new();
+                    let mut sf = SeedFilter::new(&c);
                     loop {
                         let lo = next.fetch_add(1, Ordering::Relaxed) * BLOCK;
                         if lo >= n {
@@ -1511,7 +1577,7 @@ pub fn search(base: i64, n: u64, threads: usize) -> Report {
                         while s0 < hi {
                             let seed = base.wrapping_add(s0 as i64);
                             let len = (256 - (seed as u64 & 255)).min(hi - s0);
-                            filter_seeds(&c, seed, len as usize, &mut kept);
+                            sf.run(&c, seed, len as usize, &mut kept);
                             s0 += len;
                         }
                         w.st[0][0] += hi - lo;
@@ -1762,22 +1828,33 @@ mod tests {
             for j in (0..40_000i64).step_by(8) {
                 let s = b.wrapping_add(j);
                 let (mut f, mut g) = ([0.0f32; 8], [0.0f32; 8]);
-                let passes = unsafe {
+                let (mut sa, mut sb) = ([0i64; 8], [0i64; 8]);
+                let (passes, carried, second, second_from) = unsafe {
                     let seeds = _mm512_add_epi64(_mm512_set1_epi64(s), _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7));
                     _mm256_storeu_ps(f.as_mut_ptr(), k.first(seeds));
                     _mm256_storeu_ps(g.as_mut_ptr(), k.score(seeds));
-                    k.first_passes(seeds)
+                    let (m, s1) = k.first_and_state(k.noise(seeds));
+                    _mm512_storeu_si512(sa.as_mut_ptr() as *mut _, s1.0);
+                    _mm512_storeu_si512(sb.as_mut_ptr() as *mut _, s1.1);
+                    (k.first_passes(seeds), m, k.second_passes(seeds), k.second_from(s1))
                 };
+                // the first pass's mask and random after fork A's first draw, and the second term
+                // from that random, are the seeds' own
+                assert_eq!((carried, second_from), (passes, second), "seeds from {s}");
                 for l in 0..8 {
                     let x = s.wrapping_add(l as i64);
                     assert_eq!((f[l].to_bits(), g[l].to_bits()), (c.first(x).to_bits(), c.score(x).to_bits()), "seed {x}");
                     assert_eq!((passes >> l) & 1 == 1, c.first(x) < MAX_SCORE, "seed {x}");
+                    let mut r = c.noise(x);
+                    r.long();
+                    assert_eq!(r.0, (sa[l] as u64, sb[l] as u64), "seed {x}: the random after the first draw");
                 }
             }
+            // one work space for every block, as a search thread keeps it
             for n in [256, 77] {
-                let (mut a, mut d) = (Vec::new(), Vec::new());
+                let (mut a, mut d, mut sf) = (Vec::new(), Vec::new(), simd::Filter::new(&c));
                 for blk in 0..400i64 {
-                    simd::filter_seeds(&c, b.wrapping_add(256 * blk), n, &mut a);
+                    sf.run(b.wrapping_add(256 * blk), n, &mut a);
                     filter_seeds_scalar(&c, b.wrapping_add(256 * blk), n, &mut d);
                 }
                 assert!(a == d, "from {b}, blocks of {n}: {} seeds vs {}", a.len(), d.len());
@@ -1797,15 +1874,22 @@ mod tests {
         // seed ^ SILVER + GOLDEN at 2^30 - 235 mod 2^30 for the run's first seed: the run crosses
         let l0 = (1u64 << 30).wrapping_sub(235).wrapping_sub(GOLDEN) & ((1 << 30) - 1);
         let edge = ((l0 ^ SILVER) & !255) as i64;
-        assert!(simd::first_aligned(&k, edge, &mut [0; 264]).is_none());
+        assert!(simd::first_aligned(&k, edge, &mut [0; 264], &mut [0; 264], &mut [0; 264]).is_none());
         let (mut runs, mut passed) = (0, 0);
+        let mut sf = simd::Filter::new(&c);
         for b in [0i64, 135200000000, 1 << 40, -256 * 200, i64::MAX - 255 - 256 * 400, edge - 256 * 200] {
             for blk in 0..400i64 {
                 let s = b.wrapping_add(256 * blk);
                 let mut want: Vec<i64> = (0..256).map(|i| s.wrapping_add(i)).filter(|&x| c.first(x) < MAX_SCORE).collect();
-                let mut cand = [0i64; 264];
-                if let Some((n, cx)) = simd::first_aligned(&k, s, &mut cand) {
+                let (mut cand, mut ca, mut cb) = ([0i64; 264], [0i64; 264], [0i64; 264]);
+                if let Some((n, cx)) = simd::first_aligned(&k, s, &mut cand, &mut ca, &mut cb) {
                     let mut got: Vec<i64> = cand[..n].iter().map(|&t| t ^ cx as i64).collect();
+                    // each with the random after its first draw
+                    for (i, &x) in got.iter().enumerate() {
+                        let mut r = c.noise(x);
+                        r.long();
+                        assert_eq!(r.0, (ca[i] as u64, cb[i] as u64), "seed {x}: the random after the first draw");
+                    }
                     got.sort();
                     want.sort();
                     assert!(got == want, "from {s}: {} seeds vs {}", got.len(), want.len());
@@ -1813,7 +1897,7 @@ mod tests {
                     passed += n;
                 }
                 let (mut a, mut d) = (Vec::new(), Vec::new());
-                simd::filter_seeds(&c, s, 256, &mut a);
+                sf.run(s, 256, &mut a);
                 filter_seeds_scalar(&c, s, 256, &mut d);
                 a.sort();
                 assert!(a == d, "from {s}: {} seeds vs {}", a.len(), d.len());

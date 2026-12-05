@@ -749,8 +749,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 |---|---|
 | `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below) | 31.6 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 24.7 billion |
-| the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with the row above | 23.4 billion |
+| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 25.9 billion |
+| the same at 0cb559d5 (before the second term from the first's random), in turn with the row above | 23.5 billion |
+| the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with 668822ff at 24.7 | 23.4 billion |
 | the same at ec5fc28b (sampling by columns), in turn with 7a2ecf87 at 23.6 | 21.0 billion |
 | the same at 483dd618, in turn with the two above | 19.3 billion |
 | `mushroom commission` at 668822ff on a search box's EPYC 9D64 (Zen 4, 174 threads, its host loaded), chunk 957 | 17.65 billion |
@@ -771,7 +772,14 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   256 seeds from a multiple of 256 go in another order (`simd::first_aligned`): there `mix13`'s
   first shift is one constant K, so its first product is t m1 for t = seed ^ SILVER ^ K, 256
   consecutive values whose products come by additions, and the second `mix13`'s first shift is
-  one constant too: 4 fewer of the 62 instructions, 6% more seeds a second on the 9D25;
+  one constant too: 4 fewer of the 62 instructions, 6% more seeds a second on the 9D25. One
+  thread of it alone waits on its chains (on the 9D25 a second on the core's other SMT thread runs
+  as fast beside it); the two together use the core's width (4 vector operations a cycle, its
+  shifts, rotates and `vpmullq` 2 a cycle between them), so only fewer instructions help. The
+  first pass keeps, beside each seed it passes (the same `vpcompressq`), the random after fork A's
+  first draw, and the second term goes on from it instead of from the seed (about 29 of its 80
+  instructions), its keys and buffers kept by the thread instead of cleared and rebuilt every 256
+  seeds: the seed filter 1.17 times as fast, the search 1.07 times;
 - the window scoring also keeps the centre's column sums in ninths as bytes: a saturating byte
   sum, 64 windows at a time, keeps every window past -12 (the bound is in `simd::NINTHS`) and
   floats are read only where one passes: 630 billion windows a second, against 590. The 12.5% of
