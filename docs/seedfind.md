@@ -751,8 +751,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 | the same at 8819f808 (before gv1's queue of flagged words), in turn with the row above | 32.6 billion |
 | the same at 30397a63 (before count01c's rows by halves), in turn with 795b6d4e at 32.7 | 31.7 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 28.4 billion |
-| the same at 795b6d4e (before the lattice offsets by `vpermi2b`), in turn with the row above | 28.0 billion |
+| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 29.9 billion |
+| the same at deaed005 (before the tables 8 seeds at a time), in turn with the row above | 29.5 billion |
+| the same at 795b6d4e (before the lattice offsets by `vpermi2b`), in turn with 8819f808 at 28.4 | 28.0 billion |
 | the same at 0cb559d5 (before the second term from the first's random), in turn with 30397a63 at 25.9 | 23.5 billion |
 | the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with 668822ff at 24.7 | 23.4 billion |
 | the same at ec5fc28b (sampling by columns), in turn with 7a2ecf87 at 23.6 | 21.0 billion |
@@ -783,6 +784,11 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   first draw, and the second term goes on from it instead of from the seed (about 29 of its 80
   instructions), its keys and buffers kept by the thread instead of cleared and rebuilt every 256
   seeds: the seed filter 1.17 times as fast, the search 1.07 times;
+- the seeds past the filter get their forks and octave -9 and -8 A tables 8 at a time
+  (`simd::tabs8`): the 16 shuffles' draws in vectors, a lane a seed (`Rng::int`'s product by
+  `vpmuludq`), the swaps one by one; a seed whose draws reach `Rng::int`'s rejection test (about
+  1 in 60,000) has its lane's tables built alone: init_seeds 1.6 times as fast, the search 1.009
+  times on the 9D25;
 - the window scoring also keeps the centre's column sums in ninths as bytes: a saturating byte
   sum, 64 windows at a time, keeps every window past -12 (the bound is in `simd::NINTHS`) and
   floats are read only where one passes: 630 billion windows a second, against 590. The 12.5% of

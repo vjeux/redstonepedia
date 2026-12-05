@@ -799,6 +799,68 @@ mod simd {
         }
     }
 
+    /// `tabs8`'s result: per seed its forks (A, B) and its octave -9 and -8 A tables.
+    pub type Tabs8 = ([[(u64, u64); 2]; 8], [[Tab; 2]; 8]);
+
+    /// Eight seeds' forks (`Config::forks`) and octave -9 and -8 A tables
+    /// (`Tab::many(forks[0], [oct[0], oct[1]])`) at once: the 16 shuffles' draws 8 at a time in
+    /// vectors, each lane its own random (`Rng::long` as `out` then `step`, `Rng::int`'s product of
+    /// the low 32 bits by `vpmuludq`), the swaps one by one. `Rng::int` draws again only where the
+    /// product's low 32 bits are below the bound (about 1 seed in 60,000 reaches that test): such a
+    /// seed's lane is dropped and its tables built by `Tab::many`, so every table is that of
+    /// `Tab::many`.
+    pub fn tabs8(c: &Config, k: &Keys, seeds: &[i64; 8]) -> Tabs8 {
+        unsafe {
+            let s = _mm512_loadu_si512(seeds.as_ptr() as *const _);
+            let (a, n) = fork(k.noise(s));
+            let (b, _) = fork(n);
+            let mut fk = [[0u64; 8]; 4];
+            for (f, v) in fk.iter_mut().zip([a.0, a.1, b.0, b.1]) {
+                _mm512_storeu_si512(f.as_mut_ptr() as *mut _, v);
+            }
+            let forks: [[(u64, u64); 2]; 8] = std::array::from_fn(|l| [(fk[0][l], fk[1][l]), (fk[2][l], fk[3][l])]);
+            let v = |x: u64| _mm512_set1_epi64(x as i64);
+            let mut rs: [(__m512i, __m512i); 2] = std::array::from_fn(|o| (_mm512_xor_si512(a.0, v(c.oct[o].0)), _mm512_xor_si512(a.1, v(c.oct[o].1))));
+            // the offsets: 3 floats each, (long >> 40) 2^-24 then 256 as `Rng::float` and `many`
+            let mut o = [[[0f32; 8]; 3]; 2];
+            for (r, oo) in rs.iter_mut().zip(o.iter_mut()) {
+                for d in oo.iter_mut() {
+                    let l = out(*r);
+                    *r = step(*r);
+                    let f = _mm256_mul_ps(_mm512_cvtepi64_ps(_mm512_srli_epi64::<40>(l)), _mm256_set1_ps(5.960_464_5e-8));
+                    _mm256_storeu_ps(d.as_mut_ptr(), _mm256_mul_ps(f, _mm256_set1_ps(256.0)));
+                }
+            }
+            // tables 0..8 the seeds' octave -9, 8..16 their octave -8
+            let mut p = [[0u8; 256]; 16];
+            for t in p.iter_mut() {
+                *t = std::array::from_fn(|i| i as u8);
+            }
+            let (lo32, mut bad) = (v(0xFFFF_FFFF), 0u8);
+            let mut js = [0u64; 16];
+            for i in 0..256usize {
+                let bound = v((256 - i) as u64);
+                for (r, j) in rs.iter_mut().zip(js.as_chunks_mut::<8>().0) {
+                    let m = _mm512_mul_epu32(out(*r), bound);
+                    *r = step(*r);
+                    bad |= _mm512_cmplt_epu64_mask(_mm512_and_si512(m, lo32), bound);
+                    _mm512_storeu_si512(j.as_mut_ptr() as *mut _, _mm512_srli_epi64::<32>(m));
+                }
+                for (t, &j) in p.iter_mut().zip(&js) {
+                    // i + j < 256 (j < 256 - i): the mask only tells the compiler
+                    t.swap(i, (i + j as usize) & 255);
+                }
+            }
+            let mut tabs: [[Tab; 2]; 8] = std::array::from_fn(|l| [Tab { p: p[l], o: [o[0][0][l], o[0][1][l], o[0][2][l]] }, Tab { p: p[8 + l], o: [o[1][0][l], o[1][1][l], o[1][2][l]] }]);
+            while bad != 0 {
+                let l = bad.trailing_zeros() as usize;
+                bad &= bad - 1;
+                tabs[l] = Tab::many(forks[l][0], [c.oct[0], c.oct[1]]);
+            }
+            (forks, tabs)
+        }
+    }
+
     /// The centre's column sums in ninths, as bytes (`conv`): prefilters that keep every window
     /// whose float centre passes. The kernels' entries are all at most 0 (`kernels_are_penalties`),
     /// so each column sum is too, down to -12.01; each byte is within 0.5 of nine times its float
@@ -1435,18 +1497,36 @@ impl Worker<'_> {
     /// A seed past `filter_seeds`, through the other stages.
     fn seed(&mut self, seed: i64) {
         self.t = Instant::now();
-        let (mut a, mut b) = (std::mem::take(&mut self.a), std::mem::take(&mut self.b));
-        self.stages(seed, &mut a, &mut b);
-        (self.a, self.b) = (a, b);
-    }
-
-    fn stages(&mut self, seed: i64, a: &mut Vec<(i32, i32)>, b: &mut Vec<(i32, i32)>) {
         let c = self.c;
         let f = c.forks(seed);
         // octave -8's table too: nearly every seed past the filter has windows to sample
         [self.tabs[0], self.tabs[2]] = Tab::many(f[0], [c.oct[0], c.oct[1]]);
         self.count(1, 1, 1);
         self.lap(1);
+        let (mut a, mut b) = (std::mem::take(&mut self.a), std::mem::take(&mut self.b));
+        self.stages(seed, f, &mut a, &mut b);
+        (self.a, self.b) = (a, b);
+    }
+
+    /// Eight seeds (`seed`), in order, their forks and A tables built at once (`simd::tabs8`).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    fn seeds8(&mut self, k: &simd::Keys, s: &[i64; 8]) {
+        self.t = Instant::now();
+        let (forks, tabs) = simd::tabs8(self.c, k, s);
+        self.count(1, 8, 8);
+        self.lap(1);
+        let (mut a, mut b) = (std::mem::take(&mut self.a), std::mem::take(&mut self.b));
+        for ((&seed, f), t) in s.iter().zip(forks).zip(tabs) {
+            [self.tabs[0], self.tabs[2]] = t;
+            self.stages(seed, f, &mut a, &mut b);
+        }
+        (self.a, self.b) = (a, b);
+    }
+
+    /// A seed's stages after `init_seeds`: its forks `f`, its A tables (octaves -9, -8) in
+    /// `tabs[0]` and `tabs[2]`.
+    fn stages(&mut self, seed: i64, f: [(u64, u64); 2], a: &mut Vec<(i32, i32)>, b: &mut Vec<(i32, i32)>) {
+        let c = self.c;
         self.conv.set(&self.tabs[0], &kernels::A);
         a.clear();
         gradvecs1(&self.tabs[0], &self.conv, a);
@@ -1595,6 +1675,8 @@ pub fn search(base: i64, n: u64, threads: usize) -> Report {
                     let mut w = Worker { c: &c, tabs: Box::new([Tab::default(); 18]), conv: Conv::default(), st: [[0; 3]; 14], found: Vec::new(), a: Vec::new(), b: Vec::new(), t: Instant::now() };
                     let mut kept = Vec::new();
                     let mut sf = SeedFilter::new(&c);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+                    let keys = simd::Keys::new(&c);
                     loop {
                         let lo = next.fetch_add(1, Ordering::Relaxed) * BLOCK;
                         if lo >= n {
@@ -1614,7 +1696,18 @@ pub fn search(base: i64, n: u64, threads: usize) -> Report {
                         w.st[0][0] += hi - lo;
                         w.st[0][1] += kept.len() as u64;
                         w.st[0][2] += t.elapsed().as_nanos() as u64;
-                        for &seed in &kept {
+                        // eight at a time (`Worker::seeds8`), in order; the rest one by one
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+                        let rest = {
+                            let (groups, rest) = kept.as_chunks::<8>();
+                            for s in groups {
+                                w.seeds8(&keys, s);
+                            }
+                            rest
+                        };
+                        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi")))]
+                        let rest = &kept[..];
+                        for &seed in rest {
                             w.seed(seed);
                         }
                     }
@@ -1682,6 +1775,54 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    /// Whether `Tab::many(forks(seed)[0], [oct[0], oct[1]])`'s shuffles reach `Rng::int`'s
+    /// rejection test (a product's low 32 bits below the bound).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    fn reaches_int_test(c: &Config, seed: i64) -> bool {
+        let f = c.forks(seed)[0];
+        [c.oct[0], c.oct[1]].iter().any(|name| {
+            let mut r = Rng((f.0 ^ name.0, f.1 ^ name.1));
+            for _ in 0..3 {
+                r.long();
+            }
+            (0..256u64).any(|i| {
+                let b = 256 - i;
+                ((r.long() as u32 as u64) * b) & 0xFFFF_FFFF < b
+            })
+        })
+    }
+
+    /// `simd::tabs8` gives `Config::forks`'s forks and `Tab::many`'s tables: 8,000 seeds' (groups
+    /// of 8 from 4 bases), and groups holding the first seeds from 135,200,000,001 whose shuffles
+    /// reach `Rng::int`'s rejection test (their lanes are rebuilt by `Tab::many`).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
+    #[test]
+    fn its_vector_tables_are_its_scalar_ones() {
+        let c = Config::default();
+        let k = simd::Keys::new(&c);
+        let check = |s: [i64; 8]| {
+            let (forks, tabs) = simd::tabs8(&c, &k, &s);
+            for l in 0..8 {
+                let f = c.forks(s[l]);
+                assert_eq!(forks[l], f, "seed {}", s[l]);
+                let t = Tab::many(f[0], [c.oct[0], c.oct[1]]);
+                for o in 0..2 {
+                    assert!(tabs[l][o].p == t[o].p && tabs[l][o].o.map(f32::to_bits) == t[o].o.map(f32::to_bits), "seed {}, octave {}", s[l], o as i32 - 9);
+                }
+            }
+        };
+        for b in [1i64, 135200000001, -9149722601043664674, i64::MAX - 8000] {
+            for g in 0..250i64 {
+                check(std::array::from_fn(|l| b.wrapping_add(8 * g + l as i64)));
+            }
+        }
+        let hits: Vec<i64> = (135200000001i64..135200000001 + 2_000_000).filter(|&s| reaches_int_test(&c, s)).take(4).collect();
+        assert!(hits.len() == 4, "{hits:?}");
+        for &h in &hits {
+            check(std::array::from_fn(|l| if l == 3 { h } else { h + 1000 + l as i64 }));
+        }
+    }
+
     /// `simd::lattice` is the scalar `lattice`, for 2,000 seeds' octave -9 A tables.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl", target_feature = "avx512vbmi"))]
     #[test]
