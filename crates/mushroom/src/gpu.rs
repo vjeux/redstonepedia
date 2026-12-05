@@ -950,13 +950,14 @@ fn pipe(l: &Lane, ka: &Buf<f32>, kb: &Buf<f32>, base: i64, n: u64, src: Src, tx:
 /// `commission::search` with the stages through `filter_2_01b` on the GPU, batches of 2^32
 /// seeds on `GPU_PIPES` (default 3) pipelines at once, each its own stream (one's seed filter
 /// keeps the ALU pipe busy while another's later stages use the FMA pipe and shared memory); the
-/// CPU's seed filter on `GPU_CPU_FILTER` (default `threads` - 5) workers taking blocks of the same
+/// CPU's seed filter on `GPU_CPU_FILTER` (default `threads` - 10: 12 of the A100 box's 22, the
+/// best of 12, 14, 17 and 19 measured) workers taking blocks of the same
 /// range, their seeds through one more pipeline; and the rest on `threads` - 1 CPU threads beside
 /// them: the same stage counts and finds (`check_search`). Stage times are the pipelines' wall
 /// times summed (the CPU tail's in 2a, the workers' filter_seeds in theirs).
 pub fn search(g: &Gpu, base: i64, n: u64, threads: usize) -> Result<crate::commission::Report, String> {
     let pipes: usize = std::env::var("GPU_PIPES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-    let cpu: usize = std::env::var("GPU_CPU_FILTER").ok().and_then(|v| v.parse().ok()).unwrap_or(threads.saturating_sub(5));
+    let cpu: usize = std::env::var("GPU_CPU_FILTER").ok().and_then(|v| v.parse().ok()).unwrap_or(threads.saturating_sub(10));
     let flat = |k: &crate::commission::Kernel| -> Vec<f32> { k.iter().flatten().flatten().flatten().copied().collect() };
     let (ka, kb) = (g.alloc::<f32>(1152)?, g.alloc::<f32>(1152)?);
     g.upload(&ka, &flat(&crate::commission::kernels::A))?;
