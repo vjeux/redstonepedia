@@ -536,6 +536,10 @@ mod sf {
         /// top): from `lo1`, `span1` wide.
         lo1: __m512i,
         span1: __m512i,
+        /// `yo[0]` folded into the step before it (`term_passes`): step(f) ^ yo[0] is
+        /// (rol49(f.0) ^ h ^ (h << 21), rol28(h) ^ yk[1]) for h = f.1 ^ f.0 ^ yk[0], where
+        /// yk[0] ^ (yk[0] << 21) = yo[0].0 and yk[1] = rol28(yk[0]) ^ yo[0].1 (`Keys::new`).
+        yk: [__m512i; 2],
     }
 
     impl Keys {
@@ -552,6 +556,12 @@ mod sf {
                     low24: v(0xFF_FFFF),
                     lo1: v(((1 << 23) - c.span + 1) << 40),
                     span1: v((2 * c.span - 1) << 40),
+                    yk: {
+                        let (ya, yb) = c.yo[0];
+                        // (I + shl21)^-1 = I + shl21 + shl42 + shl63 (shl21 to the 4th is 0)
+                        let k0 = ya ^ (ya << 21) ^ (ya << 42) ^ (ya << 63);
+                        [v(k0), v(k0.rotate_left(28) ^ yb)]
+                    },
                 }
             }
         }
@@ -609,14 +619,32 @@ mod sf {
         }
 
         /// A seed's term from its first draw's y offset (octave -9's in fork `f`, unstepped) below
-        /// `MAX_SCORE`: its 24 bits within `Config::span` of 2^23, by integers.
+        /// `MAX_SCORE`: its 24 bits within `Config::span` of 2^23, by integers. The step's xor with
+        /// `yo[0]` folds into it (`yk`): one operation fewer.
         #[inline(always)]
         fn term_passes(&self, f: (__m512i, __m512i)) -> __mmask8 {
+            unsafe {
+                let h = _mm512_ternarylogic_epi64::<0x96>(f.1, f.0, self.yk[0]);
+                let a = _mm512_ternarylogic_epi64::<0x96>(_mm512_rol_epi64::<49>(f.0), h, _mm512_slli_epi64::<21>(h));
+                let r = out((a, _mm512_xor_si512(_mm512_rol_epi64::<28>(h), self.yk[1])));
+                _mm512_cmplt_epu64_mask(_mm512_sub_epi64(_mm512_slli_epi64::<8>(r), self.lo1), self.span1)
+            }
+        }
+
+        /// `term_passes` as it was before the fold, for the test of the fold.
+        #[cfg(test)]
+        pub fn term_passes_unfolded(&self, f: (__m512i, __m512i)) -> __mmask8 {
             let f = step(f);
             unsafe {
                 let r = out((_mm512_xor_si512(f.0, self.yo[0][0]), _mm512_xor_si512(f.1, self.yo[0][1])));
                 _mm512_cmplt_epu64_mask(_mm512_sub_epi64(_mm512_slli_epi64::<8>(r), self.lo1), self.span1)
             }
+        }
+
+        /// `term_passes` (folded), for the test of the fold.
+        #[cfg(test)]
+        pub fn term_passes_pub(&self, f: (__m512i, __m512i)) -> __mmask8 {
+            self.term_passes(f)
         }
 
         /// `Config::first` below `MAX_SCORE`, 8 seeds (the search takes it with the random after
@@ -2053,6 +2081,37 @@ mod tests {
                 assert!(a == d, "from {b}, blocks of {n}: {} seeds vs {}", a.len(), d.len());
             }
         }
+    }
+
+    /// The first term's test with `yo[0]` folded into its step (`sf::Keys::term_passes`) passes
+    /// exactly where the test after the step and the xor does, on random randoms and on ones
+    /// whose output's 24 bits sit at the span's ends.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512dq", target_feature = "avx512vl"))]
+    #[test]
+    fn the_folded_term_test_is_the_term_test() {
+        use core::arch::x86_64::*;
+        let c = Config::default();
+        let k = sf::Keys::new(&c);
+        let mut x = 0x0123_4567_89AB_CDEFu64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (mut passed, mut all) = (0u32, 0u32);
+        for _ in 0..200_000 {
+            let (a, b): ([u64; 8], [u64; 8]) = (std::array::from_fn(|_| next()), std::array::from_fn(|_| next()));
+            unsafe {
+                let f = (_mm512_loadu_si512(a.as_ptr() as *const _), _mm512_loadu_si512(b.as_ptr() as *const _));
+                let (m0, m1) = (k.term_passes_unfolded(f), k.term_passes_pub(f));
+                assert_eq!(m0, m1, "randoms {a:x?} {b:x?}");
+                passed += m0.count_ones();
+                all += 8;
+            }
+        }
+        // about the first term's pass rate (22%)
+        assert!(passed > all / 6 && passed < all / 3, "{passed} of {all}");
     }
 
     /// `sf::first_aligned` passes the same seeds as `Config::first` (in its own order), on 256

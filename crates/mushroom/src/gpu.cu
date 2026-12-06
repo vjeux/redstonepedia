@@ -17,6 +17,10 @@ struct Keys {
     u64 cont0, cont1;
     u64 yo[6];
     u32 span, pad;
+    // yo[0] folded into the step before it (`stepp_yo`), and octaves 1 and 2's yo xor octave 0's
+    // (`fieldd`), from `Keys::new`
+    u64 yk[2];
+    u64 yd[4];
 };
 
 __device__ __forceinline__ u64 rotl(u64 x, int k) { return (x << k) | (x >> (64 - k)); }
@@ -70,10 +74,22 @@ __device__ __forceinline__ bool near_hi(const Keys& k, u64 out) {
     return (((u32)(out >> 32) - ((1u << 23) - k.span + 1)) << 8) < S;
 }
 
-// a stepped fork's octave i draw's output (`field` takes its 24 bits)
-__device__ __forceinline__ u64 fieldo(const Keys& k, S f, int i) {
-    S s = {f.a ^ k.yo[2 * i], f.b ^ k.yo[2 * i + 1]};
-    return outp(s);
+// A fork's random stepped and xored with octave 0's yo, one xor fewer than `stepp` then the xor:
+// the step is linear over bits, so with h = b ^ a ^ yk0 its a-word gains yk0 ^ (yk0 << 21), which
+// is yo0 (yk0 = (I + shl21)^-1 yo0), and its b-word rotl(yk0, 28), which yk1 = rotl(yk0, 28) ^ yo1
+// turns into yo1. The queues keep this, octave 0's draw is its `outp`, octaves 1 and 2's `fieldd`.
+__device__ __forceinline__ S stepp_yo(const Keys& k, S s) {
+    u64 h = s.b ^ s.a ^ k.yk[0];
+    S r;
+    r.a = rotl(s.a, 49) ^ h ^ (h << 21);
+    r.b = rotl(h, 28) ^ k.yk[1];
+    return r;
+}
+
+// `field(k, f, i)` for i = 1, 2 from f's `stepp_yo` form fs: f ^ yo_i is fs ^ (yo_i ^ yo_0)
+__device__ __forceinline__ u32 fieldd(const Keys& k, S fs, int i) {
+    S s = {fs.a ^ k.yd[2 * (i - 1)], fs.b ^ k.yd[2 * (i - 1) + 1]};
+    return (u32)(outp(s) >> 32) & 0xFFFFFFu;
 }
 
 // `filter_seeds`: the seeds of base..base + n whose score is below 0.038 into out (count), by
@@ -107,10 +123,11 @@ extern "C" __global__ void seeds(Keys k, i64 base, u64 n, i64* out, u32* count, 
 #define FULL 0xffffffffu
 #define QWARPS 4
 
-// A warp's queues: the seeds past the first term (with the state after fork A and A stepped),
-// and those past the second too (both forks stepped, both first fields). Each pass runs on 32
-// of them at a time, so that no lane idles through a pass most seeds never reach. The first
-// takes two seeds a lane a step (`queue2`), so it holds up to 31 + 64.
+// A warp's queues: the seeds past the first term (with the state after fork A's first draw and
+// fork A stepped, in its `stepp_yo` form), and those past the second too (both forks' `stepp_yo`
+// forms, both first fields). Each pass runs on 32 of them at a time, so that no lane idles
+// through a pass most seeds never reach. The first takes two seeds a lane a step (`queue2`), so
+// it holds up to 31 + 64.
 struct Q1 {
     i64 seed[96];
     u64 s1a[96], s1b[96], faa[96], fab[96];
@@ -130,10 +147,10 @@ __device__ __forceinline__ void pass3(const Keys& k, Q2& q, int n, int c, int la
         S fa = {q.faa[e], q.fab[e]}, fb = {q.fba[e], q.fbb[e]};
         float s = __fmul_rn(0.35f, dist(q.a0[e]));
         s = __fmaf_rn(0.35f, dist(q.b0[e]), s);
-        s = __fmaf_rn(0.11f, dist(field(k, fa, 1)), s);
-        s = __fmaf_rn(0.11f, dist(field(k, fb, 1)), s);
-        s = __fmaf_rn(0.04f, dist(field(k, fa, 2)), s);
-        s = __fmaf_rn(0.04f, dist(field(k, fb, 2)), s);
+        s = __fmaf_rn(0.11f, dist(fieldd(k, fa, 1)), s);
+        s = __fmaf_rn(0.11f, dist(fieldd(k, fb, 1)), s);
+        s = __fmaf_rn(0.04f, dist(fieldd(k, fa, 2)), s);
+        s = __fmaf_rn(0.04f, dist(fieldd(k, fb, 2)), s);
         if (s < 0.038f) {
             u32 j = atomicAdd(count, 1u);
             if (j < cap) out[j] = q.seed[e];
@@ -154,8 +171,8 @@ __device__ __forceinline__ void pass2(const Keys& k, Q1& q1, Q2& q2, int n1, int
         seed = q1.seed[e];
     }
     S s2 = stepp(s1);
-    S fb = stepp(S{outp(s2), outp(stepp(s2))});
-    u64 ob = fieldo(k, fb, 0);
+    S fb = stepp_yo(k, S{outp(s2), outp(stepp(s2))});
+    u64 ob = outp(fb);
     bool p = live && near_hi(k, ob);
     u32 b0 = (u32)(ob >> 32) & 0xFFFFFFu;
     u32 m = __ballot_sync(FULL, p);
@@ -167,7 +184,7 @@ __device__ __forceinline__ void pass2(const Keys& k, Q1& q1, Q2& q2, int n1, int
         q2.fab[at] = fa.b;
         q2.fba[at] = fb.a;
         q2.fbb[at] = fb.b;
-        q2.a0[at] = field(k, fa, 0);
+        q2.a0[at] = (u32)(outp(fa) >> 32) & 0xFFFFFFu;
         q2.b0[at] = b0;
     }
     n2 += __popc(m);
@@ -204,6 +221,7 @@ __device__ __forceinline__ u64 mix13_tail(u64 z) {
 // plus GOLDEN, whose bits past 29 are the run's k2 when pz and pz + 255 agree there.
 struct P1 {
     bool p;
+    // the random after fork A's first draw, and fork A stepped in its `stepp_yo` form
     S s1, fa;
 };
 __device__ __forceinline__ P1 first_run(const Keys& k, int i, u64 z1h, u32 c1lo, u64 pz, u64 k2) {
@@ -213,8 +231,8 @@ __device__ __forceinline__ P1 first_run(const Keys& k, int i, u64 z1h, u32 c1lo,
     S nn = {outp(w) ^ k.cont0, outp(stepp(w)) ^ k.cont1};
     P1 r;
     r.s1 = stepp(nn);
-    r.fa = stepp(S{outp(nn), outp(r.s1)});
-    r.p = near_hi(k, fieldo(k, r.fa, 0));
+    r.fa = stepp_yo(k, S{outp(nn), outp(r.s1)});
+    r.p = near_hi(k, outp(r.fa));
     return r;
 }
 
@@ -283,8 +301,8 @@ extern "C" __global__ void __launch_bounds__(QWARPS * 32) seeds_q(Keys k, i64 ba
             i64 seed = s0 + i;
             S nn = noise(k, seed);
             S s1 = stepp(nn);
-            S fa = stepp(S{outp(nn), outp(s1)});
-            bool p = valid && near_hi(k, fieldo(k, fa, 0));
+            S fa = stepp_yo(k, S{outp(nn), outp(s1)});
+            bool p = valid && near_hi(k, outp(fa));
             u32 m = __ballot_sync(FULL, p);
             if (p) {
                 int at = n1 + __popc(m & below(lane));

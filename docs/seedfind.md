@@ -747,16 +747,18 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 36.6 billion |
-| the same at 07c5a548 (before the folded first test and `count01c`'s shared z data), in turn with the row above | 35.0 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 36.9 billion |
+| the same at 41f14fa9 (before the y offset folded into the step), in turn with the row above | 36.4 billion |
+| the same at 07c5a548 (before the folded first test and `count01c`'s shared z data), in turn with 41f14fa9 at 36.6 | 35.0 billion |
 | the same at 8efa3fdd (before the seed filter's run constants), in turn with 07c5a548 at 35.0 | 34.2 billion |
 | the same at 6e6a10ee (17 Xeon workers rather than 12), in turn with 9a8ca36b at 34.4 | 34.1 billion |
 | the same at 62c72432 (before the box's Xeon filtering seeds beside it), in turn with 6e6a10ee at 34.1 | 33.1 billion |
 | the same at 8819f808 (before gv1's queue of flagged words), in turn with deaed005 at 33.0 | 32.6 billion |
 | the same at 30397a63 (before count01c's rows by halves), in turn with 795b6d4e at 32.7 | 31.7 billion |
 | COMMISSION on an A100 (80 GB) | 20.3 billion |
-| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 29.9 billion |
-| the same at deaed005 (before the tables 8 seeds at a time), in turn with the row above | 29.5 billion |
+| `mushroom commission` on the 160-thread EPYC 9D25 (Zen 5), tuned for the CPU (below) | 28.81 billion |
+| the same at 41f14fa9 (before the y offset folded into the step), in turn with the row above | 28.77 billion |
+| the same at deaed005 (before the tables 8 seeds at a time), in turn with 62c72432 at 29.9 | 29.5 billion |
 | the same at 795b6d4e (before the lattice offsets by `vpermi2b`), in turn with 8819f808 at 28.4 | 28.0 billion |
 | the same at 0cb559d5 (before the second term from the first's random), in turn with 30397a63 at 25.9 | 23.5 billion |
 | the same at 7a2ecf87 (before the rows' z by vectors), same box, in turn with 668822ff at 24.7 | 23.4 billion |
@@ -788,6 +790,12 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   first draw, and the second term goes on from it instead of from the seed (about 29 of its 80
   instructions), its keys and buffers kept by the thread instead of cleared and rebuilt every 256
   seeds: the seed filter 1.17 times as fast, the search 1.07 times;
+- each term's test folds its draw's xor with octave 0's y offset into the step before it
+  (`sf::Keys::yk`; the step is linear over bits, so with h = b ^ a ^ K, for K ^ (K << 21) the
+  offset's first word, the step's first word comes out xored, and a second constant turns its
+  second word's xor into the offset's second word): a vector operation fewer a term for 8 seeds,
+  the search 1.008 times as fast on the 9D25 (8 rounds of 20 billion in turn with 41f14fa9) and
+  1.006 times on a search box's 9D64 (10 rounds; the seed filter 563 ms to 555);
 - the seeds past the filter get their forks and octave -9 and -8 A tables 8 at a time
   (`simd::tabs8`): the 16 shuffles' draws in vectors, a lane a seed (`Rng::int`'s product by
   `vpmuludq`), the swaps one by one; a seed whose draws reach `Rng::int`'s rejection test (about
@@ -850,12 +858,16 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   is taken only by warps whose 32 runs are all valid (the one warp a launch that straddles the
   end takes the plain loop), so no lane tests its validity a seed: 116 instructions a seed.
   With `count01c`'s z data below, 1.044 times as fast as 07c5a548 on the A100 (5 rounds of 2^38
-  in turn; 1.022 for these two alone, 1.012 for the z data alone, in turn with 07c5a548).
-  Moving rotations or shifts onto the FMA pipe instead (by 32-bit multiply-adds, exact) was
-  measured slower in every mix (0.956 to 0.991): the kernel waits on its issue slots, not on the
-  ALU pipe alone, so only fewer instructions help; and `filter_gradvecs_2` with a thread per x
-  place and its offsets in registers (38 instructions a place to 18) gained 0.1%, its time hidden
-  by the other pipelines;
+  in turn; 1.022 for these two alone, 1.012 for the z data alone, in turn with 07c5a548). The
+  y offset's xor folds into the step before each term's test as on the CPU (`stepp_yo`), the
+  queues keep that form, and the score's octave 1 and 2 fields take their offsets xored with
+  octave 0's (`fieldd`): 114 instructions a seed, 1.012 times as fast as 41f14fa9 on the A100
+  (5 rounds of 2^38 in turn). Nsight on 41f14fa9's seed kernel: its ALU pipe 85% busy, its issue
+  slots 69%, its FMA pipe 32%. Moving rotations or shifts onto the FMA pipe instead (by 32-bit
+  multiply-adds, exact) was still measured slower in every mix (0.956 to 0.993, the last one for
+  one: the 64-bit shifts' high words by IMAD.HI), so only fewer instructions help; and
+  `filter_gradvecs_2` with a thread per x place and its offsets in registers (38 instructions a
+  place to 18) gained 0.1%, its time hidden by the other pipelines;
 - the window scoring by the centre's four columns in 5 bits each (q = max(floor(2 c), -31), four
   windows a word, in four copies shifted by a byte so every read is aligned; a window passing the
   float centre test has a q sum of at least -28, the bound beside `quant`), each lane noting the

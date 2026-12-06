@@ -372,12 +372,26 @@ pub struct Keys {
     pub yo: [u64; 6],
     pub span: u32,
     pub pad: u32,
+    /// `yo[0]` folded into the step before it (`stepp_yo`), as the CPU's `sf::Keys::yk`
+    pub yk: [u64; 2],
+    /// octaves 1 and 2's `yo` xor octave 0's (`fieldd`)
+    pub yd: [u64; 4],
 }
 
 impl Keys {
     pub fn new(c: &crate::commission::Config) -> Keys {
         let (cont, yo, span) = c.keys();
-        Keys { cont: [cont.0, cont.1], yo: [yo[0].0, yo[0].1, yo[1].0, yo[1].1, yo[2].0, yo[2].1], span: span as u32, pad: 0 }
+        let (ya, yb) = yo[0];
+        // (I + shl21)^-1 = I + shl21 + shl42 + shl63 (shl21 to the 4th is 0)
+        let k0 = ya ^ (ya << 21) ^ (ya << 42) ^ (ya << 63);
+        Keys {
+            cont: [cont.0, cont.1],
+            yo: [yo[0].0, yo[0].1, yo[1].0, yo[1].1, yo[2].0, yo[2].1],
+            span: span as u32,
+            pad: 0,
+            yk: [k0, k0.rotate_left(28) ^ yb],
+            yd: [yo[1].0 ^ ya, yo[1].1 ^ yb, yo[2].0 ^ ya, yo[2].1 ^ yb],
+        }
     }
 }
 
