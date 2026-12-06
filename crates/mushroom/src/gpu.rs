@@ -13,6 +13,7 @@ unsafe extern "C" {
 }
 
 const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
 
 /// A kernel's arguments: the addresses of the values given (kept alive by the caller).
 macro_rules! args {
@@ -293,8 +294,36 @@ impl Gpu {
     }
 }
 
+/// NVRTC opens its builtins (`libnvrtc-builtins.so.12.N`) by name when it compiles, which fails
+/// ("failed to open libnvrtc-builtins.so.12.8") on a box where CUDA's lib64 is not on the loader's
+/// path (`cuda-nvrtc-12-8` installed without the devel packages' ld.so.conf entries). Loaded first
+/// from their directories (`RTLD_GLOBAL`), they are found by soname among the loaded objects.
+fn preload_builtins() {
+    let mut done: Vec<String> = Vec::new();
+    for dir in ["/usr/local/cuda-12.8/lib64", "/usr/local/cuda-12/lib64", "/usr/local/cuda/lib64"] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(n) = name.to_str() else { continue };
+            if is_builtins_soname(n) && !done.iter().any(|d| d == n) {
+                let c = CString::new(format!("{dir}/{n}")).unwrap();
+                if !unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) }.is_null() {
+                    done.push(n.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Whether `name` is the file of a builtins soname NVRTC 12 opens: libnvrtc-builtins.so.12.N, N
+/// digits (not the fully versioned file, the unversioned link, the .alt flavor or CUDA 13's)
+fn is_builtins_soname(name: &str) -> bool {
+    name.strip_prefix("libnvrtc-builtins.so.12.").is_some_and(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `SOURCE` to PTX by NVRTC with `arch` (`--gpu-architecture=compute_XY`).
 fn compile(arch: &str) -> Result<Vec<u8>, String> {
+    preload_builtins();
     let lib = Lib::open(&["libnvrtc.so.12", "libnvrtc.so", "/usr/local/cuda/lib64/libnvrtc.so.12", "/usr/local/cuda-12.8/lib64/libnvrtc.so.12"])?;
     type Create = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int;
     type Compile = unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int;
@@ -1123,5 +1152,20 @@ pub fn check_search(g: &Gpu, base: i64, n: u64) -> Result<String, String> {
         Ok(msg)
     } else {
         Err(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_builtins_soname;
+
+    #[test]
+    fn the_builtins_preloaded_are_the_soname_files_of_cuda_12() {
+        // the names in a CUDA 12.8 lib64 next to CUDA 13's
+        assert!(is_builtins_soname("libnvrtc-builtins.so.12.8"));
+        assert!(is_builtins_soname("libnvrtc-builtins.so.12.10"));
+        for other in ["libnvrtc-builtins.so.12.8.93", "libnvrtc-builtins.so", "libnvrtc-builtins.so.12.", "libnvrtc-builtins.alt.so.12.8", "libnvrtc-builtins.so.13.0", "libnvrtc-builtins_static.a", "libnvrtc.so.12"] {
+            assert!(!is_builtins_soname(other), "{other}");
+        }
     }
 }
