@@ -760,40 +760,88 @@ mod sf {
         t
     };
 
+    /// `first_aligned`'s products for the second `mix13` input's low byte: lane l of step g holds
+    /// (((GOLDEN + 8 g + l) mod 256) ^ k) M1 for k the low byte of the runs' shift term, which
+    /// changes once in 2^22 runs (`for_shift` rebuilds them then).
+    #[repr(C, align(64))]
+    pub struct Tt2 {
+        t: [[u64; 8]; 32],
+        k: u64,
+    }
+
+    impl Default for Tt2 {
+        fn default() -> Tt2 {
+            Tt2 { t: [[0; 8]; 32], k: u64::MAX }
+        }
+    }
+
+    impl Tt2 {
+        #[inline(always)]
+        fn for_shift(&mut self, k: u64) {
+            if self.k != k {
+                for (g, row) in self.t.iter_mut().enumerate() {
+                    for (l, x) in row.iter_mut().enumerate() {
+                        let lo = super::GOLDEN.wrapping_add(8 * g as u64 + l as u64) & 255;
+                        *x = (lo ^ k).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    }
+                }
+                self.k = k;
+            }
+        }
+    }
+
     /// The first terms of the 256 seeds from `s` (a multiple of 256), in the order of the low
     /// byte v of lo = seed ^ SILVER (lane l of step m: v = 8 m + l). Within them `mix13`'s first
     /// shift, lo >> 30, is one constant K, so the first `mix13`'s input lo ^ K is Z + (v ^ K's low
     /// byte) for Z = (lo less its low byte) ^ (K less its own), and its product by M1 is
     /// R + 8 (m ^ k) M1 for R = (Z + (l ^ K % 8)) M1 (a vector a run) and k = K's low byte / 8: one
     /// addition of a `T8M1` entry. The second's input, e = lo + GOLDEN, runs over 256 consecutive
-    /// values (one addition a step), and its first shift is one constant too unless they cross a
-    /// multiple of 2^30 (then `None`). The candidates e of the seeds that pass (`dec`) into `cand`,
-    /// with the randoms the second term starts from (`first_and_state`) in `ca` and `cb`; their
-    /// count.
-    pub fn first_aligned(k: &Keys, s: i64, cand: &mut [i64; 256 + 8], ca: &mut [i64; 256 + 8], cb: &mut [i64; 256 + 8]) -> Option<usize> {
+    /// values, and its first shift is one constant K2 too unless they cross a multiple of 2^30
+    /// (then `None`): e ^ K2 is (E ^ K2's high part) + (e's low byte ^ K2's), E = e less its low
+    /// byte (z0 = lh + GOLDEN's, or that plus 256 for the lanes past the carry out of the low
+    /// byte), so its product by M1 is one of two constants a run plus an entry of `Tt2` (for K2's
+    /// low byte): one addition, not an xor and a product. The candidates e of the seeds that pass
+    /// (`dec`) into `cand`, with the randoms the second term starts from (`first_and_state`) in
+    /// `ca` and `cb`; their count.
+    pub fn first_aligned(k: &Keys, tt: &mut Tt2, s: i64, cand: &mut [i64; 256 + 8], ca: &mut [i64; 256 + 8], cb: &mut [i64; 256 + 8]) -> Option<usize> {
+        const M1: u64 = 0xBF58_476D_1CE4_E5B9;
         let lh = (s as u64 ^ super::SILVER) & !255;
         let kk = lh >> 30;
         let z0 = lh.wrapping_add(super::GOLDEN);
         if z0 >> 30 != z0.wrapping_add(255) >> 30 {
             return None;
         }
+        let k2 = z0 >> 30;
+        tt.for_shift(k2 & 255);
+        let tt = &*tt;
+        let zh = z0 & !255;
+        let (a0, a1) = ((zh ^ (k2 & !255)).wrapping_mul(M1), (zh.wrapping_add(256) ^ (k2 & !255)).wrapping_mul(M1));
+        // the lanes 8 g + l at or past gc carry into E (e's low byte past 255)
+        let gc = (256 - (super::GOLDEN & 255)) as usize;
         let mut nc = 0;
         unsafe {
             let v = |x: u64| _mm512_set1_epi64(x as i64);
             let lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
-            let k2 = v(z0 >> 30);
             let r = _mm512_mullo_epi64(_mm512_add_epi64(v(lh ^ (kk & !255)), _mm512_xor_si512(lanes, v(kk & 7))), k.m1);
             let kq = (kk as usize & 255) >> 3;
             let mut e = _mm512_add_epi64(v(z0), lanes);
-            for g in 0..32usize {
+            let (b0, b1) = (v(a0), v(a1));
+            let mut step = |g: usize, base: __m512i| {
                 let y = _mm512_add_epi64(r, _mm512_set1_epi64(T8M1[(g ^ kq) & 31] as i64));
-                let w = (k.mix_tail(y), k.mix_tail(_mm512_mullo_epi64(_mm512_xor_si512(e, k2), k.m1)));
-                let (m, s1) = k.first_and_state(k.noise_of(w));
+                let y2 = _mm512_add_epi64(base, _mm512_load_si512(tt.t[g].as_ptr() as *const _));
+                let (m, s1) = k.first_and_state(k.noise_of((k.mix_tail(y), k.mix_tail(y2))));
                 _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, e));
                 _mm512_storeu_si512(ca[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.0));
                 _mm512_storeu_si512(cb[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.1));
                 nc += m.count_ones() as usize;
                 e = _mm512_add_epi64(e, v(8));
+            };
+            for g in 0..gc / 8 {
+                step(g, b0);
+            }
+            for g in gc / 8..32 {
+                let carry: __mmask8 = if 8 * g >= gc { 0xFF } else { 0xFFu8 << (gc - 8 * g) };
+                step(g, _mm512_mask_blend_epi64(carry, b0, b1));
             }
         }
         Some(nc)
@@ -811,6 +859,7 @@ mod sf {
     /// its masks drop.
     pub struct Filter {
         k: Keys,
+        tt2: Tt2,
         cand: [i64; 256 + 8],
         ca: [i64; 256 + 8],
         cb: [i64; 256 + 8],
@@ -819,7 +868,7 @@ mod sf {
 
     impl Filter {
         pub fn new(c: &Config) -> Box<Filter> {
-            Box::new(Filter { k: Keys::new(c), cand: [0; 264], ca: [0; 264], cb: [0; 264], cand2: [0; 264] })
+            Box::new(Filter { k: Keys::new(c), tt2: Tt2::default(), cand: [0; 264], ca: [0; 264], cb: [0; 264], cand2: [0; 264] })
         }
 
         /// `filter_seeds_scalar` 8 seeds at a time: the first terms (`first_aligned` for 256 seeds
@@ -828,8 +877,8 @@ mod sf {
         /// alone from those (a necessary condition), the seeds left packed again, their whole
         /// scores; the same seeds, in the same order unless `first_aligned` took them.
         pub fn run(&mut self, s: i64, n: usize, kept: &mut Vec<i64>) {
-            let Filter { k, cand, ca, cb, cand2 } = self;
-            let aligned = if n == 256 && s & 255 == 0 { first_aligned(k, s, cand, ca, cb) } else { None };
+            let Filter { k, tt2, cand, ca, cb, cand2 } = self;
+            let aligned = if n == 256 && s & 255 == 0 { first_aligned(k, tt2, s, cand, ca, cb) } else { None };
             let nc = aligned.unwrap_or_else(|| {
                 let mut nc = 0;
                 unsafe {
@@ -2174,15 +2223,17 @@ mod tests {
         // seed ^ SILVER + GOLDEN at 2^30 - 235 mod 2^30 for the run's first seed: the run crosses
         let l0 = (1u64 << 30).wrapping_sub(235).wrapping_sub(GOLDEN) & ((1 << 30) - 1);
         let edge = ((l0 ^ SILVER) & !255) as i64;
-        assert!(sf::first_aligned(&k, edge, &mut [0; 264], &mut [0; 264], &mut [0; 264]).is_none());
+        assert!(sf::first_aligned(&k, &mut sf::Tt2::default(), edge, &mut [0; 264], &mut [0; 264], &mut [0; 264]).is_none());
         let (mut runs, mut passed) = (0, 0);
         let mut sf = sf::Filter::new(&c);
+        // one table for every run, as `Filter` keeps it: rebuilt when the shift's low byte moves
+        let mut tt = sf::Tt2::default();
         for b in [0i64, 135200000000, 1 << 40, -256 * 200, i64::MAX - 255 - 256 * 400, edge - 256 * 200] {
             for blk in 0..400i64 {
                 let s = b.wrapping_add(256 * blk);
                 let mut want: Vec<i64> = (0..256).map(|i| s.wrapping_add(i)).filter(|&x| c.first(x) < MAX_SCORE).collect();
                 let (mut cand, mut ca, mut cb) = ([0i64; 264], [0i64; 264], [0i64; 264]);
-                if let Some(n) = sf::first_aligned(&k, s, &mut cand, &mut ca, &mut cb) {
+                if let Some(n) = sf::first_aligned(&k, &mut tt, s, &mut cand, &mut ca, &mut cb) {
                     let mut got: Vec<i64> = cand[..n].iter().map(|&e| sf::dec(e)).collect();
                     // each with the random after its first draw
                     for (i, &x) in got.iter().enumerate() {
