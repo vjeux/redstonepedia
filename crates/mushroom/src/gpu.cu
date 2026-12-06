@@ -107,10 +107,11 @@ extern "C" __global__ void seeds(Keys k, i64 base, u64 n, i64* out, u32* count, 
 
 // A warp's queues: the seeds past the first term (with the state after fork A and A stepped),
 // and those past the second too (both forks stepped, both first fields). Each pass runs on 32
-// of them at a time, so that no lane idles through a pass most seeds never reach.
+// of them at a time, so that no lane idles through a pass most seeds never reach. The first
+// takes two seeds a lane a step (`queue2`), so it holds up to 31 + 64.
 struct Q1 {
-    i64 seed[64];
-    u64 s1a[64], s1b[64], faa[64], fab[64];
+    i64 seed[96];
+    u64 s1a[96], s1b[96], faa[96], fab[96];
 };
 struct Q2 {
     i64 seed[64];
@@ -176,6 +177,75 @@ __device__ __forceinline__ void pass2(const Keys& k, Q1& q1, Q2& q2, int n1, int
     }
 }
 
+// a value the compiler takes as unknown (an empty asm): computed once a run, it stays in its
+// register, where the compiler would otherwise rebuild it from the run's index each seed
+__device__ __forceinline__ u64 opaque64(u64 x) {
+    asm("" : "+l"(x));
+    return x;
+}
+__device__ __forceinline__ u32 opaque32(u32 x) {
+    asm("" : "+r"(x));
+    return x;
+}
+
+// `mix13` after its first xorshift (`seeds_q` applies that a run at a time)
+__device__ __forceinline__ u64 mix13_tail(u64 z) {
+    z = z * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// The first term of seed s0 + i of a run (s0 a multiple of 256), from the run's constants:
+// lo = seed ^ SILVER is l0 ^ i for l0 = s0 ^ SILVER, so lo >> 30 is l0 >> 30 and the first mix13's
+// lo ^ (lo >> 30) is z1h | (i ^ c1lo) (c1 = SILVER ^ (l0 >> 30), z1h = (s0 ^ c1) less its low
+// byte); the second's lo + GOLDEN is pz + (i ^ SILVER's low byte) for pz = l0 less its low byte
+// plus GOLDEN, whose bits past 29 are the run's k2 when pz and pz + 255 agree there.
+struct P1 {
+    bool p;
+    S s1, fa;
+};
+__device__ __forceinline__ P1 first_run(const Keys& k, bool valid, int i, u64 z1h, u32 c1lo, u64 pz, u64 k2) {
+    u64 z1 = z1h | (u64)((u32)i ^ c1lo);
+    u64 z2 = pz + (u64)((u32)i ^ (u32)(SILVER & 255));
+    S w = {mix13_tail(z1), mix13_tail(z2 ^ k2)};
+    S nn = {outp(w) ^ k.cont0, outp(stepp(w)) ^ k.cont1};
+    P1 r;
+    r.s1 = stepp(nn);
+    r.fa = stepp(S{outp(nn), outp(r.s1)});
+    r.p = valid && near_hi(k, fieldo(k, r.fa, 0));
+    return r;
+}
+
+// two seeds a lane past the first term (a, then b) into the warp's first queue, then the queue
+// through `pass2` 32 at a time: one sync and one check a pair of seeds
+__device__ __forceinline__ void queue2(const Keys& k, Q1& q1, Q2& q2, int& n1, int& n2, int lane, const P1& a, i64 sa, const P1& b, i64 sb, i64* out, u32* count, u32 cap) {
+    u32 ma = __ballot_sync(FULL, a.p), mb = __ballot_sync(FULL, b.p);
+    int ca = __popc(ma);
+    if (a.p) {
+        int at = n1 + __popc(ma & below(lane));
+        q1.seed[at] = sa;
+        q1.s1a[at] = a.s1.a;
+        q1.s1b[at] = a.s1.b;
+        q1.faa[at] = a.fa.a;
+        q1.fab[at] = a.fa.b;
+    }
+    if (b.p) {
+        int at = n1 + ca + __popc(mb & below(lane));
+        q1.seed[at] = sb;
+        q1.s1a[at] = b.s1.a;
+        q1.s1b[at] = b.s1.b;
+        q1.faa[at] = b.fa.a;
+        q1.fab[at] = b.fa.b;
+    }
+    n1 += ca + __popc(mb);
+    __syncwarp();
+    while (n1 >= 32) {
+        pass2(k, q1, q2, n1, 32, n2, lane, out, count, cap);
+        n1 -= 32;
+        __syncwarp();
+    }
+}
+
 // `seeds` over `runs` runs of 256 seeds from base (a multiple of 256), each lane its own runs,
 // the passes compacted through the warp's queues
 extern "C" __global__ void __launch_bounds__(QWARPS * 32) seeds_q(Keys k, i64 base, u64 runs, i64* out, u32* count, u32 cap) {
@@ -191,6 +261,23 @@ extern "C" __global__ void __launch_bounds__(QWARPS * 32) seeds_q(Keys k, i64 ba
         u64 r = r0 + lane;
         bool valid = r < runs;
         i64 s0 = base + (i64)(r << 8);
+        // the run's constants (`first_run`); a warp with a run whose pz and pz + 255 differ past
+        // bit 29 (about 1 run in 2^22) takes the loop below
+        u64 l0 = (u64)s0 ^ SILVER;
+        u64 c1 = SILVER ^ (l0 >> 30);
+        u64 z1h = opaque64(((u64)s0 ^ c1) & ~255ULL);
+        u32 c1lo = opaque32((u32)c1 & 255u);
+        u64 pz = opaque64((l0 & ~255ULL) + GOLDEN);
+        u64 k2 = opaque64(pz >> 30);
+        bool runv = opaque32(valid ? 1u : 0u) != 0;
+        if (__all_sync(FULL, !valid || ((pz + 255) >> 30) == k2)) {
+            for (int i = 0; i < 256; i += 2) {
+                P1 a = first_run(k, runv, i, z1h, c1lo, pz, k2);
+                P1 b = first_run(k, runv, i + 1, z1h, c1lo, pz, k2);
+                queue2(k, q1, q2, n1, n2, lane, a, s0 + i, b, s0 + i + 1, out, count, cap);
+            }
+            continue;
+        }
         for (int i = 0; i < 256; i++) {
             i64 seed = s0 + i;
             S nn = noise(k, seed);

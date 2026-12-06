@@ -747,8 +747,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 34.4 billion |
-| the same at 6e6a10ee (17 Xeon workers rather than 12), in turn with the row above | 34.1 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 35.0 billion |
+| the same at 8efa3fdd (before the seed filter's run constants), in turn with the row above | 34.2 billion |
+| the same at 6e6a10ee (17 Xeon workers rather than 12), in turn with 9a8ca36b at 34.4 | 34.1 billion |
 | the same at 62c72432 (before the box's Xeon filtering seeds beside it), in turn with 6e6a10ee at 34.1 | 33.1 billion |
 | the same at 8819f808 (before gv1's queue of flagged words), in turn with deaed005 at 33.0 | 32.6 billion |
 | the same at 30397a63 (before count01c's rows by halves), in turn with 795b6d4e at 32.7 | 31.7 billion |
@@ -836,7 +837,18 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
 - the seed filter in warps whose lanes queue the seeds past each term in shared memory, so the
   second term and the score run on full warps of candidates (45.5 billion seeds a second with
   each lane alone, 60 with the queues; it is the ALU pipe's: 83% busy), each term tested on its
-  draw's output word as the CPU tests it ((h << 8) - L < S, no mask and absolute value);
+  draw's output word as the CPU tests it ((h << 8) - L < S, no mask and absolute value). Within a
+  lane's run of 256 seeds from a multiple of 256 both `mix13` inputs differ only in their low byte,
+  so their first shift is the run's: the first input after it is z1h | (i ^ c1lo) and the second
+  pz + (i ^ 9) xor the run's k2, one constant set a run (`first_run`; the rare warp with a run
+  whose pz + 255 crosses bit 30 takes the plain loop), held in registers through empty asm (the
+  compiler otherwise rebuilt them from the run's index each seed); two seeds a step into the
+  queue (`queue2`). 127 instructions a seed to the first test instead of 136: 1.024 times as
+  fast on the A100 (5 rounds of 2^38 in turn with 8efa3fdd). Moving rotations or shifts onto
+  the FMA pipe instead (by 32-bit multiply-adds, exact) was measured slower in every mix (0.956
+  to 0.991): the kernel waits on its issue slots, not on the ALU pipe alone, so only fewer
+  instructions help; and `filter_gradvecs_2` with a thread per x place and its offsets in
+  registers (38 instructions a place to 18) gained 0.1%, its time hidden by the other pipelines;
 - the window scoring by the centre's four columns in 5 bits each (q = max(floor(2 c), -31), four
   windows a word, in four copies shifted by a byte so every read is aligned; a window passing the
   float centre test has a q sum of at least -28, the bound beside `quant`), each lane noting the
