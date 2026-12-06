@@ -591,7 +591,16 @@ mod sf {
             }
         }
 
-        /// `Config::noise`: the continentalness random of 8 seeds.
+        /// `noise` of the seeds of candidates e = (seed ^ SILVER) + GOLDEN (`dec`): e is the
+        /// second `mix13`'s input.
+        #[inline(always)]
+        fn noise_e(&self, e: __m512i) -> (__m512i, __m512i) {
+            unsafe { self.noise_of((self.mix(_mm512_sub_epi64(e, self.golden)), self.mix(e))) }
+        }
+
+        /// `Config::noise`: the continentalness random of 8 seeds (`simd::tabs8`'s; without VBMI,
+        /// the tests' only).
+        #[cfg_attr(not(any(test, target_feature = "avx512vbmi")), allow(dead_code))]
         #[inline(always)]
         pub fn noise(&self, s: __m512i) -> (__m512i, __m512i) {
             unsafe {
@@ -679,9 +688,22 @@ mod sf {
         }
 
         /// `Config::score` of 8 seeds.
+        #[cfg(test)]
         #[inline(always)]
         pub fn score(&self, s: __m512i) -> __m256 {
-            let (a, n) = fork(self.noise(s));
+            self.score_n(self.noise(s))
+        }
+
+        /// `score` of the seeds of candidates `e` (`dec`).
+        #[inline(always)]
+        pub fn score_e(&self, e: __m512i) -> __m256 {
+            self.score_n(self.noise_e(e))
+        }
+
+        /// `Config::score` from 8 seeds' noise.
+        #[inline(always)]
+        fn score_n(&self, n: (__m512i, __m512i)) -> __m256 {
+            let (a, n) = fork(n);
             let (b, _) = fork(n);
             let (a, b) = (step(a), step(b));
             unsafe {
@@ -720,21 +742,38 @@ mod sf {
         ((a1, a2), step(s))
     }
 
-    /// The first terms of the 256 seeds from `s` (a multiple of 256) in another order. Within them
-    /// `mix13`'s first shift, (seed ^ SILVER) >> 30, is one constant K, so its first product is
-    /// t * m1 for t = seed ^ C (C = SILVER ^ K): t runs over 256 consecutive values, and the
-    /// products by additions. The second `mix13`'s first shift, of seed ^ SILVER + GOLDEN, is one
-    /// constant too unless those 256 values cross a multiple of 2^30 (then `None`). The values t of
-    /// the seeds that pass into `cand`, with the randoms the second term starts from
-    /// (`first_and_state`) in `ca` and `cb`; their count and C.
-    pub fn first_aligned(k: &Keys, s: i64, cand: &mut [i64; 256 + 8], ca: &mut [i64; 256 + 8], cb: &mut [i64; 256 + 8]) -> Option<(usize, u64)> {
-        const M1: u64 = 0xBF58_476D_1CE4_E5B9;
-        let s = s as u64;
-        let kk = (s ^ super::SILVER) >> 30;
-        let cx = super::SILVER ^ kk;
-        let t0 = (s ^ cx) & !255;
-        // seed ^ SILVER + GOLDEN over the 256: from z0 (those of seed ^ SILVER are t ^ K)
-        let z0 = ((t0 ^ kk) & !255).wrapping_add(super::GOLDEN);
+    /// The seed of a candidate e = (seed ^ SILVER) + GOLDEN, as `first_aligned` and
+    /// `Filter::run` keep them (e is the second `mix13`'s input).
+    #[inline(always)]
+    pub fn dec(e: i64) -> i64 {
+        e.wrapping_sub(super::GOLDEN as i64) ^ super::SILVER as i64
+    }
+
+    /// 8 q M1 for q below 32 (`first_aligned`).
+    const T8M1: [u64; 32] = {
+        let mut t = [0u64; 32];
+        let mut q = 0;
+        while q < 32 {
+            t[q] = (8 * q as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            q += 1;
+        }
+        t
+    };
+
+    /// The first terms of the 256 seeds from `s` (a multiple of 256), in the order of the low
+    /// byte v of lo = seed ^ SILVER (lane l of step m: v = 8 m + l). Within them `mix13`'s first
+    /// shift, lo >> 30, is one constant K, so the first `mix13`'s input lo ^ K is Z + (v ^ K's low
+    /// byte) for Z = (lo less its low byte) ^ (K less its own), and its product by M1 is
+    /// R + 8 (m ^ k) M1 for R = (Z + (l ^ K % 8)) M1 (a vector a run) and k = K's low byte / 8: one
+    /// addition of a `T8M1` entry. The second's input, e = lo + GOLDEN, runs over 256 consecutive
+    /// values (one addition a step), and its first shift is one constant too unless they cross a
+    /// multiple of 2^30 (then `None`). The candidates e of the seeds that pass (`dec`) into `cand`,
+    /// with the randoms the second term starts from (`first_and_state`) in `ca` and `cb`; their
+    /// count.
+    pub fn first_aligned(k: &Keys, s: i64, cand: &mut [i64; 256 + 8], ca: &mut [i64; 256 + 8], cb: &mut [i64; 256 + 8]) -> Option<usize> {
+        let lh = (s as u64 ^ super::SILVER) & !255;
+        let kk = lh >> 30;
+        let z0 = lh.wrapping_add(super::GOLDEN);
         if z0 >> 30 != z0.wrapping_add(255) >> 30 {
             return None;
         }
@@ -742,21 +781,22 @@ mod sf {
         unsafe {
             let v = |x: u64| _mm512_set1_epi64(x as i64);
             let lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
-            let (kv, k2) = (v(kk), v(z0 >> 30));
-            let (mut t, mut y) = (_mm512_add_epi64(v(t0), lanes), _mm512_add_epi64(v(t0.wrapping_mul(M1)), _mm512_mullo_epi64(lanes, k.m1)));
-            for _ in 0..32 {
-                let z = _mm512_add_epi64(_mm512_xor_si512(t, kv), k.golden);
-                let w = (k.mix_tail(y), k.mix_tail(_mm512_mullo_epi64(_mm512_xor_si512(z, k2), k.m1)));
+            let k2 = v(z0 >> 30);
+            let r = _mm512_mullo_epi64(_mm512_add_epi64(v(lh ^ (kk & !255)), _mm512_xor_si512(lanes, v(kk & 7))), k.m1);
+            let kq = (kk as usize & 255) >> 3;
+            let mut e = _mm512_add_epi64(v(z0), lanes);
+            for g in 0..32usize {
+                let y = _mm512_add_epi64(r, _mm512_set1_epi64(T8M1[(g ^ kq) & 31] as i64));
+                let w = (k.mix_tail(y), k.mix_tail(_mm512_mullo_epi64(_mm512_xor_si512(e, k2), k.m1)));
                 let (m, s1) = k.first_and_state(k.noise_of(w));
-                _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, t));
+                _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, e));
                 _mm512_storeu_si512(ca[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.0));
                 _mm512_storeu_si512(cb[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.1));
                 nc += m.count_ones() as usize;
-                t = _mm512_add_epi64(t, v(8));
-                y = _mm512_add_epi64(y, v(M1.wrapping_mul(8)));
+                e = _mm512_add_epi64(e, v(8));
             }
         }
-        Some((nc, cx))
+        Some(nc)
     }
 
     /// The lanes of group j (8 entries from j) below a count n.
@@ -766,8 +806,9 @@ mod sf {
     }
 
     /// `filter_seeds`'s work space for one thread: the keys and the passes' candidates (the
-    /// first's seeds, or values t, with the randoms the second starts from; the second's seeds),
-    /// kept from call to call: a pass reads entries past its count only in lanes its masks drop.
+    /// first's, as e = (seed ^ SILVER) + GOLDEN (`dec`), with the randoms the second starts from;
+    /// the second's), kept from call to call: a pass reads entries past its count only in lanes
+    /// its masks drop.
     pub struct Filter {
         k: Keys,
         cand: [i64; 256 + 8],
@@ -782,44 +823,45 @@ mod sf {
         }
 
         /// `filter_seeds_scalar` 8 seeds at a time: the first terms (`first_aligned` for 256 seeds
-        /// from a multiple of 256), the seeds left packed (`vpcompressq`) with their randoms after
-        /// fork A's first draw, the second terms alone from those (a necessary condition), the
-        /// seeds left packed again, their whole scores; the same seeds, in the same order unless
-        /// `first_aligned` took them.
+        /// from a multiple of 256), the seeds left packed (`vpcompressq`, as their second
+        /// `mix13` inputs e, `dec`) with their randoms after fork A's first draw, the second terms
+        /// alone from those (a necessary condition), the seeds left packed again, their whole
+        /// scores; the same seeds, in the same order unless `first_aligned` took them.
         pub fn run(&mut self, s: i64, n: usize, kept: &mut Vec<i64>) {
             let Filter { k, cand, ca, cb, cand2 } = self;
             let aligned = if n == 256 && s & 255 == 0 { first_aligned(k, s, cand, ca, cb) } else { None };
-            // the candidates are the seeds xor `cx`
-            let (nc, cx) = aligned.unwrap_or_else(|| {
+            let nc = aligned.unwrap_or_else(|| {
                 let mut nc = 0;
                 unsafe {
                     let lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
                     for j in (0..n).step_by(8) {
                         let seeds = _mm512_add_epi64(_mm512_set1_epi64(s.wrapping_add(j as i64)), lanes);
-                        let (m, s1) = k.first_and_state(k.noise(seeds));
+                        let lo = _mm512_xor_si512(seeds, k.silver);
+                        let e = _mm512_add_epi64(lo, k.golden);
+                        let (m, s1) = k.first_and_state(k.noise_of((k.mix(lo), k.mix(e))));
                         let m = m & live(n, j);
-                        _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
+                        _mm512_storeu_si512(cand[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, e));
                         _mm512_storeu_si512(ca[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.0));
                         _mm512_storeu_si512(cb[nc..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, s1.1));
                         nc += m.count_ones() as usize;
                     }
                 }
-                (nc, 0)
+                nc
             });
             let mut nc2 = 0;
             for j in (0..nc.div_ceil(8) * 8).step_by(8) {
                 unsafe {
-                    let seeds = _mm512_xor_si512(_mm512_loadu_si512(cand[j..].as_ptr() as *const _), _mm512_set1_epi64(cx as i64));
+                    let e = _mm512_loadu_si512(cand[j..].as_ptr() as *const _);
                     let s1 = (_mm512_loadu_si512(ca[j..].as_ptr() as *const _), _mm512_loadu_si512(cb[j..].as_ptr() as *const _));
                     let m = live(nc, j) & k.second_from(s1);
-                    _mm512_storeu_si512(cand2[nc2..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, seeds));
+                    _mm512_storeu_si512(cand2[nc2..].as_mut_ptr() as *mut _, _mm512_maskz_compress_epi64(m, e));
                     nc2 += m.count_ones() as usize;
                 }
             }
             for j in (0..nc2.div_ceil(8) * 8).step_by(8) {
-                let mut m = live(nc2, j) & unsafe { _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.score(_mm512_loadu_si512(cand2[j..].as_ptr() as *const _)), _mm256_set1_ps(MAX_SCORE)) };
+                let mut m = live(nc2, j) & unsafe { _mm256_cmp_ps_mask::<_CMP_LT_OQ>(k.score_e(_mm512_loadu_si512(cand2[j..].as_ptr() as *const _)), _mm256_set1_ps(MAX_SCORE)) };
                 while m != 0 {
-                    kept.push(cand2[j + m.trailing_zeros() as usize]);
+                    kept.push(dec(cand2[j + m.trailing_zeros() as usize]));
                     m &= m - 1;
                 }
             }
@@ -2140,8 +2182,8 @@ mod tests {
                 let s = b.wrapping_add(256 * blk);
                 let mut want: Vec<i64> = (0..256).map(|i| s.wrapping_add(i)).filter(|&x| c.first(x) < MAX_SCORE).collect();
                 let (mut cand, mut ca, mut cb) = ([0i64; 264], [0i64; 264], [0i64; 264]);
-                if let Some((n, cx)) = sf::first_aligned(&k, s, &mut cand, &mut ca, &mut cb) {
-                    let mut got: Vec<i64> = cand[..n].iter().map(|&t| t ^ cx as i64).collect();
+                if let Some(n) = sf::first_aligned(&k, s, &mut cand, &mut ca, &mut cb) {
+                    let mut got: Vec<i64> = cand[..n].iter().map(|&e| sf::dec(e)).collect();
                     // each with the random after its first draw
                     for (i, &x) in got.iter().enumerate() {
                         let mut r = c.noise(x);

@@ -781,10 +781,17 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   24 bits (equivalent to the float test on all 2^24, `the_first_term_is_an_interval`; 78% fail on
   it, and the score only grows), then the second term alone the same way, then the whole score
   of the 4.7% left, 8 seeds a vector: 31 billion seeds a second, against the A100's 59.9. Runs of
-  256 seeds from a multiple of 256 go in another order (`simd::first_aligned`): there `mix13`'s
-  first shift is one constant K, so its first product is t m1 for t = seed ^ SILVER ^ K, 256
-  consecutive values whose products come by additions, and the second `mix13`'s first shift is
-  one constant too: 4 fewer of the 62 instructions, 6% more seeds a second on the 9D25. One
+  256 seeds from a multiple of 256 go in another order (`sf::first_aligned`): there `mix13`'s
+  first shift is one constant K, and the run goes in the order of lo = seed ^ SILVER's low byte
+  v (v = 8 m + lane), so the second `mix13`'s input, lo + GOLDEN, is 256 consecutive values (one
+  addition a step, then the xor with its shift, one constant too), and the first's, lo ^ K, is
+  Z + (v ^ K's low byte), whose product by M1 is a vector a run plus 8 (m ^ K's low byte / 8) M1
+  from a table of 32 (one addition of a broadcast load); the candidates are kept as lo + GOLDEN
+  and decoded only for the seeds kept (`sf::dec`). (In t-order, t = seed ^ SILVER ^ K, the first
+  product came by additions and the second input by an xor and an addition more: 4 fewer of the
+  62 instructions than the plain loop, 6% more seeds a second on the 9D25; the lo order 2 fewer
+  again, 1.013 times as fast on w3's 9D64, 10 rounds of 20 billion in turn with 92efcaf1, and
+  1.0136 on the dev box's.) One
   thread of it alone waits on its chains (on the 9D25 a second on the core's other SMT thread runs
   as fast beside it); the two together use the core's width (4 vector operations a cycle, its
   shifts, rotates and `vpmullq` 2 a cycle between them), so only fewer instructions help. The
