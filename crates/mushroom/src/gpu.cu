@@ -64,8 +64,10 @@ __device__ __forceinline__ bool near(const Keys& k, u32 f) {
 // is f 256 exactly (the 8 bits above shifted out), so with L and S those times 256 the test is
 // (h << 8) - L < S, the CPU's own (`simd::Keys::term_passes`).
 __device__ __forceinline__ bool near_hi(const Keys& k, u64 out) {
-    u32 L = ((1u << 23) - k.span + 1) << 8, S = (2 * k.span - 1) << 8;
-    return ((u32)(out >> 32) << 8) - L < S;
+    // ((h << 8) - L) is ((h - L / 256) << 8) mod 2^32: the subtraction folds into the add of out's
+    // high word
+    u32 S = (2 * k.span - 1) << 8;
+    return (((u32)(out >> 32) - ((1u << 23) - k.span + 1)) << 8) < S;
 }
 
 // a stepped fork's octave i draw's output (`field` takes its 24 bits)
@@ -204,7 +206,7 @@ struct P1 {
     bool p;
     S s1, fa;
 };
-__device__ __forceinline__ P1 first_run(const Keys& k, bool valid, int i, u64 z1h, u32 c1lo, u64 pz, u64 k2) {
+__device__ __forceinline__ P1 first_run(const Keys& k, int i, u64 z1h, u32 c1lo, u64 pz, u64 k2) {
     u64 z1 = z1h | (u64)((u32)i ^ c1lo);
     u64 z2 = pz + (u64)((u32)i ^ (u32)(SILVER & 255));
     S w = {mix13_tail(z1), mix13_tail(z2 ^ k2)};
@@ -212,7 +214,7 @@ __device__ __forceinline__ P1 first_run(const Keys& k, bool valid, int i, u64 z1
     P1 r;
     r.s1 = stepp(nn);
     r.fa = stepp(S{outp(nn), outp(r.s1)});
-    r.p = valid && near_hi(k, fieldo(k, r.fa, 0));
+    r.p = near_hi(k, fieldo(k, r.fa, 0));
     return r;
 }
 
@@ -261,19 +263,18 @@ extern "C" __global__ void __launch_bounds__(QWARPS * 32) seeds_q(Keys k, i64 ba
         u64 r = r0 + lane;
         bool valid = r < runs;
         i64 s0 = base + (i64)(r << 8);
-        // the run's constants (`first_run`); a warp with a run whose pz and pz + 255 differ past
-        // bit 29 (about 1 run in 2^22) takes the loop below
+        // the run's constants (`first_run`); a warp with a run past the end (one a launch) or one
+        // whose pz and pz + 255 differ past bit 29 (about 1 run in 2^22) takes the loop below
         u64 l0 = (u64)s0 ^ SILVER;
         u64 c1 = SILVER ^ (l0 >> 30);
         u64 z1h = opaque64(((u64)s0 ^ c1) & ~255ULL);
         u32 c1lo = opaque32((u32)c1 & 255u);
         u64 pz = opaque64((l0 & ~255ULL) + GOLDEN);
         u64 k2 = opaque64(pz >> 30);
-        bool runv = opaque32(valid ? 1u : 0u) != 0;
-        if (__all_sync(FULL, !valid || ((pz + 255) >> 30) == k2)) {
+        if (__all_sync(FULL, valid && ((pz + 255) >> 30) == k2)) {
             for (int i = 0; i < 256; i += 2) {
-                P1 a = first_run(k, runv, i, z1h, c1lo, pz, k2);
-                P1 b = first_run(k, runv, i + 1, z1h, c1lo, pz, k2);
+                P1 a = first_run(k, i, z1h, c1lo, pz, k2);
+                P1 b = first_run(k, i + 1, z1h, c1lo, pz, k2);
                 queue2(k, q1, q2, n1, n2, lane, a, s0 + i, b, s0 + i + 1, out, count, cap);
             }
             continue;
@@ -819,14 +820,13 @@ __device__ __forceinline__ bool colnew(const unsigned char* p, const float* o, f
     return __reduce_max_sync(FULL, (u32)c.lo) <= 14;
 }
 
-// One row of one octave for a lane (`Cols::row_at`): its row's z data, the column levels at iz
-// and iz + 1 (`lv`, kept from the lane's previous row `pz` when they overlap), this lane's
-// column's P and Q, and its sample's value from columns lo and lo + 1 (shuffled in its half).
-__device__ __forceinline__ float colrow(const float4* g, const ColLane& c, float lv[2][3], int& pz, bool first, float zw, int half) {
-    float zc = __fmaf_rn(zw, c.fi, c.o2);
-    float zf = floorf(zc);
-    int iz = (int)zf;
-    float rz = __fsub_rn(zc, zf), gz = __fsub_rn(rz, 1.0f), sz = smooth(rz);
+// One row of one octave for a lane (`Cols::row_at`) from its row's z data zd = (rz, gz, sz, iz):
+// the column levels at iz and iz + 1 (`lv`, kept from the lane's previous row `pz` when they
+// overlap), this lane's column's P and Q, and its sample's value from columns lo and lo + 1
+// (shuffled in its half).
+__device__ __forceinline__ float colrow_z(const float4* g, const ColLane& c, float lv[2][3], int& pz, bool first, float4 zd, int half) {
+    float rz = zd.x, gz = zd.y, sz = zd.z;
+    int iz = __float_as_int(zd.w);
     if (first || iz != pz + 1) {
         if (first || iz != pz) levelc(g, c, iz, lv[0]);
     } else {
@@ -847,16 +847,28 @@ __device__ __forceinline__ float colrow(const float4* g, const ColLane& c, float
     return lerpf(c.sx, l0, l1);
 }
 
+// a row's z data (`colrow_z`) at zw (noise coordinates) for the octave of `c`
+__device__ __forceinline__ float4 zdata(const ColLane& c, float zw) {
+    float zc = __fmaf_rn(zw, c.fi, c.o2);
+    float zf = floorf(zc);
+    int iz = (int)zf;
+    float rz = __fsub_rn(zc, zf);
+    return make_float4(rz, __fsub_rn(rz, 1.0f), smooth(rz), __int_as_float(iz));
+}
+
 // One warp per window (seed index, x, z) of `win`: an upper bound on `count_01` by `Cols`
 // (`count_01_most`), and for the windows it cannot reject the exact count (`count8`); those
 // with at least `min` into out. Lane (i, h): sample column i, rows 8 h .. 8 h + 7; its own lattice
-// column i's sums for its row, which the lanes of its half read by shuffles.
+// column i's sums for its row, which the lanes of its half read by shuffles; the rows' z data,
+// the same for all 16 lanes of a half, computed once a window (a lane each).
 #ifndef C2BLOCKS
 #define C2BLOCKS 4
 #endif
 extern "C" __global__ void __launch_bounds__(CWARPS * 32, C2BLOCKS) count01c(const int* win, u32 n, const unsigned char* p0all, const float* o0all, const unsigned char* p1all, const float* o1all, float fi0, float fv0, float fi1, float fv1, u32 min, int* out, u32* count, u32 cap) {
     __shared__ float4 g[16];
     __shared__ unsigned char ps[CWARPS][2][256];
+    // the window's rows' z data (`zdata`), octave A then B, rows 0..15
+    __shared__ float4 zds[CWARPS][2][16];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < 16) {
         const float G[16][3] = {{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0}, {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1}, {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}, {1, 1, 0}, {0, -1, 1}, {-1, 1, 0}, {0, -1, -1}};
@@ -878,13 +890,14 @@ extern "C" __global__ void __launch_bounds__(CWARPS * 32, C2BLOCKS) count01c(con
             float la[2][3], lb[2][3];
             int pza = 0, pzb = 0;
             u32 k = 0;
+            zds[warp][lane >> 4][lane & 15] = zdata(lane < 16 ? ca : cb, (float)(z - 960 + 128 * (lane & 15)));
+            __syncwarp();
             for (int m = 0; m < 8; m++) {
                 // half h: rows 8 h .. 8 h + 7, consecutive, so a lane's lattice row moves every
                 // few rows and both halves (2 or 4 lattice rows apart for A's factors 2^-9 and
                 // 2^-8) move on the same ones: the level updates are warp-uniform
-                float zw = (float)(z - 960 + 128 * (8 * h + m));
-                float va = colrow(g, ca, la, pza, m == 0, zw, half);
-                float vb = colrow(g, cb, lb, pzb, m == 0, zw, half);
+                float va = colrow_z(g, ca, la, pza, m == 0, zds[warp][0][8 * h + m], half);
+                float vb = colrow_z(g, cb, lb, pzb, m == 0, zds[warp][1][8 * h + m], half);
                 k += __fmaf_rn(vb, fv1, __fmul_rn(va, fv0)) < MAYBE;
             }
             hi = __reduce_add_sync(FULL, k);

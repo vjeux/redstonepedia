@@ -747,8 +747,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 35.0 billion |
-| the same at 8efa3fdd (before the seed filter's run constants), in turn with the row above | 34.2 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 36.6 billion |
+| the same at 07c5a548 (before the folded first test and `count01c`'s shared z data), in turn with the row above | 35.0 billion |
+| the same at 8efa3fdd (before the seed filter's run constants), in turn with 07c5a548 at 35.0 | 34.2 billion |
 | the same at 6e6a10ee (17 Xeon workers rather than 12), in turn with 9a8ca36b at 34.4 | 34.1 billion |
 | the same at 62c72432 (before the box's Xeon filtering seeds beside it), in turn with 6e6a10ee at 34.1 | 33.1 billion |
 | the same at 8819f808 (before gv1's queue of flagged words), in turn with deaed005 at 33.0 | 32.6 billion |
@@ -844,11 +845,17 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   whose pz + 255 crosses bit 30 takes the plain loop), held in registers through empty asm (the
   compiler otherwise rebuilt them from the run's index each seed); two seeds a step into the
   queue (`queue2`). 127 instructions a seed to the first test instead of 136: 1.024 times as
-  fast on the A100 (5 rounds of 2^38 in turn with 8efa3fdd). Moving rotations or shifts onto
-  the FMA pipe instead (by 32-bit multiply-adds, exact) was measured slower in every mix (0.956
-  to 0.991): the kernel waits on its issue slots, not on the ALU pipe alone, so only fewer
-  instructions help; and `filter_gradvecs_2` with a thread per x place and its offsets in
-  registers (38 instructions a place to 18) gained 0.1%, its time hidden by the other pipelines;
+  fast on the A100 (5 rounds of 2^38 in turn with 8efa3fdd). The test's subtraction folds into
+  the output's high-word add ((h - L / 256) << 8 < S, the same value mod 2^32), and the run loop
+  is taken only by warps whose 32 runs are all valid (the one warp a launch that straddles the
+  end takes the plain loop), so no lane tests its validity a seed: 116 instructions a seed.
+  With `count01c`'s z data below, 1.044 times as fast as 07c5a548 on the A100 (5 rounds of 2^38
+  in turn; 1.022 for these two alone, 1.012 for the z data alone, in turn with 07c5a548).
+  Moving rotations or shifts onto the FMA pipe instead (by 32-bit multiply-adds, exact) was
+  measured slower in every mix (0.956 to 0.991): the kernel waits on its issue slots, not on the
+  ALU pipe alone, so only fewer instructions help; and `filter_gradvecs_2` with a thread per x
+  place and its offsets in registers (38 instructions a place to 18) gained 0.1%, its time hidden
+  by the other pipelines;
 - the window scoring by the centre's four columns in 5 bits each (q = max(floor(2 c), -31), four
   windows a word, in four copies shifted by a byte so every read is aligned; a window passing the
   float centre test has a q sum of at least -28, the bound beside `quant`), each lane noting the
@@ -861,7 +868,11 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   shuffles, then the corners' lerps only for the windows the bound cannot reject; each half-warp
   takes 8 consecutive rows (not every other row), so a lane's lattice row, and the column sums it
   keeps from row to row, changes every 2 or 4 rows, on the same rows in both halves (A's input
-  factors are powers of 2): 2_01a 1.14 times as fast, the whole 1.03;
+  factors are powers of 2): 2_01a 1.14 times as fast, the whole 1.03. A row's z data (its floor,
+  fractions and `smooth`) is the same for the 16 lanes of a half, so the window's 16 rows times 2
+  octaves are computed once, a lane each, and read from shared memory (`zdata`): 25 fewer
+  instructions a row, 1.012 times as fast with the row loop unrolled, as the compiler does it
+  (kept rolled, 0.9997);
 - the octave tables' shuffles in shared memory (in local memory they waited on L2), three
   pipelines of batches of 2^32 seeds on their own streams, so one's seed filter (the ALU pipe)
   runs beside another's scoring and sampling (the FMA pipe and shared memory);
