@@ -27,10 +27,21 @@ __device__ __forceinline__ u64 rotl(u64 x, int k) { return (x << k) | (x >> (64 
 
 // Xoroshiro128++'s output and state step
 __device__ __forceinline__ u64 outp(S s) { return rotl(s.a + s.b, 17) + s.a; }
+// a ^ b ^ c by one LOP3 a word, written in PTX: given the xors as C, ptxas folds a step's
+// h = s.b ^ s.a into the a-word's first xor (rot ^ s.a ^ s.b), then needs a second for h << 21
+__device__ __forceinline__ u32 lop96(u32 a, u32 b, u32 c) {
+    u32 d;
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+__device__ __forceinline__ u64 xor3(u64 a, u64 b, u64 c) {
+    return ((u64)lop96((u32)(a >> 32), (u32)(b >> 32), (u32)(c >> 32)) << 32) | lop96((u32)a, (u32)b, (u32)c);
+}
+
 __device__ __forceinline__ S stepp(S s) {
     u64 h = s.b ^ s.a;
     S r;
-    r.a = rotl(s.a, 49) ^ h ^ (h << 21);
+    r.a = xor3(rotl(s.a, 49), h, h << 21);
     r.b = rotl(h, 28);
     return r;
 }
@@ -138,7 +149,13 @@ struct Q2 {
     u32 a0[64], b0[64];
 };
 
-__device__ __forceinline__ u32 below(u32 lane) { return (1u << lane) - 1u; }
+// the lanes below this one, from the lane mask register (the compiler rebuilt (1 << lane) - 1
+// at every queue store)
+__device__ __forceinline__ u32 below(u32 lane) {
+    u32 m;
+    asm("mov.u32 %0, %%lanemask_lt;" : "=r"(m));
+    return m;
+}
 
 // the whole score of Q2's entries [n - c, n), one a lane (lanes c.. idle)
 __device__ __forceinline__ void pass3(const Keys& k, Q2& q, int n, int c, int lane, i64* out, u32* count, u32 cap) {
@@ -218,15 +235,17 @@ __device__ __forceinline__ u64 mix13_tail(u64 z) {
 // lo = seed ^ SILVER is l0 ^ i for l0 = s0 ^ SILVER, so lo >> 30 is l0 >> 30 and the first mix13's
 // lo ^ (lo >> 30) is z1h | (i ^ c1lo) (c1 = SILVER ^ (l0 >> 30), z1h = (s0 ^ c1) less its low
 // byte); the second's lo + GOLDEN is pz + (i ^ SILVER's low byte) for pz = l0 less its low byte
-// plus GOLDEN, whose bits past 29 are the run's k2 when pz and pz + 255 agree there.
+// plus GOLDEN, whose bits past 29 are the run's k2 when pz and pz + 255 agree there. The run goes
+// in the order of j = i ^ 9 (SILVER's low byte): the second input is pz + j, the first
+// z1h | (j ^ c1x) for c1x = c1lo ^ 9.
 struct P1 {
     bool p;
     // the random after fork A's first draw, and fork A stepped in its `stepp_yo` form
     S s1, fa;
 };
-__device__ __forceinline__ P1 first_run(const Keys& k, int i, u64 z1h, u32 c1lo, u64 pz, u64 k2) {
-    u64 z1 = z1h | (u64)((u32)i ^ c1lo);
-    u64 z2 = pz + (u64)((u32)i ^ (u32)(SILVER & 255));
+__device__ __forceinline__ P1 first_run(const Keys& k, int j, u64 z1h, u32 c1x, u64 pz, u64 k2) {
+    u64 z1 = z1h | (u64)((u32)j ^ c1x);
+    u64 z2 = pz + (u64)(u32)j;
     S w = {mix13_tail(z1), mix13_tail(z2 ^ k2)};
     S nn = {outp(w) ^ k.cont0, outp(stepp(w)) ^ k.cont1};
     P1 r;
@@ -290,10 +309,16 @@ extern "C" __global__ void __launch_bounds__(QWARPS * 32) seeds_q(Keys k, i64 ba
         u64 pz = opaque64((l0 & ~255ULL) + GOLDEN);
         u64 k2 = opaque64(pz >> 30);
         if (__all_sync(FULL, valid && ((pz + 255) >> 30) == k2)) {
-            for (int i = 0; i < 256; i += 2) {
-                P1 a = first_run(k, i, z1h, c1lo, pz, k2);
-                P1 b = first_run(k, i + 1, z1h, c1lo, pz, k2);
-                queue2(k, q1, q2, n1, n2, lane, a, s0 + i, b, s0 + i + 1, out, count, cap);
+            const u32 c1x = opaque32(c1lo ^ (u32)(SILVER & 255));
+            // the run's first seed kept in its register: the compiler otherwise rebuilt it from
+            // the run's index at every queue store (seed s0 + i is s0 | (j ^ 9))
+            const u64 s0k = opaque64((u64)s0);
+            for (int j = 0; j < 256; j += 2) {
+                P1 a = first_run(k, j, z1h, c1x, pz, k2);
+                P1 b = first_run(k, j + 1, z1h, c1x, pz, k2);
+                i64 sa = (i64)(s0k | (u64)(u32)(j ^ (int)(SILVER & 255)));
+                i64 sb = (i64)(s0k | (u64)(u32)((j + 1) ^ (int)(SILVER & 255)));
+                queue2(k, q1, q2, n1, n2, lane, a, sa, b, sb, out, count, cap);
             }
             continue;
         }

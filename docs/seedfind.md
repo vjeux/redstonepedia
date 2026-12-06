@@ -747,8 +747,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 36.9 billion |
-| the same at 41f14fa9 (before the y offset folded into the step), in turn with the row above | 36.4 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 38.1 billion |
+| the same at 407d2582 (before the step's xors by one LOP3, the runs in j order and the queue stores' registers), in turn with the row above | 36.6 billion |
+| the same at 41f14fa9 (before the y offset folded into the step), in turn with 407d2582 at 36.9 | 36.4 billion |
 | the same at 07c5a548 (before the folded first test and `count01c`'s shared z data), in turn with 41f14fa9 at 36.6 | 35.0 billion |
 | the same at 8efa3fdd (before the seed filter's run constants), in turn with 07c5a548 at 35.0 | 34.2 billion |
 | the same at 6e6a10ee (17 Xeon workers rather than 12), in turn with 9a8ca36b at 34.4 | 34.1 billion |
@@ -865,9 +866,15 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   (5 rounds of 2^38 in turn). Nsight on 41f14fa9's seed kernel: its ALU pipe 85% busy, its issue
   slots 69%, its FMA pipe 32%. Moving rotations or shifts onto the FMA pipe instead (by 32-bit
   multiply-adds, exact) was still measured slower in every mix (0.956 to 0.993, the last one for
-  one: the 64-bit shifts' high words by IMAD.HI), so only fewer instructions help; and
-  `filter_gradvecs_2` with a thread per x place and its offsets in registers (38 instructions a
-  place to 18) gained 0.1%, its time hidden by the other pipelines;
+  one: the 64-bit shifts' high words by IMAD.HI), so only fewer instructions help. Three such
+  cuts from the SASS: a step's 3-input xor is one LOP3 by PTX (`xor3`; given the xors in C, ptxas
+  folded h = b ^ a into the a-word's first xor, then needed a second), the run goes in the order
+  of j = i ^ 9 so the second input is pz + j with no xor, and the queue stores take the run's
+  first seed and the lane mask (`%lanemask_lt`) from registers, where ptxas rebuilt them at each
+  store: the run loop's two seeds 278 instructions to 256 (its ALU pipe's 185 to 165), 1.042
+  times as fast as 407d2582 on the A100 (5 rounds of 2^38 in turn; the LOP3s alone 1.0205, with
+  the j order 1.023). `filter_gradvecs_2` with a thread per x place and its offsets in registers
+  (38 instructions a place to 18) gained 0.1%, its time hidden by the other pipelines;
 - the window scoring by the centre's four columns in 5 bits each (q = max(floor(2 c), -31), four
   windows a word, in four copies shifted by a byte so every read is aligned; a window passing the
   float centre test has a q sum of at least -28, the bound beside `quant`), each lane noting the
