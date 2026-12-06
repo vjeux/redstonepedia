@@ -829,11 +829,15 @@ struct ColLane {
     float fi, o2, sy, ry, ryg;
     int lo, pre0, pre1;
     float fx, gx, sx;
+    // the octave's gradient offsets into g, 16 (p & 15), its table twice (`levelc`)
+    const unsigned char* gt;
 };
 
-// `Cols::level`: column (pre0, pre1)'s sums over y at lattice row z: g_x, g_z, g_y d_y
-__device__ __forceinline__ void levelc(const float4* g, const ColLane& c, int z, float out[3]) {
-    float4 a = g[c.p[(c.pre0 + z) & 255] & 15], b = g[c.p[(c.pre1 + z) & 255] & 15];
+// `Cols::level`: column (pre0, pre1)'s sums over y at lattice row z: g_x, g_z, g_y d_y, for zz = z
+// mod 256 (0..256): with the table twice pre + zz needs no wrap, and its entry is g's offset
+__device__ __forceinline__ void levelc(const float4* g, const ColLane& c, int zz, float out[3]) {
+    const char* gb = (const char*)g;
+    float4 a = *(const float4*)(gb + c.gt[c.pre0 + zz]), b = *(const float4*)(gb + c.gt[c.pre1 + zz]);
     out[0] = lerpf(c.sy, a.x, b.x);
     out[1] = lerpf(c.sy, a.z, b.z);
     out[2] = lerpf(c.sy, __fmul_rn(a.y, c.ry), __fmul_rn(b.y, c.ryg));
@@ -869,15 +873,15 @@ __device__ __forceinline__ bool colnew(const unsigned char* p, const float* o, f
 // (shuffled in its half).
 __device__ __forceinline__ float colrow_z(const float4* g, const ColLane& c, float lv[2][3], int& pz, bool first, float4 zd, int half) {
     float rz = zd.x, gz = zd.y, sz = zd.z;
-    int iz = __float_as_int(zd.w);
+    int iz = __float_as_int(zd.w), zz = iz & 255;
     if (first || iz != pz + 1) {
-        if (first || iz != pz) levelc(g, c, iz, lv[0]);
+        if (first || iz != pz) levelc(g, c, zz, lv[0]);
     } else {
         lv[0][0] = lv[1][0];
         lv[0][1] = lv[1][1];
         lv[0][2] = lv[1][2];
     }
-    if (first || iz != pz) levelc(g, c, iz + 1, lv[1]);
+    if (first || iz != pz) levelc(g, c, zz + 1, lv[1]);
     pz = iz;
     float pp = lerpf(sz, lv[0][0], lv[1][0]);
     float q0 = __fmaf_rn(lv[0][1], rz, lv[0][2]);
@@ -912,6 +916,8 @@ extern "C" __global__ void __launch_bounds__(CWARPS * 32, C2BLOCKS) count01c(con
     __shared__ unsigned char ps[CWARPS][2][256];
     // the window's rows' z data (`zdata`), octave A then B, rows 0..15
     __shared__ float4 zds[CWARPS][2][16];
+    // the octaves' gradient offsets, 16 (p & 15), each table twice (`levelc`)
+    __shared__ __align__(8) unsigned char gts[CWARPS][2][512];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < 16) {
         const float G[16][3] = {{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0}, {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1}, {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}, {1, 1, 0}, {0, -1, 1}, {-1, 1, 0}, {0, -1, -1}};
@@ -922,12 +928,22 @@ extern "C" __global__ void __launch_bounds__(CWARPS * 32, C2BLOCKS) count01c(con
     for (u32 wi = blockIdx.x * CWARPS + warp; wi < n; wi += gridDim.x * CWARPS) {
         int s = win[3 * wi], x = win[3 * wi + 1], z = win[3 * wi + 2];
         __syncwarp();
-        ((uint2*)ps[warp][0])[lane] = ((const uint2*)(p0all + 256 * (u64)s))[lane];
-        ((uint2*)ps[warp][1])[lane] = ((const uint2*)(p1all + 256 * (u64)s))[lane];
+        {
+            uint2 pa = ((const uint2*)(p0all + 256 * (u64)s))[lane], pb = ((const uint2*)(p1all + 256 * (u64)s))[lane];
+            ((uint2*)ps[warp][0])[lane] = pa;
+            ((uint2*)ps[warp][1])[lane] = pb;
+            uint2 ta = make_uint2((pa.x & 0x0f0f0f0fu) << 4, (pa.y & 0x0f0f0f0fu) << 4), tb = make_uint2((pb.x & 0x0f0f0f0fu) << 4, (pb.y & 0x0f0f0f0fu) << 4);
+            ((uint2*)gts[warp][0])[lane] = ta;
+            ((uint2*)gts[warp][0])[lane + 32] = ta;
+            ((uint2*)gts[warp][1])[lane] = tb;
+            ((uint2*)gts[warp][1])[lane + 32] = tb;
+        }
         __syncwarp();
         ColLane ca, cb;
         bool ok = colnew(ps[warp][0], o0all + 3 * s, fi0, x, i, ca);
         ok &= colnew(ps[warp][1], o1all + 3 * s, fi1, x, i, cb);
+        ca.gt = gts[warp][0];
+        cb.gt = gts[warp][1];
         u32 hi = 256;
         if (ok) {
             float la[2][3], lb[2][3];

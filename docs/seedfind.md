@@ -747,8 +747,9 @@ island of 2842694665392 again. Speed on the same algorithm:
 
 | | seeds a second |
 |---|---|
-| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 38.1 billion |
-| the same at 407d2582 (before the step's xors by one LOP3, the runs in j order and the queue stores' registers), in turn with the row above | 36.6 billion |
+| `mushroom commission --gpu` on an A100 (80 GB): this repository's own CUDA kernels (below), 2^38 seeds from 135,200,000,001 | 38.6 billion |
+| the same at 6f8828ac (before `count01c`'s gradient offsets), in turn with the row above | 38.3 billion |
+| the same at 407d2582 (before the step's xors by one LOP3, the runs in j order and the queue stores' registers), in turn with 2f98cad2 at 38.1 | 36.6 billion |
 | the same at 41f14fa9 (before the y offset folded into the step), in turn with 407d2582 at 36.9 | 36.4 billion |
 | the same at 07c5a548 (before the folded first test and `count01c`'s shared z data), in turn with 41f14fa9 at 36.6 | 35.0 billion |
 | the same at 8efa3fdd (before the seed filter's run constants), in turn with 07c5a548 at 35.0 | 34.2 billion |
@@ -896,7 +897,10 @@ Zen 4 search box found (the same lines, islands and all): 34.7 s against its 62.
   fractions and `smooth`) is the same for the 16 lanes of a half, so the window's 16 rows times 2
   octaves are computed once, a lane each, and read from shared memory (`zdata`): 25 fewer
   instructions a row, 1.012 times as fast with the row loop unrolled, as the compiler does it
-  (kept rolled, 0.9997);
+  (kept rolled, 0.9997). Each window's two tables also go into shared memory as their gradient
+  offsets into g, 16 (p & 15), each twice, so a column sum's two hash lookups are an add and two
+  loads at the lattice row mod 256 (no wrap masks, no `& 15` and scaling): `count01c` 2144 SASS
+  instructions to 1856, 1.0084 times as fast as 6f8828ac on the A100 (6 rounds of 2^38 in turn);
 - the octave tables' shuffles in shared memory (in local memory they waited on L2), three
   pipelines of batches of 2^32 seeds on their own streams, so one's seed filter (the ALU pipe)
   runs beside another's scoring and sampling (the FMA pipe and shared memory);
