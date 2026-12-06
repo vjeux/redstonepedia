@@ -1061,8 +1061,11 @@ mod simd {
                     let s = _mm512_adds_epi8(_mm512_adds_epi8(_mm512_adds_epi8(ld(0), ld(1)), ld(2)), ld(3));
                     _mm512_cmpgt_epi8_mask(s, _mm512_set1_epi8(KEEP1 - 1))
                 };
-                at[n].write((4 * nx + g) as u16);
-                masks[n].write(m);
+                // SAFETY: n is at most 4 nx + g, below 1024
+                unsafe {
+                    at.get_unchecked_mut(n).write((4 * nx + g) as u16);
+                    masks.get_unchecked_mut(n).write(m);
+                }
                 n += (m != 0) as usize;
             }
         }
@@ -1072,7 +1075,10 @@ mod simd {
             let (nx, z0) = (a as usize / 4 % 256, a as usize % 4 * 64);
             // the saturating sum of non-positive bytes is max(sum, -128) in any order: a tree
             let mut m = m & unsafe {
-                let ld = |y: usize, x: usize| _mm512_loadu_si512(q6[y][x].as_ptr().add(cxy[y][nx + x] + z0) as *const _);
+                // the 12 columns from one base (column (y, x) 512 (6 y + x) bytes on), so their
+                // offsets fold into the loads' displacements rather than 12 pointers to keep
+                let zb = (q6.as_ptr() as *const i8).add(z0);
+                let ld = |y: usize, x: usize| _mm512_loadu_si512(zb.add((6 * y + x) * 512 + cxy[y][nx + x]) as *const _);
                 let col = |x: usize| _mm512_adds_epi8(ld(0, x), ld(1, x));
                 let s = _mm512_adds_epi8(_mm512_adds_epi8(_mm512_adds_epi8(col(0), col(1)), _mm512_adds_epi8(col(2), col(3))), _mm512_adds_epi8(col(4), col(5)));
                 _mm512_cmpgt_epi8_mask(s, _mm512_set1_epi8(KEEP_ALL - 1))

@@ -813,7 +813,12 @@ close to call); the rates below are the 9D64's at df6c0084 unless they say other
   6% faster, the search 1.4%. At the full box's load its parts take (in a 20 billion seed run's
   stage times) the sums 11%, the centre's bytes 44%, the 12 columns' bytes 23% and the floats
   23%: split loads and gathers bound them, and neither aligned loads with `vpermt2b` shifts nor
-  the floats 16 windows at a time by gathers gained;
+  the floats 16 windows at a time by gathers gained. The 12 columns' bytes read from one base,
+  their columns' offsets (512 (6 y + x) bytes) folded into the loads' displacements: LLVM had kept
+  12 pointers on the stack and reloaded them for each listed group, 75 instructions a group to 54,
+  the search 1.0115 times as fast on the 9D25 (10 rounds of 20 billion in turn with 2f98cad2;
+  `filter_gradvecs_1` 184 ms to 174) and 0.9974 on w3's 9D64 (10 rounds; `filter_gradvecs_1` 225
+  ms to 220, the total within its noise);
 - the second sum's windows use the same bytes, 64 places at a time by `vpermi2b`: 197 billion a
   second against 103;
 - the sampling looks up the permutation by `vpermi2b` instead of gathers, and a row's y and z
