@@ -1141,3 +1141,10 @@ How the scan finds them (`peak` module):
 `seedfind peak-scan --seed S [--min-shape 0.5] [--threads 170] --out F` (lines: seed cx cz
 rotation x z shape top), then `seedfind peak-check --seed S --x X --z Z` on the best (the
 official server: the area's highest blocks and its structures).
+
+## Weekend run, Dec 5-6 2026 (COMMISSION pipeline, `mushroom commission`)
+
+- Searched chunks 0-27,672 of 2^40 seeds each without a gap (seeds 0 to 3.04e16), plus 2,521 more chunks between 27,700 and 33,600: 30,194 chunks, 3.32e16 seeds, on 7 Zen 4 boxes and 3 A100s from Sat 06:48 to Sun 23:12 PT.
+- Best island: seed 30393248295462394, 11,611,760 blocks, /tp 5177114 ~ -9902610. Next: 3551520690308986 at 11,590,304.
+- 838 worlds with an island of 10 million blocks or more, 26 of 11 million or more, 3 of 11.5 million or more.
+- Top 1000: designs/seedfind/mushroom-weekend-top1000.tsv.
